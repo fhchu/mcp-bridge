@@ -2,6 +2,8 @@
 """Guardrailed local stdio MCP server for party-quest."""
 
 import base64
+import contextlib
+import fcntl
 import functools
 import hashlib
 import importlib.util
@@ -9,11 +11,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -49,96 +53,273 @@ SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
 MAX_READ_BYTES = 2_000_000
 MAX_IMAGE_BYTES = 10_000_000
 
-# Optional in-memory fallback when MCP_IN_MEMORY_STATE=1 (for persistent stdio clients).
-_MEM_ACTIVE_ROOT: Path | None = None
-_MEM_TURN_ID: str | None = None
+STATE_DIR_PREFIX = "party_quest_mcp_"
+PPID_STALE_TTL_SECONDS = 24 * 60 * 60
+NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 # Per-server-process cache of (active_root, rules_digest) so each MCP session
 # receives repo rules once per active root without cross-session TTL leaks.
 _SENT_CONTEXT_KEY: tuple[str, str] | None = None
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically via a same-directory temp file + os.replace()."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _pid_is_dead(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
+class SessionState:
+    """Thread- and process-safe session state for active worktree and turn IDs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._mem_active_root: Path | None = None
+        self._mem_turn_ids: dict[str, str] = {}
+
+    def use_in_memory(self) -> bool:
+        return os.environ.get("MCP_IN_MEMORY_STATE", "").strip() == "1"
+
+    def state_dir(self) -> Path:
+        raw = os.environ.get("MCP_SESSION_ID", "").strip()
+        if raw:
+            scope = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw) or "default"
+        else:
+            scope = f"ppid-{os.getppid()}"
+        return Path(tempfile.gettempdir()) / f"{STATE_DIR_PREFIX}{scope}"
+
+    def active_worktree_file(self) -> Path:
+        return self.state_dir() / "active_worktree"
+
+    def _root_key(self, root: Path | None) -> str:
+        target = root.resolve() if root is not None else self.active_repo_root()
+        return str(target)
+
+    def turn_id_file(self, root: Path | None = None) -> Path:
+        key = self._root_key(root)
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        return self.state_dir() / f"turn_id_{digest}"
+
+    @contextlib.contextmanager
+    def locked(self):
+        with self._lock:
+            if self.use_in_memory():
+                yield
+                return
+            sdir = self.state_dir()
+            sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock_path = sdir / ".lock"
+            with lock_path.open("a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def active_repo_root(self) -> Path:
+        if self.use_in_memory():
+            with self._lock:
+                if self._mem_active_root and self._mem_active_root.is_dir():
+                    return self._mem_active_root
+                return REPO_ROOT
+        try:
+            wt_file = self.active_worktree_file()
+            if wt_file.is_file():
+                raw = wt_file.read_text(encoding="utf-8").strip()
+                if raw:
+                    saved = Path(raw).resolve()
+                    if saved.is_dir() and (saved == REPO_ROOT or saved.is_relative_to(WORKTREES_DIR)):
+                        return saved
+        except OSError:
+            pass
+        return REPO_ROOT
+
+    def set_active_repo_root(self, path: Path) -> None:
+        resolved = path.resolve()
+        if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
+            raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
+        with self.locked():
+            if self.use_in_memory():
+                self._mem_active_root = resolved
+                return
+            _atomic_write_text(self.active_worktree_file(), str(resolved))
+
+    def _get_turn_id_unlocked(self, root: Path | None = None) -> tuple[str, bool]:
+        key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
+        if self.use_in_memory():
+            existing = self._mem_turn_ids.get(key)
+            if existing:
+                return existing, False
+            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
+            self._mem_turn_ids[key] = new_id
+            return new_id, True
+        try:
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+            tid_file = self.state_dir() / f"turn_id_{digest}"
+            if tid_file.is_file():
+                saved = tid_file.read_text(encoding="utf-8").strip()
+                if saved:
+                    return saved, False
+            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
+            _atomic_write_text(tid_file, new_id)
+            return new_id, True
+        except OSError:
+            return "mcp-fallback", True
+
+    def _active_repo_root_unlocked(self) -> Path:
+        if self.use_in_memory():
+            if self._mem_active_root and self._mem_active_root.is_dir():
+                return self._mem_active_root
+            return REPO_ROOT
+        try:
+            wt_file = self.active_worktree_file()
+            if wt_file.is_file():
+                raw = wt_file.read_text(encoding="utf-8").strip()
+                if raw:
+                    saved = Path(raw).resolve()
+                    if saved.is_dir() and (saved == REPO_ROOT or saved.is_relative_to(WORKTREES_DIR)):
+                        return saved
+        except OSError:
+            pass
+        return REPO_ROOT
+
+    def get_turn_id(self, root: Path | None = None) -> tuple[str, bool]:
+        with self.locked():
+            return self._get_turn_id_unlocked(root=root)
+
+    def peek_turn_id(self, root: Path | None = None) -> str | None:
+        with self.locked():
+            key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
+            if self.use_in_memory():
+                return self._mem_turn_ids.get(key)
+            try:
+                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                tid_file = self.state_dir() / f"turn_id_{digest}"
+                if tid_file.is_file():
+                    saved = tid_file.read_text(encoding="utf-8").strip()
+                    return saved or None
+            except OSError:
+                pass
+            return None
+
+    def reset_turn_id(self, root: Path | None = None) -> None:
+        with self.locked():
+            key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
+            if self.use_in_memory():
+                self._mem_turn_ids.pop(key, None)
+                return
+            try:
+                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                (self.state_dir() / f"turn_id_{digest}").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+_STATE = SessionState()
+
+
 def _use_in_memory_state() -> bool:
-    return os.environ.get("MCP_IN_MEMORY_STATE", "").strip() == "1"
+    return _STATE.use_in_memory()
 
 
 def _state_dir() -> Path:
-    raw = os.environ.get("MCP_SESSION_ID", "").strip()
-    if raw:
-        scope = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw) or "default"
-    else:
-        scope = f"ppid-{os.getppid()}"
-    return Path(tempfile.gettempdir()) / f"party_quest_mcp_{scope}"
+    return _STATE.state_dir()
 
 
 def _active_worktree_file() -> Path:
-    return _state_dir() / "active_worktree"
+    return _STATE.active_worktree_file()
 
 
-def _turn_id_file() -> Path:
-    return _state_dir() / "turn_id"
+def _turn_id_file(root: Path | None = None) -> Path:
+    return _STATE.turn_id_file(root=root)
 
 
 def _active_repo_root() -> Path:
-    if _use_in_memory_state():
-        if _MEM_ACTIVE_ROOT and _MEM_ACTIVE_ROOT.is_dir():
-            return _MEM_ACTIVE_ROOT
-        return REPO_ROOT
-    try:
-        wt_file = _active_worktree_file()
-        if wt_file.is_file():
-            saved = Path(wt_file.read_text(encoding="utf-8").strip()).resolve()
-            if saved.is_dir() and (saved == REPO_ROOT or saved.is_relative_to(WORKTREES_DIR)):
-                return saved
-    except OSError:
-        pass
-    return REPO_ROOT
+    return _STATE.active_repo_root()
 
 
 def _set_active_repo_root(path: Path) -> None:
-    global _MEM_ACTIVE_ROOT
-    resolved = path.resolve()
-    if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
-        raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
-    if _use_in_memory_state():
-        _MEM_ACTIVE_ROOT = resolved
-        return
-    sdir = _state_dir()
-    sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _active_worktree_file().write_text(str(resolved), encoding="utf-8")
+    _STATE.set_active_repo_root(path)
 
 
-def _get_turn_id() -> tuple[str, bool]:
-    global _MEM_TURN_ID
-    if _use_in_memory_state():
-        if _MEM_TURN_ID:
-            return _MEM_TURN_ID, False
-        _MEM_TURN_ID = f"mcp-{uuid.uuid4().hex[:12]}"
-        return _MEM_TURN_ID, True
+def _get_turn_id(root: Path | None = None) -> tuple[str, bool]:
+    return _STATE.get_turn_id(root=root)
+
+
+def _reset_turn_id(root: Path | None = None) -> None:
+    _STATE.reset_turn_id(root=root)
+
+
+def _cleanup_stale_state_dirs(
+    base_dir: Path | None = None,
+    *,
+    ppid_ttl_seconds: float = PPID_STALE_TTL_SECONDS,
+    named_ttl_seconds: float = NAMED_STALE_TTL_SECONDS,
+) -> int:
+    """Remove orphaned party_quest_mcp_* state directories in tempdir.
+
+    Returns the number of directories removed.
+    """
+    tmp_root = base_dir if base_dir is not None else Path(tempfile.gettempdir())
+    own_dir = _STATE.state_dir().resolve()
+    now = time.time()
+    removed = 0
     try:
-        tid_file = _turn_id_file()
-        if tid_file.is_file():
-            saved = tid_file.read_text(encoding="utf-8").strip()
-            if saved:
-                return saved, False
-        new_id = f"mcp-{uuid.uuid4().hex[:12]}"
-        sdir = _state_dir()
-        sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tid_file.write_text(new_id, encoding="utf-8")
-        return new_id, True
+        entries = list(tmp_root.glob(f"{STATE_DIR_PREFIX}*"))
     except OSError:
-        return "mcp-fallback", True
-
-
-def _reset_turn_id() -> None:
-    global _MEM_TURN_ID
-    if _use_in_memory_state():
-        _MEM_TURN_ID = None
-        return
-    try:
-        _turn_id_file().unlink(missing_ok=True)
-    except OSError:
-        pass
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_dir() or entry.is_symlink() or entry.resolve() == own_dir:
+                continue
+            latest_mtime = entry.stat().st_mtime
+            for child in entry.iterdir():
+                try:
+                    latest_mtime = max(latest_mtime, child.stat().st_mtime)
+                except OSError:
+                    pass
+            age = now - latest_mtime
+            suffix = entry.name[len(STATE_DIR_PREFIX):]
+            m = re.fullmatch(r"(?:ppid|pid)-(\d+)", suffix)
+            if m:
+                if _pid_is_dead(int(m.group(1))) and age >= ppid_ttl_seconds:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            elif age >= named_ttl_seconds:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -156,21 +337,21 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return meta
 
 
-def _load_always_on_context() -> str:
-    root = _active_repo_root()
+def _load_always_on_context(root: Path | None = None) -> str:
+    target_root = root if root is not None else _active_repo_root()
     sections: list[str] = []
-    agents_md = root / ".agents/AGENTS.md"
+    agents_md = target_root / ".agents/AGENTS.md"
     if agents_md.is_file():
         sections.append(
             f"## .agents/AGENTS.md\n{agents_md.read_text(encoding='utf-8', errors='replace').strip()}"
         )
 
-    rules_dir = root / ".agents/rules"
+    rules_dir = target_root / ".agents/rules"
     other_rules: list[str] = []
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
             text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
-            rel = rule_file.relative_to(root).as_posix()
+            rel = rule_file.relative_to(target_root).as_posix()
             meta = _parse_frontmatter(text)
             if meta.get("trigger") == "always_on":
                 sections.append(f"## {rel}\n{text}")
@@ -178,12 +359,12 @@ def _load_always_on_context() -> str:
                 desc = meta.get("description", "")
                 other_rules.append(f"- {rel}: {desc}" if desc else f"- {rel}")
 
-    skills_dir = root / ".agents/skills"
+    skills_dir = target_root / ".agents/skills"
     skill_entries: list[str] = []
     if skills_dir.is_dir():
         for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
             text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
-            rel = skill_file.relative_to(root).as_posix()
+            rel = skill_file.relative_to(target_root).as_posix()
             meta = _parse_frontmatter(text)
             desc = meta.get("description", "")
             skill_entries.append(f"- {rel}: {desc}" if desc else f"- {rel}")
@@ -219,16 +400,24 @@ def _load_always_on_context() -> str:
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
 
 
-def _maybe_prepend_context(result: str) -> str:
+def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
     global _SENT_CONTEXT_KEY
-    ctx = _load_always_on_context()
+    target_root = root if root is not None else _active_repo_root()
+    ctx = _load_always_on_context(target_root)
     if not ctx:
         return result
-    key = (str(_active_repo_root()), hashlib.sha256(ctx.encode("utf-8")).hexdigest())
-    if _SENT_CONTEXT_KEY == key:
-        return result
-    _SENT_CONTEXT_KEY = key
+    key = (str(target_root), hashlib.sha256(ctx.encode("utf-8")).hexdigest())
+    with _STATE._lock:
+        if _SENT_CONTEXT_KEY == key:
+            return result
+        _SENT_CONTEXT_KEY = key
     return ctx + result
+
+
+def _prepend_context_for(result: str, root: Path, worktree: str) -> str:
+    if worktree.strip():
+        return _maybe_prepend_context(result, root=root)
+    return _maybe_prepend_context(result)
 
 
 def _with_repo_context(fn):
@@ -255,8 +444,8 @@ def _check_blocked_path(rel: Path, suffix: str, *, for_write: bool = False) -> s
     return None
 
 
-def _safe_path(rel_path: str, for_write: bool = False) -> Path:
-    active_root = _active_repo_root()
+def _safe_path(rel_path: str, for_write: bool = False, root: Path | None = None) -> Path:
+    active_root = root if root is not None else _active_repo_root()
     allowed_roots = list(dict.fromkeys([active_root, REPO_ROOT, *EXTRA_ROOTS]))
     raw = Path(rel_path).expanduser()
     p = (raw if raw.is_absolute() else active_root / raw).resolve()
@@ -468,22 +657,22 @@ def _load_review_store(root: Path):
     return mod
 
 
-def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
+def _run_before_bash_hook(command_line: str, cwd: Path, root: Path | None = None) -> tuple[bool, str]:
     """Run .agents/hooks/before-bash.py 1:1 with Antigravity's JSON contract."""
-    root = _active_repo_root()
-    hook = root / ".agents/hooks/before-bash.py"
+    target_root = root if root is not None else _active_repo_root()
+    hook = target_root / ".agents/hooks/before-bash.py"
     if not hook.is_file():
         return True, ""
     env, secrets = _mcp_env()
     payload = {
-        "workspacePaths": [str(root)],
+        "workspacePaths": [str(target_root)],
         "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
     }
     try:
         proc = subprocess.run(
             [sys.executable, str(hook)],
             input=json.dumps(payload),
-            cwd=root,
+            cwd=target_root,
             env=env,
             capture_output=True,
             text=True,
@@ -528,45 +717,47 @@ def _is_ui_turn_event(kind: str, value: str) -> bool:
     return False
 
 
-def _log_turn_event(kind: str, value: str) -> None:
+def _log_turn_event(kind: str, value: str, root: Path | None = None) -> None:
     """Record UI-relevant tool events directly into config.TURNS_DIR for
     ui-shots-on-stop.py without spawning log-turn.py (which would invoke
     Antigravity's agy wiki-reminder hook)."""
     if not _is_ui_turn_event(kind, value):
         return
-    root = _active_repo_root()
+    target_root = root if root is not None else _active_repo_root()
     try:
-        cfg = _load_hooks_config(root)
-        sid, is_new = _get_turn_id()
-        os.makedirs(cfg.TURNS_DIR, exist_ok=True)
-        log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
-        if is_new or not log_path.is_file():
-            header = {"start": time.time(), "prompt": f"mcp-turn-{sid}", "model": "gemini-mcp"}
-            log_path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+        cfg = _load_hooks_config(target_root)
         key = "command" if kind == "shell" else "path"
         entry = {"tool": kind, key: value}
-        with log_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        with _STATE.locked():
+            sid, is_new = _STATE._get_turn_id_unlocked(root=target_root)
+            os.makedirs(cfg.TURNS_DIR, exist_ok=True)
+            log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
+            needs_header = is_new or not log_path.is_file() or log_path.stat().st_size == 0
+            with log_path.open("a", encoding="utf-8") as f:
+                if needs_header:
+                    header = {"start": time.time(), "prompt": f"mcp-turn-{sid}", "model": "gemini-mcp"}
+                    f.write(json.dumps(header) + "\n")
+                f.write(json.dumps(entry) + "\n")
     except (OSError, RuntimeError):
         pass
 
 
-def _run_ui_shots_hook() -> tuple[bool, str]:
+def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
     """Run .agents/hooks/ui-shots-on-stop.py 1:1 with Antigravity's JSON contract."""
-    root = _active_repo_root()
-    hook = root / ".agents/hooks/ui-shots-on-stop.py"
+    target_root = root if root is not None else _active_repo_root()
+    hook = target_root / ".agents/hooks/ui-shots-on-stop.py"
     if not hook.is_file():
         return True, ""
-    sid, is_new = _get_turn_id()
-    if is_new:
+    sid = _STATE.peek_turn_id(root=target_root)
+    if not sid:
         return True, ""
     env, secrets = _mcp_env()
-    payload = {"conversationId": sid, "workspacePaths": [str(root)]}
+    payload = {"conversationId": sid, "workspacePaths": [str(target_root)]}
     try:
         proc = subprocess.run(
             [sys.executable, str(hook)],
             input=json.dumps(payload),
-            cwd=root,
+            cwd=target_root,
             env=env,
             capture_output=True,
             text=True,
@@ -610,10 +801,35 @@ def _current_branch(cwd: Path) -> str:
         raise ValueError(f"Failed to determine current git branch in {cwd}: {err}") from err
 
 
-def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"]) -> Path:
-    if repo == "party-quest":
+def _resolve_party_quest_root(worktree: str = "") -> Path:
+    """Resolve an explicit worktree override (branch name, 'main', or absolute path)
+    or fall back to the session's active party-quest root."""
+    cleaned = worktree.strip()
+    if not cleaned:
         return _active_repo_root()
+    raw_path = Path(cleaned).expanduser()
+    if raw_path.is_absolute():
+        resolved = raw_path.resolve()
+        if resolved.is_dir() and (resolved == REPO_ROOT or resolved.is_relative_to(WORKTREES_DIR)):
+            return resolved
+        raise ValueError(
+            f"Worktree path must be REPO_ROOT or an existing directory inside .claude/worktrees: {worktree}"
+        )
+    if cleaned == "main":
+        return REPO_ROOT
+    target = _validate_ref(cleaned, "worktree name")
+    wt_path = (WORKTREES_DIR / target).resolve()
+    if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
+        raise ValueError(f"Worktree not found: {wt_path}")
+    return wt_path
+
+
+def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"], worktree: str = "") -> Path:
+    if repo == "party-quest":
+        return _resolve_party_quest_root(worktree)
     if repo == "mcp-bridge":
+        if worktree.strip():
+            raise ValueError("worktree parameter is only valid when repo='party-quest'")
         return MCP_DIR
     raise ValueError(f"Invalid repo: {repo} (expected 'party-quest' or 'mcp-bridge')")
 
@@ -631,13 +847,15 @@ def worktree(
     """Manage party-quest git worktrees and roots: list, new, use, or done."""
     if action == "list":
         global _SENT_CONTEXT_KEY
-        _SENT_CONTEXT_KEY = None
+        with _STATE._lock:
+            _SENT_CONTEXT_KEY = None
         state_desc = "in-memory" if _use_in_memory_state() else str(_state_dir())
         lines = [
             f"ACTIVE_ROOT={_active_repo_root()}",
             f"REPO_ROOT={REPO_ROOT}",
             f"MCP_FILE={Path(__file__).resolve()}",
             f"STATE_DIR={state_desc}",
+            f"PID={os.getpid()}",
             *(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS),
             _run(["git", "worktree", "list"], cwd=REPO_ROOT),
         ]
@@ -651,21 +869,21 @@ def worktree(
             wt_path = (WORKTREES_DIR / target).resolve()
             if wt_path.is_dir():
                 _set_active_repo_root(wt_path)
-                _reset_turn_id()
+                _reset_turn_id(root=wt_path)
                 return f"{out}\nACTIVE_ROOT={wt_path}"
         return out
 
     if action == "use":
         if not branch.strip():
             _set_active_repo_root(REPO_ROOT)
-            _reset_turn_id()
+            _reset_turn_id(root=REPO_ROOT)
             return f"ACTIVE_ROOT={REPO_ROOT}"
         target = _validate_ref(branch, "branch name")
         wt_path = (WORKTREES_DIR / target).resolve()
         if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
             raise ValueError(f"Worktree not found: {wt_path}")
         _set_active_repo_root(wt_path)
-        _reset_turn_id()
+        _reset_turn_id(root=wt_path)
         return f"ACTIVE_ROOT={wt_path}"
 
     if action == "done":
@@ -673,9 +891,10 @@ def worktree(
         out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=REPO_ROOT, timeout=120)
         if out.startswith("exit_code=0\n"):
             wt_path = (WORKTREES_DIR / target).resolve()
+            _reset_turn_id(root=wt_path)
             if _active_repo_root() == wt_path:
                 _set_active_repo_root(REPO_ROOT)
-                _reset_turn_id()
+                _reset_turn_id(root=REPO_ROOT)
                 return f"{out}\nACTIVE_ROOT={REPO_ROOT}"
         return out
 
@@ -683,16 +902,16 @@ def worktree(
 
 
 @mcp.tool()
-def list_files(subdir: str = ".", max_results: int = 200) -> str:
-    """List files under subdir (git-tracked/untracked inside active repo root, or directory walk in extra roots)."""
-    active_root = _active_repo_root()
-    target = _safe_path(subdir)
+def list_files(subdir: str = ".", max_results: int = 200, worktree: str = "") -> str:
+    """List files under subdir (git-tracked/untracked inside active/specified repo root, or directory walk in extra roots)."""
+    active_root = _resolve_party_quest_root(worktree)
+    target = _safe_path(subdir, root=active_root)
     if target.is_relative_to(active_root):
         rel = target.relative_to(active_root).as_posix()
         cmd = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", rel]
         proc = subprocess.run(cmd, cwd=active_root, capture_output=True, text=True, shell=False)
         lines = [l for l in proc.stdout.splitlines() if not l.startswith("game/addons/")]
-        return _maybe_prepend_context("\n".join(lines[:max_results]))
+        return _prepend_context_for("\n".join(lines[:max_results]), active_root, worktree)
     skip = {".git", ".venv", "__pycache__", "node_modules"}
     matched_extra = next((r for r in EXTRA_ROOTS if target.is_relative_to(r)), target)
     lines = []
@@ -718,13 +937,14 @@ def list_files(subdir: str = ".", max_results: int = 200) -> str:
 
 @mcp.tool()
 def read_file(
-    path: str, start_line: int = 1, end_line: int = 300
+    path: str, start_line: int = 1, end_line: int = 300, worktree: str = ""
 ) -> str | list[TextContent | ImageContent]:
     """Read lines [start_line, end_line] (1-indexed) from a repo file, or return image content for images."""
-    p = _safe_path(path)
+    active_root = _resolve_party_quest_root(worktree)
+    p = _safe_path(path, root=active_root)
     if not p.is_file():
         raise ValueError(f"File not found: {path}")
-    in_party_quest = p.is_relative_to(REPO_ROOT)
+    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
     suffix = p.suffix.lower()
     if suffix in BINARY_IMAGE_SUFFIXES:
         size = p.stat().st_size
@@ -736,10 +956,13 @@ def read_file(
         # Clients that support ImageContent receive the image; in the Gemini desktop client
         # (which strips ImageContent), the owner inspects the generated contact sheet directly.
         if in_party_quest:
-            _log_turn_event("read", str(p))
+            if worktree.strip():
+                _log_turn_event("read", str(p), root=active_root)
+            else:
+                _log_turn_event("read", str(p))
         header = f"# {path} (image, {size} bytes, {mime})"
         if in_party_quest:
-            header = _maybe_prepend_context(header)
+            header = _prepend_context_for(header, active_root, worktree)
         return [
             TextContent(type="text", text=header),
             ImageContent(type="image", data=encoded, mime_type=mime),
@@ -748,7 +971,10 @@ def read_file(
     if size > MAX_READ_BYTES:
         raise ValueError(f"File exceeds {MAX_READ_BYTES} byte limit ({size} bytes): {path}")
     if in_party_quest:
-        _log_turn_event("read", str(p))
+        if worktree.strip():
+            _log_turn_event("read", str(p), root=active_root)
+        else:
+            _log_turn_event("read", str(p))
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     total = len(lines)
     start = max(1, start_line)
@@ -760,41 +986,48 @@ def read_file(
         end = min(total, max(start, end_line))
         numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
         out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
-    return _maybe_prepend_context(out) if in_party_quest else out
+    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
 
 
 @mcp.tool()
-@_with_repo_context
-def search_code(pattern: str, pathspec: str = ".") -> str:
-    """Regex search across the active party-quest root (excluding game/addons)."""
-    active_root = _active_repo_root()
-    target = _safe_path(pathspec).relative_to(active_root).as_posix()
-    return _run(
+def search_code(pattern: str, pathspec: str = ".", worktree: str = "") -> str:
+    """Regex search across the active (or specified) party-quest root (excluding game/addons)."""
+    active_root = _resolve_party_quest_root(worktree)
+    target = _safe_path(pathspec, root=active_root).relative_to(active_root).as_posix()
+    out = _run(
         ["git", "grep", "--untracked", "-nIE", "-e", pattern, "--", target, ":!game/addons"],
         cwd=active_root,
     )
+    return _prepend_context_for(out, active_root, worktree)
 
 
 @mcp.tool()
-def write_file(path: str, content: str) -> str:
-    """Write full contents to a file inside the active root or allowed extra root."""
-    p = _safe_path(path, for_write=True)
+def write_file(path: str, content: str, worktree: str = "") -> str:
+    """Write full contents to a file inside the active (or specified) root or allowed extra root."""
+    active_root = _resolve_party_quest_root(worktree)
+    p = _safe_path(path, for_write=True, root=active_root)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
-    in_party_quest = p.is_relative_to(REPO_ROOT)
+    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
     if in_party_quest:
-        _log_turn_event("edit", str(p))
+        if worktree.strip():
+            _log_turn_event("edit", str(p), root=active_root)
+        else:
+            _log_turn_event("edit", str(p))
     byte_count = len(content.encode("utf-8"))
     out = f"Wrote {byte_count} bytes to {path}"
-    return _maybe_prepend_context(out) if in_party_quest else out
+    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
 
 
 @mcp.tool()
-def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    """Replace an exact substring in an existing file inside the active root or allowed extra root."""
+def edit_file(
+    path: str, old_string: str, new_string: str, replace_all: bool = False, worktree: str = ""
+) -> str:
+    """Replace an exact substring in an existing file inside the active (or specified) root or allowed extra root."""
     if not old_string:
         raise ValueError("old_string must be non-empty")
-    p = _safe_path(path, for_write=True)
+    active_root = _resolve_party_quest_root(worktree)
+    p = _safe_path(path, for_write=True, root=active_root)
     if not p.is_file():
         raise ValueError(f"File not found: {path}")
     text = p.read_text(encoding="utf-8")
@@ -807,20 +1040,23 @@ def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = F
         )
     updated = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
     p.write_text(updated, encoding="utf-8")
-    in_party_quest = p.is_relative_to(REPO_ROOT)
+    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
     if in_party_quest:
-        _log_turn_event("edit", str(p))
+        if worktree.strip():
+            _log_turn_event("edit", str(p), root=active_root)
+        else:
+            _log_turn_event("edit", str(p))
     replaced = count if replace_all else 1
     out = f"Updated {path} ({replaced} replacement(s))"
-    return _maybe_prepend_context(out) if in_party_quest else out
+    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
 
 
 @mcp.tool()
-def git_status(repo: Literal["party-quest", "mcp-bridge"] = "party-quest") -> str:
-    """Show current branch and working tree status for party-quest (active root) or mcp-bridge."""
-    root = _resolve_git_root(repo)
+def git_status(repo: Literal["party-quest", "mcp-bridge"] = "party-quest", worktree: str = "") -> str:
+    """Show current branch and working tree status for party-quest (active/specified root) or mcp-bridge."""
+    root = _resolve_git_root(repo, worktree=worktree)
     out = _run(["git", "status", "-sb"], cwd=root)
-    return _maybe_prepend_context(out) if repo == "party-quest" else out
+    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
 
 @mcp.tool()
@@ -828,9 +1064,10 @@ def git_diff(
     path: str = "",
     staged: bool = False,
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    worktree: str = "",
 ) -> str:
-    """Show git diff for party-quest (active root) or mcp-bridge (optionally scoped to one file)."""
-    root = _resolve_git_root(repo)
+    """Show git diff for party-quest (active/specified root) or mcp-bridge (optionally scoped to one file)."""
+    root = _resolve_git_root(repo, worktree=worktree)
     cmd = ["git", "diff"]
     if staged:
         cmd.append("--cached")
@@ -841,10 +1078,10 @@ def git_diff(
                 raise ValueError("Path escapes MCP_DIR")
             rel = target.relative_to(MCP_DIR).as_posix()
         else:
-            rel = _safe_path(path).relative_to(root).as_posix()
+            rel = _safe_path(path, root=root).relative_to(root).as_posix()
         cmd.extend(["--", rel])
     out = _run(cmd, cwd=root)
-    return _maybe_prepend_context(out) if repo == "party-quest" else out
+    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
 
 def _stage_paths(
@@ -866,7 +1103,7 @@ def _stage_paths(
                 raise ValueError(f"{reason}: {raw_path}")
             rels.append(rel_path.as_posix())
         else:
-            target = _safe_path(raw_path, for_write=True)
+            target = _safe_path(raw_path, for_write=True, root=root)
             if not target.is_relative_to(root):
                 raise ValueError(f"Path is outside active repo root: {raw_path}")
             rels.append(target.relative_to(root).as_posix())
@@ -907,9 +1144,10 @@ def git_commit(
     message: str,
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
     paths: list[str] | None = None,
+    worktree: str = "",
 ) -> str:
     """Run repo checks/hooks, then stage (all or specified paths) and commit in party-quest or mcp-bridge."""
-    root = _resolve_git_root(repo)
+    root = _resolve_git_root(repo, worktree=worktree)
     if repo == "mcp-bridge":
         check = subprocess.run(
             [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
@@ -928,20 +1166,24 @@ def git_commit(
             return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
-    ok_ui, ui_reason = _run_ui_shots_hook()
+    ok_ui, ui_reason = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
     if not ok_ui:
-        return _maybe_prepend_context(ui_reason)
-    ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
+        return _prepend_context_for(ui_reason, root, worktree)
+    ok_hook, hook_note = (
+        _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root, root=root)
+        if worktree.strip()
+        else _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
+    )
     if not ok_hook:
-        return _maybe_prepend_context(hook_note)
+        return _prepend_context_for(hook_note, root, worktree)
     add_out = _stage_paths(root, "party-quest", paths)
     if not add_out.startswith("exit_code=0\n"):
-        return _maybe_prepend_context(f"Refused: git add failed:\n{add_out}")
+        return _prepend_context_for(f"Refused: git add failed:\n{add_out}", root, worktree)
     out = _run(["git", "commit", "-m", message], cwd=root)
     if out.startswith("exit_code=0\n"):
-        _reset_turn_id()
+        _reset_turn_id(root=root)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
-    return _maybe_prepend_context(res)
+    return _prepend_context_for(res, root, worktree)
 
 
 @mcp.tool()
@@ -949,9 +1191,10 @@ def git_push(
     remote: str = "origin",
     branch: str = "",
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    worktree: str = "",
 ) -> str:
     """Run hooks (for party-quest), then push the current (or specified) branch."""
-    root = _resolve_git_root(repo)
+    root = _resolve_git_root(repo, worktree=worktree)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
     target_branch = branch.strip() or _current_branch(root)
@@ -962,8 +1205,8 @@ def git_push(
         return _run(["git", "push", "--", remote, target_branch], cwd=MCP_DIR, timeout=60)
 
     if target_branch in {"main", "master", "HEAD"}:
-        return _maybe_prepend_context(
-            f"Refused: cannot push '{target_branch}'. Use a feature branch."
+        return _prepend_context_for(
+            f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
         )
     target_branch = _validate_ref(target_branch, "branch name")
     # Check open-PR status via REST API first so we avoid running before-bash.py
@@ -976,69 +1219,85 @@ def git_push(
     has_open_pr = _has_open_pr_api(root, target_branch)
     hook_note = ""
     if has_open_pr is True:
-        ok_pr_gate, hook_note = _run_before_bash_hook(
-            f"gh pr create --head {shlex.quote(target_branch)}", root
+        cmd_str = f"gh pr create --head {shlex.quote(target_branch)}"
+        ok_pr_gate, hook_note = (
+            _run_before_bash_hook(cmd_str, root, root=root)
+            if worktree.strip()
+            else _run_before_bash_hook(cmd_str, root)
         )
         if not ok_pr_gate:
-            return _maybe_prepend_context(hook_note)
+            return _prepend_context_for(hook_note, root, worktree)
     elif has_open_pr is None:
-        ok_hook, hook_note = _run_before_bash_hook(
-            f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", root
+        cmd_str = f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}"
+        ok_hook, hook_note = (
+            _run_before_bash_hook(cmd_str, root, root=root)
+            if worktree.strip()
+            else _run_before_bash_hook(cmd_str, root)
         )
         if not ok_hook:
-            return _maybe_prepend_context(hook_note)
+            return _prepend_context_for(hook_note, root, worktree)
     out = _run(["git", "push", "-u", "--", remote, target_branch], cwd=root, timeout=60)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
-    return _maybe_prepend_context(res)
+    return _prepend_context_for(res, root, worktree)
 
 
 @mcp.tool()
-@_with_repo_context
-def create_pr(title: str, body: str, base: str = "main", draft: bool = False) -> str:
-    """Run UI-shot and before-bash.py hooks, then open a GitHub PR for the active party-quest branch."""
-    active_root = _active_repo_root()
+def create_pr(
+    title: str, body: str, base: str = "main", draft: bool = False, worktree: str = ""
+) -> str:
+    """Run UI-shot and before-bash.py hooks, then open a GitHub PR for the active (or specified) party-quest branch."""
+    active_root = _resolve_party_quest_root(worktree)
     branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
-        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+        return _prepend_context_for(
+            f"Refused: currently on '{branch}'. Switch to a feature branch first.", active_root, worktree
+        )
     base_ref = _validate_ref(base, "base branch")
-    ok_ui, ui_reason = _run_ui_shots_hook()
+    ok_ui, ui_reason = _run_ui_shots_hook(root=active_root) if worktree.strip() else _run_ui_shots_hook()
     if not ok_ui:
-        return ui_reason
+        return _prepend_context_for(ui_reason, active_root, worktree)
     cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
     if draft:
         cmd.append("--draft")
-    ok_hook, hook_note = _run_before_bash_hook(shlex.join(cmd), active_root)
+    ok_hook, hook_note = (
+        _run_before_bash_hook(shlex.join(cmd), active_root, root=active_root)
+        if worktree.strip()
+        else _run_before_bash_hook(shlex.join(cmd), active_root)
+    )
     if not ok_hook:
-        return hook_note
+        return _prepend_context_for(hook_note, active_root, worktree)
     api_out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
     out = api_out if api_out is not None else _run(cmd, cwd=active_root, timeout=60)
-    return f"{hook_note}\n{out}".strip() if hook_note else out
+    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    return _prepend_context_for(res, active_root, worktree)
 
 
 @mcp.tool()
-@_with_repo_context
-def stack_link(top_branch: str = "") -> str:
+def stack_link(top_branch: str = "", worktree: str = "") -> str:
     """Link a stack of open GitHub PRs bottom-to-top via .agents/bin/stack-link.sh."""
     # Note: stack-link.sh invokes `gh` CLI directly and may hit macOS Keychain
     # TLS failures in sandboxed MCP subprocesses when GH_TOKEN isn't enough.
-    active_root = _active_repo_root()
+    active_root = _resolve_party_quest_root(worktree)
     branch = _validate_ref(top_branch or _current_branch(active_root), "top branch", disallow_main=True)
-    return _run(["./.agents/bin/stack-link.sh", branch], cwd=active_root, timeout=60)
+    out = _run(["./.agents/bin/stack-link.sh", branch], cwd=active_root, timeout=60)
+    return _prepend_context_for(out, active_root, worktree)
 
 
 @mcp.tool()
-@_with_repo_context
 def review(
     action: Literal["context", "record"],
     base: str = "origin/main",
     previous_sha: str = "",
     report: str = "",
+    worktree: str = "",
 ) -> str:
     """Gather context for ('context') or validate and record ('record') an independent subagent code review."""
-    active_root = _active_repo_root()
+    active_root = _resolve_party_quest_root(worktree)
     branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
-        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+        return _prepend_context_for(
+            f"Refused: currently on '{branch}'. Switch to a feature branch first.", active_root, worktree
+        )
     base_ref = _validate_ref(base, "base ref")
     cfg = _load_hooks_config(active_root)
     store = _load_review_store(active_root)
@@ -1102,7 +1361,7 @@ def review(
             rel_rule = rule_path.relative_to(active_root).as_posix()
             parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
         parts.append(f"== review-context.sh ==\n{ctx_out}")
-        return "\n\n".join(parts)
+        return _prepend_context_for("\n\n".join(parts), active_root, worktree)
 
     if action == "record":
         cleaned = report.strip()
@@ -1110,50 +1369,59 @@ def review(
             raise ValueError("report must be non-empty when action='record'")
         ok, msg = store.record_review_report(str(active_root), branch, base_ref, cleaned, expected_sha=tip)
         if not ok:
-            return f"Refused: {msg}"
+            return _prepend_context_for(f"Refused: {msg}", active_root, worktree)
         has_blocking_fn = getattr(cfg, "has_blocking_findings", lambda t: cfg.BLOCKING_TAG in t)
         blocking = has_blocking_fn(cleaned)
         status = "has blocking findings" if blocking else "clean (no blocking findings)"
-        return f"Recorded review for {branch}@{tip} against {base_ref} ({status})."
+        return _prepend_context_for(
+            f"Recorded review for {branch}@{tip} against {base_ref} ({status}).", active_root, worktree
+        )
 
     raise ValueError(f"Invalid review action: {action}")
 
 
 @mcp.tool()
-@_with_repo_context
 def run_tests(
     suite: Literal["check", "game", "go", "ui_gallery"] = "check",
     target: str = "",
     base: str = "",
     all_subsystems: bool = False,
+    worktree: str = "",
 ) -> str:
-    """Run checks/tests in the active party-quest root: check, game, go (target='relay'|'backend'), or ui_gallery."""
-    active_root = _active_repo_root()
+    """Run checks/tests in the active (or specified) party-quest root: check, game, go (target='relay'|'backend'), or ui_gallery."""
+    active_root = _resolve_party_quest_root(worktree)
     if suite == "check":
         extra_env = {"BASE": _validate_ref(base, "base ref")} if base.strip() else None
         cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
-        return _run(cmd, timeout=300, extra_env=extra_env)
+        out = _run(cmd, cwd=active_root, timeout=300, extra_env=extra_env)
+        return _prepend_context_for(out, active_root, worktree)
 
     if suite == "game":
         test_target = target.strip() or "res://tests"
         if ".." in test_target or not re.fullmatch(r"res://tests(/[A-Za-z0-9_./-]+)?", test_target):
             raise ValueError("target must match res://tests[/subpath]")
-        return _run(["./run-tests.sh", test_target], cwd=active_root / "game", timeout=240)
+        out = _run(["./run-tests.sh", test_target], cwd=active_root / "game", timeout=240)
+        return _prepend_context_for(out, active_root, worktree)
 
     if suite == "go":
         subsystem = target.strip()
         if subsystem not in {"relay", "backend"}:
             raise ValueError("target must be 'relay' or 'backend' when suite='go'")
-        return _run(["go", "test", "./..."], cwd=active_root / subsystem, timeout=180)
+        out = _run(["go", "test", "./..."], cwd=active_root / subsystem, timeout=180)
+        return _prepend_context_for(out, active_root, worktree)
 
     if suite == "ui_gallery":
         out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=45)
         if out.startswith("exit_code=0\n"):
-            _log_turn_event("shell", "./game/ui-gallery.sh")
-        return out
+            if worktree.strip():
+                _log_turn_event("shell", "./game/ui-gallery.sh", root=active_root)
+            else:
+                _log_turn_event("shell", "./game/ui-gallery.sh")
+        return _prepend_context_for(out, active_root, worktree)
 
     raise ValueError(f"Invalid test suite: {suite}")
 
 
 if __name__ == "__main__":
+    _cleanup_stale_state_dirs()
     mcp.run(transport="stdio")
