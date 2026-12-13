@@ -8,9 +8,12 @@ import json
 import os
 import re
 import shlex
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -211,6 +214,62 @@ def _scrub(text: str, secrets: dict[str, str]) -> str:
         if secret:
             text = text.replace(secret, "[REDACTED]")
     return text
+
+
+def _github_repo_slug(cwd: Path) -> str | None:
+    """Return 'owner/repo' parsed from origin remote URL, or None."""
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
+    return m.group(1) if m else None
+
+
+def _create_github_pr_api(
+    cwd: Path, head: str, base: str, title: str, body: str, draft: bool
+) -> str | None:
+    """Create a GitHub PR via REST API using Python OpenSSL (bypasses Go/gh
+    macOS Keychain TLS OSStatus -26276 in sandboxed MCP subprocesses).
+    Returns formatted output string, or None to fall back to gh CLI."""
+    env, secrets = _mcp_env()
+    token = env.get("GH_TOKEN", "").strip()
+    slug = _github_repo_slug(cwd)
+    if not token or not slug:
+        return None
+    payload = json.dumps(
+        {"title": title, "body": body, "head": head, "base": base, "draft": draft}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{slug}/pulls",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "party-quest-mcp",
+        },
+    )
+    cafile = "/etc/ssl/cert.pem" if os.path.isfile("/etc/ssl/cert.pem") else None
+    ctx = ssl.create_default_context(cafile=cafile)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            url = data.get("html_url", "")
+            return f"exit_code=0\n{url}"
+    except urllib.error.HTTPError as err:
+        detail = _scrub(err.read().decode("utf-8", errors="replace").strip(), secrets)
+        return f"exit_code=1\nGitHub API HTTP {err.code}: {detail}"
+    except (urllib.error.URLError, OSError) as err:
+        return f"exit_code=1\nGitHub API request failed: {_scrub(str(err), secrets)}"
 
 
 def _run(
@@ -643,7 +702,8 @@ def create_pr(title: str, body: str, base: str = "main", draft: bool = False) ->
     ok_hook, hook_note = _run_before_bash_hook(shlex.join(cmd), active_root)
     if not ok_hook:
         return hook_note
-    out = _run(cmd, cwd=active_root, timeout=60)
+    api_out = _create_github_pr_api(active_root, branch, base, title, body, draft)
+    out = api_out if api_out is not None else _run(cmd, cwd=active_root, timeout=60)
     return f"{hook_note}\n{out}".strip() if hook_note else out
 
 
