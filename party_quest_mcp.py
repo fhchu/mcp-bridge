@@ -3,6 +3,7 @@
 
 import functools
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -113,6 +114,14 @@ def _load_always_on_context() -> str:
             + ", ".join(other_rules)
         )
 
+    sections.append(
+        "## MCP reviewer workflow\n"
+        "Before `create_pr` (or pushing to a branch with an open PR), call `get_review_context`, "
+        "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
+        "returned instructions and context, and record its exact report via `record_review` "
+        "(never self-review)."
+    )
+
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
 
 
@@ -204,7 +213,7 @@ def _scrub(text: str, secrets: dict[str, str]) -> str:
     return text
 
 
-def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
+def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180, max_chars: int = 20_000) -> str:
     run_cwd = cwd if cwd is not None else _active_repo_root()
     env, secrets = _mcp_env()
     proc = subprocess.run(
@@ -217,9 +226,57 @@ def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
         shell=False,
     )
     out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
-    if len(out) > 20_000:
-        out = out[:8_000] + "\n...[truncated]...\n" + out[-10_000:]
+    if len(out) > max_chars:
+        head = max_chars // 2 - 1_000
+        tail = max_chars - head
+        out = out[:head] + "\n...[truncated]...\n" + out[-tail:]
     return f"exit_code={proc.returncode}\n{out}"
+
+
+def _load_hooks_config(root: Path):
+    cfg_path = root / ".agents/hooks/config.py"
+    spec = importlib.util.spec_from_file_location("party_quest_hooks_config", cfg_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {cfg_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _diff_hash(root: Path, base: str, sha: str) -> str:
+    out = subprocess.run(
+        ["git", "-C", str(root), "diff", "--no-ext-diff", f"{base}...{sha}"],
+        capture_output=True,
+        check=True,
+    )
+    return hashlib.sha256(out.stdout).hexdigest()
+
+
+def _latest_ancestor_review(root: Path, cfg, branch: str, base: str, tip: str) -> str | None:
+    if not os.path.isdir(cfg.REVIEWED_DIR):
+        return None
+    candidates: list[str] = []
+    for sha in os.listdir(cfg.REVIEWED_DIR):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == tip:
+            continue
+        path = os.path.join(cfg.REVIEWED_DIR, sha)
+        if not os.path.isfile(path + cfg.REPORT_SUFFIX):
+            continue
+        try:
+            parts = Path(path).read_text(encoding="utf-8", errors="replace").split()
+        except OSError:
+            continue
+        if len(parts) < 2 or parts[0] != branch or parts[1] != base:
+            continue
+        is_anc = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, tip],
+            capture_output=True,
+        ).returncode == 0
+        if is_anc:
+            candidates.append(sha)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda s: os.path.getmtime(os.path.join(cfg.REVIEWED_DIR, s)))
 
 
 def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
@@ -588,8 +645,8 @@ def create_pr(title: str, body: str, base: str = "main", draft: bool = False) ->
 
 @mcp.tool()
 @_with_repo_context
-def run_review(base: str = "origin/main") -> str:
-    """Run .agents/bin/review.py on the active party-quest branch to satisfy before-bash.py's reviewer gate."""
+def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str:
+    """Gather reviewer.md + review-context.sh output for the active branch so an independent invoke_subagent can review it."""
     active_root = _active_repo_root()
     branch = subprocess.check_output(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
@@ -598,10 +655,91 @@ def run_review(base: str = "origin/main") -> str:
         return f"Refused: currently on '{branch}'. Switch to a feature branch first."
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
         raise ValueError(f"Invalid base ref: {base}")
-    cmd = [sys.executable, "./.agents/bin/review.py", str(active_root), branch, base]
-    out = _run(cmd, cwd=active_root, timeout=300)
-    _log_turn_event("run_command", {"CommandLine": shlex.join(cmd)})
-    return out
+    if previous_sha and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
+        raise ValueError(f"Invalid previous_sha: {previous_sha}")
+    cfg = _load_hooks_config(active_root)
+    tip = subprocess.check_output(
+        ["git", "-C", str(active_root), "rev-parse", branch], text=True
+    ).strip()
+    prev = previous_sha or _latest_ancestor_review(active_root, cfg, branch, base, tip)
+    cmd = ["./.agents/bin/review-context.sh", str(active_root), branch, base]
+    if prev:
+        cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
+    ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=80_000)
+    reviewer_md_path = active_root / ".agents/agents/reviewer.md"
+    reviewer_md = (
+        reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
+        if reviewer_md_path.is_file()
+        else ""
+    )
+    expected_last = (
+        cfg.LINE_FORMAT.replace("<branch>", branch)
+        .replace("<full sha>", tip)
+        .replace("<base>", base)
+    )
+    header = (
+        f"WORKTREE={active_root}\n"
+        f"BRANCH={branch}\n"
+        f"TIP_SHA={tip}\n"
+        f"BASE={base}\n"
+        f"PREVIOUS_SHA={prev or 'none'}\n"
+        f"REQUIRED_LAST_LINE={expected_last}\n"
+        "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
+        "The subagent must follow reviewer.md below and end its report with REQUIRED_LAST_LINE verbatim. "
+        "Then pass the subagent's full report to record_review(report=..., base=...)."
+    )
+    parts = [header]
+    if reviewer_md:
+        parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
+    parts.append(f"== review-context.sh ==\n{ctx_out}")
+    return "\n\n".join(parts)
+
+
+@mcp.tool()
+@_with_repo_context
+def record_review(report: str, base: str = "origin/main") -> str:
+    """Validate and record an independent subagent's review report into config.REVIEWED_DIR for before-bash.py."""
+    active_root = _active_repo_root()
+    branch = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
+    ).strip()
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
+        raise ValueError(f"Invalid base ref: {base}")
+    cfg = _load_hooks_config(active_root)
+    tip = subprocess.check_output(
+        ["git", "-C", str(active_root), "rev-parse", branch], text=True
+    ).strip()
+    cleaned = report.strip()
+    lines = cleaned.splitlines()
+    last_line_re = re.compile(
+        cfg.LINE_FORMAT
+        .replace("<branch>", r"(\S+)")
+        .replace("<full sha>", r"([0-9a-f]{40})")
+        .replace("<base>", r"(\S+)")
+    )
+    found = last_line_re.fullmatch(lines[-1].strip()) if lines else None
+    if not found or found.group(1) != branch or found.group(2) != tip or found.group(3) != base:
+        expected = (
+            cfg.LINE_FORMAT.replace("<branch>", branch)
+            .replace("<full sha>", tip)
+            .replace("<base>", base)
+        )
+        return f"Refused: report's last line must be '{expected}'; nothing recorded."
+    os.makedirs(cfg.REVIEWED_DIR, exist_ok=True)
+    Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.REPORT_SUFFIX)).write_text(
+        cleaned + "\n", encoding="utf-8"
+    )
+    Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.HASH_SUFFIX)).write_text(
+        _diff_hash(active_root, base, tip) + "\n", encoding="utf-8"
+    )
+    Path(os.path.join(cfg.REVIEWED_DIR, tip)).write_text(
+        f"{branch} {base}\n", encoding="utf-8"
+    )
+    blocking = cfg.BLOCKING_TAG in cleaned
+    status = "has blocking findings" if blocking else "clean (no blocking findings)"
+    return f"Recorded review for {branch}@{tip} against {base} ({status})."
 
 
 @mcp.tool()
@@ -694,7 +832,7 @@ def run_go_tests(subsystem: str) -> str:
     if subsystem not in {"relay", "backend"}:
         raise ValueError("subsystem must be 'relay' or 'backend'")
     out = _run(["go", "test", "./..."], cwd=_active_repo_root() / subsystem, timeout=180)
-    _log_turn_event("run_command", {"CommandLine": f"go test ./..."})
+    _log_turn_event("run_command", {"CommandLine": "go test ./..."})
     return out
 
 
