@@ -592,6 +592,155 @@ def _create_github_pr_api(
         return f"exit_code=1\nGitHub API request failed: {_scrub(str(err), secrets)}"
 
 
+def _github_api_get(
+    cwd: Path,
+    endpoint: str,
+    *,
+    params: dict[str, str | int] | None = None,
+    accept: str = "application/vnd.github+json",
+    timeout: int = 20,
+) -> tuple[bool, object]:
+    """Perform a GET request to the GitHub REST API for cwd's origin repo.
+    Returns (True, parsed_json_or_text) on success or (False, error_message) on failure."""
+    env, secrets = _mcp_env()
+    token = env.get("GH_TOKEN", "").strip()
+    if not token:
+        return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
+    slug = _github_repo_slug(cwd)
+    if not slug or "/" not in slug:
+        return False, "exit_code=1\nCould not determine GitHub owner/repo from git origin remote."
+    url = f"https://api.github.com/repos/{slug}/{endpoint.lstrip('/')}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": accept,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "party-quest-mcp",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if accept == "application/vnd.github+json":
+                return True, json.loads(raw)
+            return True, raw
+    except urllib.error.HTTPError as err:
+        detail = _scrub(err.read().decode("utf-8", errors="replace").strip(), secrets)
+        return False, f"exit_code=1\nGitHub API HTTP {err.code}: {detail}"
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
+        return False, f"exit_code=1\nGitHub API request failed: {_scrub(str(err), secrets)}"
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    head = max_chars // 2 - 1_000
+    tail = max_chars - head
+    return text[:head] + "\n...[truncated]...\n" + text[-tail:]
+
+
+def _format_pr_list(prs: list[dict], state: str) -> str:
+    if not prs:
+        return f"exit_code=0\nNo {state} pull requests found."
+    lines = ["exit_code=0"]
+    for pr in prs:
+        num = pr.get("number", "?")
+        pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
+        draft_tag = " [draft]" if pr.get("draft") else ""
+        title = pr.get("title", "")
+        head_ref = (pr.get("head") or {}).get("ref", "?")
+        base_ref = (pr.get("base") or {}).get("ref", "?")
+        author = (pr.get("user") or {}).get("login", "?")
+        updated = pr.get("updated_at", "")
+        url = pr.get("html_url", "")
+        lines.append(
+            f"#{num} ({pr_state}{draft_tag}) {title}\n"
+            f"  {head_ref} -> {base_ref} | by @{author} | updated {updated}\n"
+            f"  {url}"
+        )
+    return "\n".join(lines)
+
+
+def _format_pr_detail(
+    pr: dict,
+    *,
+    files: list[dict] | None = None,
+    reviews: list[dict] | None = None,
+    review_comments: list[dict] | None = None,
+    issue_comments: list[dict] | None = None,
+    diff: str | None = None,
+) -> str:
+    num = pr.get("number", "?")
+    pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
+    draft_tag = " [draft]" if pr.get("draft") else ""
+    head_ref = (pr.get("head") or {}).get("ref", "?")
+    head_sha = ((pr.get("head") or {}).get("sha") or "")[:12]
+    base_ref = (pr.get("base") or {}).get("ref", "?")
+    author = (pr.get("user") or {}).get("login", "?")
+    labels = ", ".join(lbl.get("name", "") for lbl in (pr.get("labels") or []) if lbl.get("name"))
+    parts = [
+        f"exit_code=0\n"
+        f"PR #{num}: {pr.get('title', '')}\n"
+        f"State: {pr_state}{draft_tag}\n"
+        f"Branches: {head_ref} ({head_sha}) -> {base_ref}\n"
+        f"Author: @{author}\n"
+        f"URL: {pr.get('html_url', '')}\n"
+        f"Created: {pr.get('created_at', '')} | Updated: {pr.get('updated_at', '')}\n"
+        f"Stats: +{pr.get('additions', 0)} / -{pr.get('deletions', 0)} across {pr.get('changed_files', 0)} file(s)"
+    ]
+    if labels:
+        parts[0] += f"\nLabels: {labels}"
+    if pr.get("mergeable_state"):
+        parts[0] += f"\nMergeable state: {pr.get('mergeable_state')}"
+    body = (pr.get("body") or "").strip()
+    parts.append(f"== Description ==\n{body or '(empty)'}")
+
+    if files is not None:
+        if files:
+            file_lines = [
+                f"- {f.get('filename', '?')} ({f.get('status', '?')}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})"
+                for f in files
+            ]
+            parts.append("== Changed Files ==\n" + "\n".join(file_lines))
+        else:
+            parts.append("== Changed Files ==\n(none)")
+
+    if reviews is not None or review_comments is not None or issue_comments is not None:
+        comment_blocks: list[str] = []
+        for rev in reviews or []:
+            r_user = (rev.get("user") or {}).get("login", "?")
+            r_state = rev.get("state", "?")
+            r_body = (rev.get("body") or "").strip()
+            r_time = rev.get("submitted_at", "")
+            if r_body or r_state != "COMMENTED":
+                line = f"[Review: {r_state}] @{r_user} ({r_time})"
+                if r_body:
+                    line += f"\n{r_body}"
+                comment_blocks.append(line)
+        for rc in review_comments or []:
+            c_user = (rc.get("user") or {}).get("login", "?")
+            c_path = rc.get("path", "?")
+            c_line = rc.get("line") or rc.get("original_line") or "?"
+            c_time = rc.get("created_at", "")
+            c_body = (rc.get("body") or "").strip()
+            comment_blocks.append(f"[Inline {c_path}:{c_line}] @{c_user} ({c_time})\n{c_body}")
+        for ic in issue_comments or []:
+            c_user = (ic.get("user") or {}).get("login", "?")
+            c_time = ic.get("created_at", "")
+            c_body = (ic.get("body") or "").strip()
+            comment_blocks.append(f"[Comment] @{c_user} ({c_time})\n{c_body}")
+        parts.append("== Reviews & Comments ==\n" + ("\n\n".join(comment_blocks) if comment_blocks else "(none)"))
+
+    if diff is not None:
+        parts.append(f"== Diff ==\n{_truncate_text(diff.strip(), 25_000)}")
+
+    return "\n\n".join(parts)
+
+
 def _run(
     cmd: list[str],
     cwd: Path | None = None,
@@ -1270,6 +1419,106 @@ def create_pr(
     out = api_out if api_out is not None else _run(cmd, cwd=active_root, timeout=60)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
     return _prepend_context_for(res, active_root, worktree)
+
+
+@mcp.tool()
+def view_prs(
+    number: int = 0,
+    state: Literal["open", "closed", "all"] = "open",
+    base: str = "",
+    head: str = "",
+    limit: int = 20,
+    include_files: bool = False,
+    include_comments: bool = False,
+    include_diff: bool = False,
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    worktree: str = "",
+) -> str:
+    """List GitHub PRs (number=0) or view details for a specific PR (number>0) via the GitHub REST API."""
+    if number < 0:
+        raise ValueError("number must be >= 0")
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100")
+    root = _resolve_git_root(repo, worktree=worktree)
+
+    if number == 0:
+        params: dict[str, str | int] = {"state": state, "per_page": limit}
+        if base.strip():
+            params["base"] = _validate_ref(base, "base branch")
+        if head.strip():
+            cleaned_head = head.strip()
+            if ":" in cleaned_head:
+                owner_part, branch_part = cleaned_head.split(":", 1)
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner_part):
+                    raise ValueError(f"Invalid head owner: {owner_part}")
+                params["head"] = f"{owner_part}:{_validate_ref(branch_part, 'head branch')}"
+            else:
+                branch_part = _validate_ref(cleaned_head, "head branch")
+                slug = _github_repo_slug(root)
+                owner_part = slug.split("/", 1)[0] if slug and "/" in slug else ""
+                params["head"] = f"{owner_part}:{branch_part}" if owner_part else branch_part
+        ok, data = _github_api_get(root, "pulls", params=params)
+        if not ok:
+            out = str(data)
+        else:
+            out = _format_pr_list(data if isinstance(data, list) else [], state)
+        return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+
+    ok, pr_data = _github_api_get(root, f"pulls/{number}")
+    if not ok:
+        out = str(pr_data)
+        return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+    pr_dict = pr_data if isinstance(pr_data, dict) else {}
+
+    files: list[dict] | None = None
+    if include_files:
+        ok_f, f_data = _github_api_get(root, f"pulls/{number}/files", params={"per_page": 100})
+        if not ok_f:
+            out = str(f_data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        files = f_data if isinstance(f_data, list) else []
+
+    reviews: list[dict] | None = None
+    review_comments: list[dict] | None = None
+    issue_comments: list[dict] | None = None
+    if include_comments:
+        ok_r, r_data = _github_api_get(root, f"pulls/{number}/reviews", params={"per_page": 100})
+        if not ok_r:
+            out = str(r_data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        reviews = r_data if isinstance(r_data, list) else []
+
+        ok_rc, rc_data = _github_api_get(root, f"pulls/{number}/comments", params={"per_page": 100})
+        if not ok_rc:
+            out = str(rc_data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        review_comments = rc_data if isinstance(rc_data, list) else []
+
+        ok_ic, ic_data = _github_api_get(root, f"issues/{number}/comments", params={"per_page": 100})
+        if not ok_ic:
+            out = str(ic_data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        issue_comments = ic_data if isinstance(ic_data, list) else []
+
+    diff: str | None = None
+    if include_diff:
+        ok_d, d_data = _github_api_get(
+            root, f"pulls/{number}", accept="application/vnd.github.v3.diff", timeout=30
+        )
+        if not ok_d:
+            out = str(d_data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        diff = str(d_data)
+
+    out = _format_pr_detail(
+        pr_dict,
+        files=files,
+        reviews=reviews,
+        review_comments=review_comments,
+        issue_comments=issue_comments,
+        diff=diff,
+    )
+    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
 
 @mcp.tool()

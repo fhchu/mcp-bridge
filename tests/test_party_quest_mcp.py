@@ -417,5 +417,101 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         self.assertTrue(named_recent.exists())
 
 
+class ViewPrsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        self.root.mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(pqm, "REPO_ROOT", self.root),
+            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
+            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_github_repo_slug", return_value="owner/party-quest"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_view_prs_lists_open_prs_and_normalizes_head(self) -> None:
+        sample = [
+            {
+                "number": 42,
+                "state": "open",
+                "draft": True,
+                "title": "Add lobby chat",
+                "head": {"ref": "feat/lobby-chat"},
+                "base": {"ref": "main"},
+                "user": {"login": "felicity"},
+                "updated_at": "2026-12-13T10:00:00Z",
+                "html_url": "https://example.com/pull/42",
+            }
+        ]
+        with mock.patch.object(pqm, "_github_api_get", return_value=(True, sample)) as api_mock:
+            out = pqm.view_prs(state="open", head="feat/lobby-chat", base="main", limit=10)
+        api_mock.assert_called_once_with(
+            self.root,
+            "pulls",
+            params={"state": "open", "per_page": 10, "base": "main", "head": "owner:feat/lobby-chat"},
+        )
+        self.assertIn("#42 (open [draft]) Add lobby chat", out)
+        self.assertIn("feat/lobby-chat -> main | by @felicity", out)
+
+    def test_view_prs_detail_with_files_comments_and_diff(self) -> None:
+        pr_obj = {
+            "number": 7,
+            "state": "closed",
+            "merged_at": "2026-12-12T12:00:00Z",
+            "draft": False,
+            "title": "Fix relay reconnect",
+            "body": "Handles transient disconnects.",
+            "head": {"ref": "fix/reconnect", "sha": "abcdef1234567890"},
+            "base": {"ref": "main"},
+            "user": {"login": "alice"},
+            "labels": [{"name": "bug"}],
+            "mergeable_state": "clean",
+            "additions": 12,
+            "deletions": 3,
+            "changed_files": 1,
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-12T12:00:00Z",
+            "html_url": "https://example.com/pull/7",
+        }
+        responses = [
+            (True, pr_obj),
+            (True, [{"filename": "relay/main.go", "status": "modified", "additions": 12, "deletions": 3}]),
+            (True, [{"user": {"login": "bob"}, "state": "APPROVED", "body": "LGTM", "submitted_at": "2026-12-12T11:00:00Z"}]),
+            (True, [{"user": {"login": "bob"}, "path": "relay/main.go", "line": 42, "body": "Nice catch", "created_at": "2026-12-12T10:30:00Z"}]),
+            (True, [{"user": {"login": "alice"}, "body": "Ready for review", "created_at": "2026-12-11T01:00:00Z"}]),
+            (True, "diff --git a/relay/main.go b/relay/main.go\n+retry()\n"),
+        ]
+        with mock.patch.object(pqm, "_github_api_get", side_effect=responses) as api_mock:
+            out = pqm.view_prs(number=7, include_files=True, include_comments=True, include_diff=True)
+        self.assertEqual(api_mock.call_count, 6)
+        self.assertIn("PR #7: Fix relay reconnect", out)
+        self.assertIn("State: merged", out)
+        self.assertIn("Labels: bug", out)
+        self.assertIn("relay/main.go (modified, +12/-3)", out)
+        self.assertIn("[Review: APPROVED] @bob", out)
+        self.assertIn("[Inline relay/main.go:42] @bob", out)
+        self.assertIn("[Comment] @alice", out)
+        self.assertIn("+retry()", out)
+
+    def test_view_prs_validates_args_and_handles_missing_token(self) -> None:
+        with self.assertRaises(ValueError):
+            pqm.view_prs(number=-1)
+        with self.assertRaises(ValueError):
+            pqm.view_prs(limit=0)
+        with self.assertRaises(ValueError):
+            pqm.view_prs(limit=101)
+        with mock.patch.object(pqm, "_mcp_env", return_value=({}, {})):
+            out = pqm.view_prs()
+        self.assertIn("GH_TOKEN is not configured", out)
+
+
 if __name__ == "__main__":
     unittest.main()
