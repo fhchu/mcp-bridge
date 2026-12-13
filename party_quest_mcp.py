@@ -143,7 +143,6 @@ def list_roots() -> str:
 
 
 @mcp.tool()
-@_with_repo_context
 def list_files(subdir: str = ".", max_results: int = 200) -> str:
     """List files under subdir (git-tracked/untracked inside REPO_ROOT, or directory walk in extra roots)."""
     target = _safe_path(subdir)
@@ -152,7 +151,7 @@ def list_files(subdir: str = ".", max_results: int = 200) -> str:
         cmd = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", rel]
         proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, shell=False)
         lines = [l for l in proc.stdout.splitlines() if not l.startswith("game/addons/")]
-        return "\n".join(lines[:max_results])
+        return _maybe_prepend_context("\n".join(lines[:max_results]))
     skip = {".git", ".venv", "__pycache__", "node_modules"}
     lines = []
     for root, dirs, files in os.walk(target):
@@ -165,7 +164,6 @@ def list_files(subdir: str = ".", max_results: int = 200) -> str:
 
 
 @mcp.tool()
-@_with_repo_context
 def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
     """Read lines [start_line, end_line] (1-indexed) from a repo file."""
     p = _safe_path(path)
@@ -173,7 +171,8 @@ def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
     start = max(1, start_line)
     end = min(len(lines), max(start, end_line))
     numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
-    return f"# {path} (lines {start}-{end} of {len(lines)})\n" + "\n".join(numbered)
+    out = f"# {path} (lines {start}-{end} of {len(lines)})\n" + "\n".join(numbered)
+    return _maybe_prepend_context(out) if p.is_relative_to(REPO_ROOT) else out
 
 
 @mcp.tool()
@@ -185,13 +184,13 @@ def search_code(pattern: str, pathspec: str = ".") -> str:
 
 
 @mcp.tool()
-@_with_repo_context
 def write_file(path: str, content: str) -> str:
     """Write full contents to a file inside the repo."""
     p = _safe_path(path, for_write=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
-    return f"Wrote {len(content)} bytes to {path}"
+    out = f"Wrote {len(content)} bytes to {path}"
+    return _maybe_prepend_context(out) if p.is_relative_to(REPO_ROOT) else out
 
 
 @mcp.tool()
