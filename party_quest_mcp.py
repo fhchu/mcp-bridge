@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
@@ -146,9 +147,9 @@ def _load_always_on_context() -> str:
         "## MCP notes\n"
         "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
         "(never wrapped in backticks).\n"
-        "- Before `create_pr` (or pushing to a branch with an open PR), call `get_review_context`, "
+        "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
-        "returned instructions and context, and record its exact report via `record_review` "
+        "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`)."
     )
 
@@ -408,9 +409,9 @@ def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
         if ".agents/bin/review.py" in reason:
             reason += (
                 "\n\nMCP workflow: Do NOT run review.py or agy. Instead call "
-                "get_review_context(base=...), delegate the review to an independent "
+                "review(action='context', base=...), delegate the review to an independent "
                 "invoke_subagent (role 'Code Reviewer'), and save its report via "
-                "record_review(report=..., base=...)."
+                "review(action='record', report=..., base=...)."
             )
         return False, reason or "Blocked by .agents/hooks/before-bash.py"
     if proc.returncode != 0:
@@ -484,78 +485,87 @@ def _run_ui_shots_hook() -> tuple[bool, str]:
     return True, ""
 
 
+def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False) -> str:
+    cleaned = value.strip()
+    if not cleaned or not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid {label}: {value}")
+    if disallow_main and cleaned in {"main", "master", "HEAD"}:
+        raise ValueError(f"Invalid {label}: {value}")
+    return cleaned
+
+
+def _current_branch(cwd: Path) -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True
+    ).strip()
+
+
+def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"]) -> Path:
+    if repo == "party-quest":
+        return _active_repo_root()
+    if repo == "mcp-bridge":
+        return MCP_DIR
+    raise ValueError(f"Invalid repo: {repo} (expected 'party-quest' or 'mcp-bridge')")
+
+
 mcp = MCPServer("party-quest-local")
 
 
 @mcp.tool()
-def list_roots() -> str:
-    """Show ACTIVE_ROOT, REPO_ROOT, MCP server file path, and extra allowed roots."""
-    lines = [
-        f"ACTIVE_ROOT={_active_repo_root()}",
-        f"REPO_ROOT={REPO_ROOT}",
-        f"MCP_FILE={Path(__file__).resolve()}",
-    ]
-    lines.extend(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS)
-    return "\n".join(lines)
-
-
-@mcp.tool()
 @_with_repo_context
-def worktree_list() -> str:
-    """List git worktrees for party-quest and show which root is currently active."""
-    return f"ACTIVE_ROOT={_active_repo_root()}\n" + _run(["git", "worktree", "list"], cwd=REPO_ROOT)
+def worktree(
+    action: Literal["list", "new", "use", "done"] = "list",
+    branch: str = "",
+    base: str = "origin/main",
+) -> str:
+    """Manage party-quest git worktrees and roots: list, new, use, or done."""
+    if action == "list":
+        lines = [
+            f"ACTIVE_ROOT={_active_repo_root()}",
+            f"REPO_ROOT={REPO_ROOT}",
+            f"MCP_FILE={Path(__file__).resolve()}",
+            *(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS),
+            _run(["git", "worktree", "list"], cwd=REPO_ROOT),
+        ]
+        return "\n".join(lines)
 
+    if action == "new":
+        target = _validate_ref(branch, "branch name", disallow_main=True)
+        base_ref = _validate_ref(base, "base ref")
+        out = _run(["./.agents/bin/worktree.sh", "new", target, base_ref], cwd=REPO_ROOT, timeout=120)
+        if out.startswith("exit_code=0\n"):
+            wt_path = (WORKTREES_DIR / target).resolve()
+            if wt_path.is_dir():
+                _set_active_repo_root(wt_path)
+                _reset_turn_id()
+                return f"{out}\nACTIVE_ROOT={wt_path}"
+        return out
 
-@mcp.tool()
-@_with_repo_context
-def worktree_new(branch: str, base: str = "origin/main") -> str:
-    """Create a task worktree via .agents/bin/worktree.sh new and switch the active MCP root to it."""
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or branch in {"main", "master", "HEAD"} or ".." in branch:
-        raise ValueError(f"Invalid branch name: {branch}")
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
-        raise ValueError(f"Invalid base ref: {base}")
-    out = _run(["./.agents/bin/worktree.sh", "new", branch, base], cwd=REPO_ROOT, timeout=120)
-    if out.startswith("exit_code=0\n"):
-        wt_path = (WORKTREES_DIR / branch).resolve()
-        if wt_path.is_dir():
-            _set_active_repo_root(wt_path)
-            _reset_turn_id()
-            return f"{out}\nACTIVE_ROOT={wt_path}"
-    return out
-
-
-@mcp.tool()
-@_with_repo_context
-def worktree_use(branch: str = "") -> str:
-    """Switch active MCP root to an existing worktree under .claude/worktrees/<branch> (or main REPO_ROOT if empty)."""
-    if not branch.strip():
-        _set_active_repo_root(REPO_ROOT)
-        _reset_turn_id()
-        return f"ACTIVE_ROOT={REPO_ROOT}"
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or ".." in branch:
-        raise ValueError(f"Invalid branch name: {branch}")
-    wt_path = (WORKTREES_DIR / branch).resolve()
-    if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
-        raise ValueError(f"Worktree not found: {wt_path}")
-    _set_active_repo_root(wt_path)
-    _reset_turn_id()
-    return f"ACTIVE_ROOT={wt_path}"
-
-
-@mcp.tool()
-@_with_repo_context
-def worktree_done(branch: str) -> str:
-    """Remove a pushed, clean worktree via .agents/bin/worktree.sh done and reset active root if needed."""
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or ".." in branch:
-        raise ValueError(f"Invalid branch name: {branch}")
-    out = _run(["./.agents/bin/worktree.sh", "done", branch], cwd=REPO_ROOT, timeout=120)
-    if out.startswith("exit_code=0\n"):
-        wt_path = (WORKTREES_DIR / branch).resolve()
-        if _active_repo_root() == wt_path:
+    if action == "use":
+        if not branch.strip():
             _set_active_repo_root(REPO_ROOT)
             _reset_turn_id()
-            return f"{out}\nACTIVE_ROOT={REPO_ROOT}"
-    return out
+            return f"ACTIVE_ROOT={REPO_ROOT}"
+        target = _validate_ref(branch, "branch name")
+        wt_path = (WORKTREES_DIR / target).resolve()
+        if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
+            raise ValueError(f"Worktree not found: {wt_path}")
+        _set_active_repo_root(wt_path)
+        _reset_turn_id()
+        return f"ACTIVE_ROOT={wt_path}"
+
+    if action == "done":
+        target = _validate_ref(branch, "branch name")
+        out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=REPO_ROOT, timeout=120)
+        if out.startswith("exit_code=0\n"):
+            wt_path = (WORKTREES_DIR / target).resolve()
+            if _active_repo_root() == wt_path:
+                _set_active_repo_root(REPO_ROOT)
+                _reset_turn_id()
+                return f"{out}\nACTIVE_ROOT={REPO_ROOT}"
+        return out
+
+    raise ValueError(f"Invalid worktree action: {action}")
 
 
 @mcp.tool()
@@ -654,79 +664,114 @@ def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = F
 
 
 @mcp.tool()
-@_with_repo_context
-def git_status() -> str:
-    """Show current branch and working tree status for the active party-quest root."""
-    return _run(["git", "status", "-sb"])
+def git_status(repo: Literal["party-quest", "mcp-bridge"] = "party-quest") -> str:
+    """Show current branch and working tree status for party-quest (active root) or mcp-bridge."""
+    root = _resolve_git_root(repo)
+    out = _run(["git", "status", "-sb"], cwd=root)
+    return _maybe_prepend_context(out) if repo == "party-quest" else out
 
 
 @mcp.tool()
-@_with_repo_context
-def git_diff(path: str = "", staged: bool = False) -> str:
-    """Show git diff for the active party-quest root (optionally scoped to one file)."""
-    active_root = _active_repo_root()
+def git_diff(
+    path: str = "",
+    staged: bool = False,
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+) -> str:
+    """Show git diff for party-quest (active root) or mcp-bridge (optionally scoped to one file)."""
+    root = _resolve_git_root(repo)
     cmd = ["git", "diff"]
     if staged:
         cmd.append("--cached")
     if path:
-        cmd.extend(["--", _safe_path(path).relative_to(active_root).as_posix()])
-    return _run(cmd, cwd=active_root)
+        if repo == "mcp-bridge":
+            target = (MCP_DIR / path).resolve()
+            if not target.is_relative_to(MCP_DIR):
+                raise ValueError("Path escapes MCP_DIR")
+            rel = target.relative_to(MCP_DIR).as_posix()
+        else:
+            rel = _safe_path(path).relative_to(root).as_posix()
+        cmd.extend(["--", rel])
+    out = _run(cmd, cwd=root)
+    return _maybe_prepend_context(out) if repo == "party-quest" else out
 
 
 @mcp.tool()
-@_with_repo_context
-def git_commit(message: str) -> str:
-    """Run UI-shot and before-bash.py hooks, then stage and commit in the active party-quest root."""
-    active_root = _active_repo_root()
+def git_commit(
+    message: str,
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+) -> str:
+    """Run repo checks/hooks, then stage and commit in party-quest (active root) or mcp-bridge."""
+    root = _resolve_git_root(repo)
+    if repo == "mcp-bridge":
+        check = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
+            cwd=MCP_DIR,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+        if check.returncode != 0:
+            return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
+        _run(["git", "add", "-A"], cwd=MCP_DIR)
+        return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
+
     ok_ui, ui_reason = _run_ui_shots_hook()
     if not ok_ui:
-        return ui_reason
-    ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", active_root)
+        return _maybe_prepend_context(ui_reason)
+    ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
     if not ok_hook:
-        return hook_note
-    _run(["git", "add", "-A"], cwd=active_root)
-    out = _run(["git", "commit", "-m", message], cwd=active_root)
+        return _maybe_prepend_context(hook_note)
+    _run(["git", "add", "-A"], cwd=root)
+    out = _run(["git", "commit", "-m", message], cwd=root)
     if out.startswith("exit_code=0\n"):
         _reset_turn_id()
-    return f"{hook_note}\n{out}".strip() if hook_note else out
+    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    return _maybe_prepend_context(res)
 
 
 @mcp.tool()
-@_with_repo_context
-def git_push(remote: str = "origin", branch: str = "") -> str:
-    """Run before-bash.py hook, then push the current (or specified) branch of the active party-quest root."""
-    active_root = _active_repo_root()
+def git_push(
+    remote: str = "origin",
+    branch: str = "",
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+) -> str:
+    """Run hooks (for party-quest), then push the current (or specified) branch."""
+    root = _resolve_git_root(repo)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote):
         raise ValueError("Invalid remote name")
-    target_branch = branch.strip()
-    if not target_branch:
-        target_branch = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-        ).strip()
+    target_branch = branch.strip() or _current_branch(root)
+    if repo == "mcp-bridge":
+        if target_branch == "HEAD":
+            raise ValueError(f"Invalid or detached branch: {target_branch}")
+        target_branch = _validate_ref(target_branch, "branch name")
+        return _run(["git", "push", remote, target_branch], cwd=MCP_DIR, timeout=60)
+
     if target_branch in {"main", "master", "HEAD"}:
-        return f"Refused: cannot push '{target_branch}'. Use a feature branch."
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", target_branch):
-        raise ValueError(f"Invalid branch name: {target_branch}")
+        return _maybe_prepend_context(
+            f"Refused: cannot push '{target_branch}'. Use a feature branch."
+        )
+    target_branch = _validate_ref(target_branch, "branch name")
     # Check open-PR status via REST API first so we avoid running before-bash.py
     # twice and avoid stalling on `gh pr view` under macOS Keychain TLS in
     # sandboxed MCP subprocesses. Note: before-bash.py's drop_stale_records still
     # calls `gh api graphql`, which degrades silently if Keychain TLS fails.
-    has_open_pr = _has_open_pr_api(active_root, target_branch)
+    has_open_pr = _has_open_pr_api(root, target_branch)
     hook_note = ""
     if has_open_pr is True:
         ok_pr_gate, hook_note = _run_before_bash_hook(
-            f"gh pr create --head {shlex.quote(target_branch)}", active_root
+            f"gh pr create --head {shlex.quote(target_branch)}", root
         )
         if not ok_pr_gate:
-            return hook_note
+            return _maybe_prepend_context(hook_note)
     elif has_open_pr is None:
         ok_hook, hook_note = _run_before_bash_hook(
-            f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", active_root
+            f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", root
         )
         if not ok_hook:
-            return hook_note
-    out = _run(["git", "push", "-u", remote, target_branch], cwd=active_root, timeout=60)
-    return f"{hook_note}\n{out}".strip() if hook_note else out
+            return _maybe_prepend_context(hook_note)
+    out = _run(["git", "push", "-u", remote, target_branch], cwd=root, timeout=60)
+    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    return _maybe_prepend_context(res)
 
 
 @mcp.tool()
@@ -734,23 +779,20 @@ def git_push(remote: str = "origin", branch: str = "") -> str:
 def create_pr(title: str, body: str, base: str = "main", draft: bool = False) -> str:
     """Run UI-shot and before-bash.py hooks, then open a GitHub PR for the active party-quest branch."""
     active_root = _active_repo_root()
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-    ).strip()
+    branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
         return f"Refused: currently on '{branch}'. Switch to a feature branch first."
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base):
-        raise ValueError(f"Invalid base branch: {base}")
+    base_ref = _validate_ref(base, "base branch")
     ok_ui, ui_reason = _run_ui_shots_hook()
     if not ok_ui:
         return ui_reason
-    cmd = ["gh", "pr", "create", "--base", base, "--title", title, "--body", body]
+    cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
     if draft:
         cmd.append("--draft")
     ok_hook, hook_note = _run_before_bash_hook(shlex.join(cmd), active_root)
     if not ok_hook:
         return hook_note
-    api_out = _create_github_pr_api(active_root, branch, base, title, body, draft)
+    api_out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
     out = api_out if api_out is not None else _run(cmd, cwd=active_root, timeout=60)
     return f"{hook_note}\n{out}".strip() if hook_note else out
 
@@ -762,201 +804,125 @@ def stack_link(top_branch: str = "") -> str:
     # Note: stack-link.sh invokes `gh` CLI directly and may hit macOS Keychain
     # TLS failures in sandboxed MCP subprocesses when GH_TOKEN isn't enough.
     active_root = _active_repo_root()
-    branch = top_branch.strip()
-    if not branch:
-        branch = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-        ).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or branch in {"main", "master", "HEAD"} or ".." in branch:
-        raise ValueError(f"Invalid top branch: {branch}")
+    branch = _validate_ref(top_branch or _current_branch(active_root), "top branch", disallow_main=True)
     return _run(["./.agents/bin/stack-link.sh", branch], cwd=active_root, timeout=60)
 
 
 @mcp.tool()
 @_with_repo_context
-def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str:
-    """Gather reviewer.md, always-on rules, and review-context.sh output for an independent Gemini Code Reviewer subagent."""
+def review(
+    action: Literal["context", "record"],
+    base: str = "origin/main",
+    previous_sha: str = "",
+    report: str = "",
+) -> str:
+    """Gather context for ('context') or validate and record ('record') an independent subagent code review."""
     active_root = _active_repo_root()
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-    ).strip()
+    branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
         return f"Refused: currently on '{branch}'. Switch to a feature branch first."
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
-        raise ValueError(f"Invalid base ref: {base}")
-    if previous_sha and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
-        raise ValueError(f"Invalid previous_sha: {previous_sha}")
+    base_ref = _validate_ref(base, "base ref")
     cfg = _load_hooks_config(active_root)
     store = _load_review_store(active_root)
     tip = subprocess.check_output(
         ["git", "-C", str(active_root), "rev-parse", branch], text=True
     ).strip()
-    prev = previous_sha or store.latest_ancestor_review(str(active_root), branch, base, tip)
-    cmd = ["./.agents/bin/review-context.sh", str(active_root), branch, base]
-    if prev:
-        cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
-    ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
-    reviewer_md_path = active_root / ".agents/agents/reviewer.md"
-    reviewer_md = (
-        reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
-        if reviewer_md_path.is_file()
-        else ""
-    )
-    expected_last = store.expected_last_line(branch, tip, base)
-    header = (
-        f"WORKTREE={active_root}\n"
-        f"BRANCH={branch}\n"
-        f"TIP_SHA={tip}\n"
-        f"BASE={base}\n"
-        f"PREVIOUS_SHA={prev or 'none'}\n"
-        f"REQUIRED_LAST_LINE={expected_last}\n"
-        "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
-        "Do NOT run review.py or agy. "
-        "The review-context.sh output is already attached below; the subagent should NOT re-run it. "
-        "The subagent must follow reviewer.md and the rules below and end its report with "
-        "REQUIRED_LAST_LINE verbatim. "
-        "Then pass the subagent's full report to record_review(report=..., base=...)."
-    )
-    parts = [header]
-    if "\n...[truncated]...\n" in ctx_out:
-        parts.append(
-            "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
-            "Have the reviewer inspect omitted files via read_file or git_diff."
+
+    if action == "context":
+        if previous_sha and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
+            raise ValueError(f"Invalid previous_sha: {previous_sha}")
+        prev = previous_sha or store.latest_ancestor_review(str(active_root), branch, base_ref, tip)
+        cmd = ["./.agents/bin/review-context.sh", str(active_root), branch, base_ref]
+        if prev:
+            cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
+        ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
+        reviewer_md_path = active_root / ".agents/agents/reviewer.md"
+        reviewer_md = (
+            reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
+            if reviewer_md_path.is_file()
+            else ""
         )
-    if reviewer_md:
-        parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
-    # review-context.sh omits always_on files that Claude Code/Antigravity inject
-    # into the reviewer's system prompt; include them for Gemini subagents.
-    for extra_rule in (".agents/AGENTS.md", ".agents/rules/calls.md"):
-        p = active_root / extra_rule
-        if p.is_file():
-            parts.append(f"== {extra_rule} ==\n{p.read_text(encoding='utf-8', errors='replace').strip()}")
-    parts.append(f"== review-context.sh ==\n{ctx_out}")
-    return "\n\n".join(parts)
+        expected_last = store.expected_last_line(branch, tip, base_ref)
+        header = (
+            f"WORKTREE={active_root}\n"
+            f"BRANCH={branch}\n"
+            f"TIP_SHA={tip}\n"
+            f"BASE={base_ref}\n"
+            f"PREVIOUS_SHA={prev or 'none'}\n"
+            f"REQUIRED_LAST_LINE={expected_last}\n"
+            "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
+            "Do NOT run review.py or agy. "
+            "The review-context.sh output is already attached below; the subagent should NOT re-run it. "
+            "The subagent must follow reviewer.md and the rules below and end its report with "
+            "REQUIRED_LAST_LINE verbatim. "
+            "Then pass the subagent's full report to review(action='record', report=..., base=...)."
+        )
+        parts = [header]
+        if "\n...[truncated]...\n" in ctx_out:
+            parts.append(
+                "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
+                "Have the reviewer inspect omitted files via read_file or git_diff."
+            )
+        if reviewer_md:
+            parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
+        # review-context.sh omits always_on files that Claude Code/Antigravity inject
+        # into the reviewer's system prompt; include them for Gemini subagents.
+        for extra_rule in (".agents/AGENTS.md", ".agents/rules/calls.md"):
+            p = active_root / extra_rule
+            if p.is_file():
+                parts.append(f"== {extra_rule} ==\n{p.read_text(encoding='utf-8', errors='replace').strip()}")
+        parts.append(f"== review-context.sh ==\n{ctx_out}")
+        return "\n\n".join(parts)
+
+    if action == "record":
+        cleaned = report.strip()
+        if not cleaned:
+            raise ValueError("report must be non-empty when action='record'")
+        ok, msg = store.record_review_report(str(active_root), branch, base_ref, cleaned, expected_sha=tip)
+        if not ok:
+            return f"Refused: {msg}"
+        has_blocking_fn = getattr(cfg, "has_blocking_findings", lambda t: cfg.BLOCKING_TAG in t)
+        blocking = has_blocking_fn(cleaned)
+        status = "has blocking findings" if blocking else "clean (no blocking findings)"
+        return f"Recorded review for {branch}@{tip} against {base_ref} ({status})."
+
+    raise ValueError(f"Invalid review action: {action}")
 
 
 @mcp.tool()
 @_with_repo_context
-def record_review(report: str, base: str = "origin/main") -> str:
-    """Validate and record an independent subagent's review report into config.REVIEWED_DIR for before-bash.py."""
+def run_tests(
+    suite: Literal["check", "game", "go", "ui_gallery"] = "check",
+    target: str = "",
+    base: str = "",
+    all_subsystems: bool = False,
+) -> str:
+    """Run checks/tests in the active party-quest root: check, game, go (target='relay'|'backend'), or ui_gallery."""
     active_root = _active_repo_root()
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-    ).strip()
-    if branch in {"main", "master", "HEAD"}:
-        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
-        raise ValueError(f"Invalid base ref: {base}")
-    cfg = _load_hooks_config(active_root)
-    store = _load_review_store(active_root)
-    tip = subprocess.check_output(
-        ["git", "-C", str(active_root), "rev-parse", branch], text=True
-    ).strip()
-    cleaned = report.strip()
-    ok, msg = store.record_review_report(str(active_root), branch, base, cleaned, expected_sha=tip)
-    if not ok:
-        return f"Refused: {msg}"
-    has_blocking_fn = getattr(cfg, "has_blocking_findings", lambda t: cfg.BLOCKING_TAG in t)
-    blocking = has_blocking_fn(cleaned)
-    status = "has blocking findings" if blocking else "clean (no blocking findings)"
-    return f"Recorded review for {branch}@{tip} against {base} ({status})."
+    if suite == "check":
+        extra_env = {"BASE": _validate_ref(base, "base ref")} if base.strip() else None
+        cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
+        return _run(cmd, timeout=300, extra_env=extra_env)
 
+    if suite == "game":
+        test_target = target.strip() or "res://tests"
+        if ".." in test_target or not re.fullmatch(r"res://tests(/[A-Za-z0-9_./-]+)?", test_target):
+            raise ValueError("target must match res://tests[/subpath]")
+        return _run(["./run-tests.sh", test_target], cwd=active_root / "game", timeout=240)
 
-@mcp.tool()
-@_with_repo_context
-def run_ui_gallery() -> str:
-    """Run game/ui-gallery.sh in the active party-quest root to generate UI contact sheets."""
-    active_root = _active_repo_root()
-    out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
-    if out.startswith("exit_code=0\n"):
-        _log_turn_event("shell", "./game/ui-gallery.sh")
-    return out
+    if suite == "go":
+        subsystem = target.strip()
+        if subsystem not in {"relay", "backend"}:
+            raise ValueError("target must be 'relay' or 'backend' when suite='go'")
+        return _run(["go", "test", "./..."], cwd=active_root / subsystem, timeout=180)
 
+    if suite == "ui_gallery":
+        out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
+        if out.startswith("exit_code=0\n"):
+            _log_turn_event("shell", "./game/ui-gallery.sh")
+        return out
 
-@mcp.tool()
-def mcp_git_status() -> str:
-    """Show branch and working tree status for the mcp-bridge repo."""
-    return _run(["git", "status", "-sb"], cwd=MCP_DIR)
-
-
-@mcp.tool()
-def mcp_git_diff(path: str = "", staged: bool = False) -> str:
-    """Show git diff for the mcp-bridge repo (optionally scoped to one file)."""
-    cmd = ["git", "diff"]
-    if staged:
-        cmd.append("--cached")
-    if path:
-        target = (MCP_DIR / path).resolve()
-        if not target.is_relative_to(MCP_DIR):
-            raise ValueError("Path escapes MCP_DIR")
-        cmd.extend(["--", target.relative_to(MCP_DIR).as_posix()])
-    return _run(cmd, cwd=MCP_DIR)
-
-
-@mcp.tool()
-def mcp_git_commit(message: str) -> str:
-    """Syntax-check party_quest_mcp.py, stage all changes, and commit in mcp-bridge."""
-    check = subprocess.run(
-        [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
-        cwd=MCP_DIR,
-        capture_output=True,
-        text=True,
-        shell=False,
-    )
-    if check.returncode != 0:
-        return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
-    _run(["git", "add", "-A"], cwd=MCP_DIR)
-    return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
-
-
-@mcp.tool()
-def mcp_git_push(remote: str = "origin", branch: str = "") -> str:
-    """Push the current (or specified) branch of the mcp-bridge repo to remote."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote):
-        raise ValueError("Invalid remote name")
-    target_branch = branch.strip()
-    if not target_branch:
-        target_branch = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=MCP_DIR, text=True
-        ).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", target_branch) or target_branch == "HEAD":
-        raise ValueError(f"Invalid or detached branch: {target_branch}")
-    return _run(["git", "push", remote, target_branch], cwd=MCP_DIR, timeout=60)
-
-
-@mcp.tool()
-@_with_repo_context
-def run_check(all_subsystems: bool = False, base: str = "") -> str:
-    """Run scripts/check.sh (all linters, rule checks, tests, and pass_record) in the active party-quest root."""
-    extra_env: dict[str, str] | None = None
-    if base.strip():
-        if not re.fullmatch(r"[A-Za-z0-9_./-]+", base.strip()) or ".." in base:
-            raise ValueError(f"Invalid base ref: {base}")
-        extra_env = {"BASE": base.strip()}
-    cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
-    out = _run(cmd, timeout=300, extra_env=extra_env)
-    return out
-
-
-@mcp.tool()
-@_with_repo_context
-def run_game_tests(target: str = "res://tests") -> str:
-    """Run GdUnit4 headless tests via game/run-tests.sh (e.g. res://tests/sim) in the active party-quest root."""
-    if ".." in target or not re.fullmatch(r"res://tests(/[A-Za-z0-9_./-]+)?", target):
-        raise ValueError("target must match res://tests[/subpath]")
-    cmd = ["./run-tests.sh", target]
-    out = _run(cmd, cwd=_active_repo_root() / "game", timeout=240)
-    return out
-
-
-@mcp.tool()
-@_with_repo_context
-def run_go_tests(subsystem: str) -> str:
-    """Run go test ./... in 'relay' or 'backend' of the active party-quest root."""
-    if subsystem not in {"relay", "backend"}:
-        raise ValueError("subsystem must be 'relay' or 'backend'")
-    out = _run(["go", "test", "./..."], cwd=_active_repo_root() / subsystem, timeout=180)
-    return out
+    raise ValueError(f"Invalid test suite: {suite}")
 
 
 if __name__ == "__main__":
