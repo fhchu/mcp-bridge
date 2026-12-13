@@ -30,10 +30,12 @@ BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
-CONTEXT_TTL_SECS = int(os.environ.get("CONTEXT_TTL_SECS", "900"))
-CONTEXT_MARKER = Path("/tmp/party_quest_mcp_ctx_sent")
 ACTIVE_WORKTREE_FILE = Path("/tmp/party_quest_mcp_active_worktree")
 TURN_ID_FILE = Path("/tmp/party_quest_mcp_turn_id")
+
+# Per-server-process cache of (active_root, rules_digest) so each MCP session
+# receives repo rules once per active root without cross-session TTL leaks.
+_SENT_CONTEXT_KEY: tuple[str, str] | None = None
 
 
 def _active_repo_root() -> Path:
@@ -121,27 +123,21 @@ def _load_always_on_context() -> str:
         "- Before `create_pr` (or pushing to a branch with an open PR), call `get_review_context`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `record_review` "
-        "(never self-review)."
+        "(never self-review, and never invoke `review.py` or `agy`)."
     )
 
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
 
 
 def _maybe_prepend_context(result: str) -> str:
+    global _SENT_CONTEXT_KEY
     ctx = _load_always_on_context()
     if not ctx:
         return result
-    digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
-    now = time.time()
-    try:
-        if CONTEXT_TTL_SECS > 0 and CONTEXT_MARKER.is_file():
-            age = now - CONTEXT_MARKER.stat().st_mtime
-            saved = CONTEXT_MARKER.read_text(encoding="utf-8").strip()
-            if age < CONTEXT_TTL_SECS and saved == digest:
-                return result
-        CONTEXT_MARKER.write_text(digest, encoding="utf-8")
-    except OSError:
-        pass
+    key = (str(_active_repo_root()), hashlib.sha256(ctx.encode("utf-8")).hexdigest())
+    if _SENT_CONTEXT_KEY == key:
+        return result
+    _SENT_CONTEXT_KEY = key
     return ctx + result
 
 
@@ -215,9 +211,17 @@ def _scrub(text: str, secrets: dict[str, str]) -> str:
     return text
 
 
-def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180, max_chars: int = 20_000) -> str:
+def _run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: int = 180,
+    max_chars: int = 20_000,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     run_cwd = cwd if cwd is not None else _active_repo_root()
     env, secrets = _mcp_env()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         cmd,
         cwd=run_cwd,
@@ -311,6 +315,13 @@ def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
     decision = data.get("decision")
     reason = _scrub(str(data.get("reason") or ""), secrets)
     if decision == "deny":
+        if ".agents/bin/review.py" in reason:
+            reason += (
+                "\n\nMCP workflow: Do NOT run review.py or agy. Instead call "
+                "get_review_context(base=...), delegate the review to an independent "
+                "invoke_subagent (role 'Code Reviewer'), and save its report via "
+                "record_review(report=..., base=...)."
+            )
         return False, reason or "Blocked by .agents/hooks/before-bash.py"
     if proc.returncode != 0:
         err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
@@ -318,48 +329,37 @@ def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
     return True, reason
 
 
-def _log_turn_event(tool_name: str, args: dict[str, str]) -> None:
-    """Invoke .agents/hooks/log-turn.py 1:1 with Antigravity's JSON contract."""
-    root = _active_repo_root()
-    hook = root / ".agents/hooks/log-turn.py"
-    if not hook.is_file():
+def _is_ui_turn_event(kind: str, value: str) -> bool:
+    norm = value.replace("\\", "/")
+    if kind == "edit":
+        return "/game/client/ui/" in norm
+    if kind == "read":
+        return norm.endswith("/game/build/ui_gallery/contact_sheet.png")
+    if kind == "shell":
+        return "ui-gallery.sh" in norm
+    return False
+
+
+def _log_turn_event(kind: str, value: str) -> None:
+    """Record UI-relevant tool events directly into config.TURNS_DIR for
+    ui-shots-on-stop.py without spawning log-turn.py (which would invoke
+    Antigravity's agy wiki-reminder hook)."""
+    if not _is_ui_turn_event(kind, value):
         return
-    sid, is_new = _get_turn_id()
-    env, _ = _mcp_env()
+    root = _active_repo_root()
     try:
-        if is_new:
-            init_payload = {
-                "conversationId": sid,
-                "workspacePaths": [str(root)],
-                "lastUserInput": f"mcp-turn-{sid}",
-                "modelName": "gemini-mcp",
-            }
-            subprocess.run(
-                [sys.executable, str(hook)],
-                input=json.dumps(init_payload),
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                shell=False,
-            )
-        call_payload = {
-            "conversationId": sid,
-            "workspacePaths": [str(root)],
-            "toolCall": {"name": tool_name, "args": args},
-        }
-        subprocess.run(
-            [sys.executable, str(hook)],
-            input=json.dumps(call_payload),
-            cwd=root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            shell=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        cfg = _load_hooks_config(root)
+        sid, is_new = _get_turn_id()
+        os.makedirs(cfg.TURNS_DIR, exist_ok=True)
+        log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
+        if is_new or not log_path.is_file():
+            header = {"start": time.time(), "prompt": f"mcp-turn-{sid}", "model": "gemini-mcp"}
+            log_path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+        key = "command" if kind == "shell" else "path"
+        entry = {"tool": kind, key: value}
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except (OSError, RuntimeError):
         pass
 
 
@@ -496,7 +496,7 @@ def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
     p = _safe_path(path)
     in_party_quest = p.is_relative_to(REPO_ROOT)
     if in_party_quest:
-        _log_turn_event("read_file", {"Path": str(p)})
+        _log_turn_event("read", str(p))
     if p.suffix.lower() in BINARY_IMAGE_SUFFIXES:
         size = p.stat().st_size if p.is_file() else 0
         out = f"# {path} (binary image, {size} bytes at {p})"
@@ -526,7 +526,7 @@ def write_file(path: str, content: str) -> str:
     p.write_text(content, encoding="utf-8")
     in_party_quest = p.is_relative_to(REPO_ROOT)
     if in_party_quest:
-        _log_turn_event("write_file", {"Path": str(p)})
+        _log_turn_event("edit", str(p))
     out = f"Wrote {len(content)} bytes to {path}"
     return _maybe_prepend_context(out) if in_party_quest else out
 
@@ -553,7 +553,7 @@ def apply_patch(unified_diff: str) -> str:
     if proc.returncode == 0:
         for p in touched:
             if p.is_relative_to(REPO_ROOT):
-                _log_turn_event("edit_file", {"Path": str(p)})
+                _log_turn_event("edit", str(p))
     return f"exit_code={proc.returncode}\n{proc.stdout}{proc.stderr}".strip()
 
 
@@ -647,8 +647,23 @@ def create_pr(title: str, body: str, base: str = "main", draft: bool = False) ->
 
 @mcp.tool()
 @_with_repo_context
+def stack_link(top_branch: str = "") -> str:
+    """Link a stack of open GitHub PRs bottom-to-top via .agents/bin/stack-link.sh."""
+    active_root = _active_repo_root()
+    branch = top_branch.strip()
+    if not branch:
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
+        ).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or branch in {"main", "master", "HEAD"} or ".." in branch:
+        raise ValueError(f"Invalid top branch: {branch}")
+    return _run(["./.agents/bin/stack-link.sh", branch], cwd=active_root, timeout=60)
+
+
+@mcp.tool()
+@_with_repo_context
 def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str:
-    """Gather reviewer.md + review-context.sh output for the active branch so an independent invoke_subagent can review it."""
+    """Gather reviewer.md, always-on rules, and review-context.sh output for an independent Gemini Code Reviewer subagent."""
     active_root = _active_repo_root()
     branch = subprocess.check_output(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
@@ -667,7 +682,7 @@ def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str
     cmd = ["./.agents/bin/review-context.sh", str(active_root), branch, base]
     if prev:
         cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
-    ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=80_000)
+    ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
     reviewer_md_path = active_root / ".agents/agents/reviewer.md"
     reviewer_md = (
         reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -687,12 +702,25 @@ def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str
         f"PREVIOUS_SHA={prev or 'none'}\n"
         f"REQUIRED_LAST_LINE={expected_last}\n"
         "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
-        "The subagent must follow reviewer.md below and end its report with REQUIRED_LAST_LINE verbatim. "
+        "Do NOT run review.py or agy. "
+        "The subagent must follow reviewer.md and the rules below and end its report with "
+        "REQUIRED_LAST_LINE verbatim. "
         "Then pass the subagent's full report to record_review(report=..., base=...)."
     )
     parts = [header]
+    if "\n...[truncated]...\n" in ctx_out:
+        parts.append(
+            "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
+            "Have the reviewer inspect omitted files via read_file or git_diff."
+        )
     if reviewer_md:
         parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
+    # review-context.sh omits always_on files that Claude Code/Antigravity inject
+    # into the reviewer's system prompt; include them for Gemini subagents.
+    for extra_rule in (".agents/AGENTS.md", ".agents/rules/calls.md"):
+        p = active_root / extra_rule
+        if p.is_file():
+            parts.append(f"== {extra_rule} ==\n{p.read_text(encoding='utf-8', errors='replace').strip()}")
     parts.append(f"== review-context.sh ==\n{ctx_out}")
     return "\n\n".join(parts)
 
@@ -750,7 +778,7 @@ def run_ui_gallery() -> str:
     """Run game/ui-gallery.sh in the active party-quest root to generate UI contact sheets."""
     active_root = _active_repo_root()
     out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
-    _log_turn_event("run_command", {"CommandLine": "./game/ui-gallery.sh"})
+    _log_turn_event("shell", "./game/ui-gallery.sh")
     return out
 
 
@@ -807,11 +835,15 @@ def mcp_git_push(remote: str = "origin", branch: str = "") -> str:
 
 @mcp.tool()
 @_with_repo_context
-def run_check(all_subsystems: bool = False) -> str:
+def run_check(all_subsystems: bool = False, base: str = "") -> str:
     """Run scripts/check.sh (all linters, rule checks, tests, and pass_record) in the active party-quest root."""
+    extra_env: dict[str, str] | None = None
+    if base.strip():
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", base.strip()) or ".." in base:
+            raise ValueError(f"Invalid base ref: {base}")
+        extra_env = {"BASE": base.strip()}
     cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
-    out = _run(cmd, timeout=300)
-    _log_turn_event("run_command", {"CommandLine": shlex.join(cmd)})
+    out = _run(cmd, timeout=300, extra_env=extra_env)
     return out
 
 
@@ -823,7 +855,6 @@ def run_game_tests(target: str = "res://tests") -> str:
         raise ValueError("target must match res://tests[/subpath]")
     cmd = ["./run-tests.sh", target]
     out = _run(cmd, cwd=_active_repo_root() / "game", timeout=240)
-    _log_turn_event("run_command", {"CommandLine": f"./game/run-tests.sh {target}"})
     return out
 
 
@@ -834,7 +865,6 @@ def run_go_tests(subsystem: str) -> str:
     if subsystem not in {"relay", "backend"}:
         raise ValueError("subsystem must be 'relay' or 'backend'")
     out = _run(["go", "test", "./..."], cwd=_active_repo_root() / subsystem, timeout=180)
-    _log_turn_event("run_command", {"CommandLine": "go test ./..."})
     return out
 
 
