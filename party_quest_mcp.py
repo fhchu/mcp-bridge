@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -32,6 +33,7 @@ BLOCKED_WRITE_PREFIXES = (".agents/hooks",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAIN_REFS = frozenset({"main", "origin/main"})
 
 ACTIVE_WORKTREE_FILE = Path("/tmp/party_quest_mcp_active_worktree")
 TURN_ID_FILE = Path("/tmp/party_quest_mcp_turn_id")
@@ -79,15 +81,19 @@ def _reset_turn_id() -> None:
         pass
 
 
-def _parse_trigger(text: str) -> str:
+def _parse_frontmatter(text: str) -> dict[str, str]:
     m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
     if not m:
-        return ""
+        return {}
+    meta: dict[str, str] = {}
     for line in m.group(1).splitlines():
-        km = re.match(r"^\s*trigger\s*:\s*(\S+)\s*$", line)
+        km = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.+?)\s*$", line)
         if km:
-            return km.group(1).strip().strip("\"'")
-    return ""
+            val = km.group(2).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            meta[km.group(1)] = val
+    return meta
 
 
 def _load_always_on_context() -> str:
@@ -105,10 +111,22 @@ def _load_always_on_context() -> str:
         for rule_file in sorted(rules_dir.glob("*.md")):
             text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
             rel = rule_file.relative_to(root).as_posix()
-            if _parse_trigger(text) == "always_on":
+            meta = _parse_frontmatter(text)
+            if meta.get("trigger") == "always_on":
                 sections.append(f"## {rel}\n{text}")
             else:
-                other_rules.append(rel)
+                desc = meta.get("description", "")
+                other_rules.append(f"- {rel}: {desc}" if desc else f"- {rel}")
+
+    skills_dir = root / ".agents/skills"
+    skill_entries: list[str] = []
+    if skills_dir.is_dir():
+        for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
+            text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
+            rel = skill_file.relative_to(root).as_posix()
+            meta = _parse_frontmatter(text)
+            desc = meta.get("description", "")
+            skill_entries.append(f"- {rel}: {desc}" if desc else f"- {rel}")
 
     if not sections:
         return ""
@@ -116,7 +134,13 @@ def _load_always_on_context() -> str:
     if other_rules:
         sections.append(
             "## Other conditional rules (read via read_file when relevant)\n"
-            + ", ".join(other_rules)
+            + "\n".join(other_rules)
+        )
+
+    if skill_entries:
+        sections.append(
+            "## Repo skills (read via read_file when relevant)\n"
+            + "\n".join(skill_entries)
         )
 
     sections.append(
@@ -232,6 +256,40 @@ def _github_repo_slug(cwd: Path) -> str | None:
     return m.group(1) if m else None
 
 
+def _ssl_context() -> ssl.SSLContext:
+    cafile = "/etc/ssl/cert.pem" if os.path.isfile("/etc/ssl/cert.pem") else None
+    return ssl.create_default_context(cafile=cafile)
+
+
+def _has_open_pr_api(cwd: Path, branch: str) -> bool | None:
+    """Check whether branch has an open GitHub PR via REST API (bypasses gh CLI
+    Keychain TLS failures in sandboxed MCP subprocesses). Returns None if
+    unavailable."""
+    env, _ = _mcp_env()
+    token = env.get("GH_TOKEN", "").strip()
+    slug = _github_repo_slug(cwd)
+    if not token or not slug or "/" not in slug:
+        return None
+    owner = slug.split("/", 1)[0]
+    query = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open"})
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{slug}/pulls?{query}",
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "party-quest-mcp",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, context=_ssl_context(), timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(data)
+    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+        return None
+
+
 def _create_github_pr_api(
     cwd: Path, head: str, base: str, title: str, body: str, draft: bool
 ) -> str | None:
@@ -258,10 +316,8 @@ def _create_github_pr_api(
             "User-Agent": "party-quest-mcp",
         },
     )
-    cafile = "/etc/ssl/cert.pem" if os.path.isfile("/etc/ssl/cert.pem") else None
-    ctx = ssl.create_default_context(cafile=cafile)
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+        with urllib.request.urlopen(req, context=_ssl_context(), timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             url = data.get("html_url", "")
             return f"exit_code=0\n{url}"
@@ -310,6 +366,22 @@ def _load_hooks_config(root: Path):
     return mod
 
 
+def _load_review_store(root: Path):
+    store_path = root / ".agents/bin/review_store.py"
+    if not store_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("party_quest_review_store", store_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _normalize_base(base: str) -> str:
+    return "main" if base in MAIN_REFS else base
+
+
 def _diff_hash(root: Path, base: str, sha: str) -> str:
     out = subprocess.run(
         ["git", "-C", str(root), "diff", "--no-ext-diff", f"{base}...{sha}"],
@@ -320,8 +392,12 @@ def _diff_hash(root: Path, base: str, sha: str) -> str:
 
 
 def _latest_ancestor_review(root: Path, cfg, branch: str, base: str, tip: str) -> str | None:
+    store = _load_review_store(root)
+    if store is not None:
+        return store.latest_ancestor_review(str(root), branch, base, tip)
     if not os.path.isdir(cfg.REVIEWED_DIR):
         return None
+    want_base = _normalize_base(base)
     candidates: list[str] = []
     for sha in os.listdir(cfg.REVIEWED_DIR):
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == tip:
@@ -333,7 +409,7 @@ def _latest_ancestor_review(root: Path, cfg, branch: str, base: str, tip: str) -
             parts = Path(path).read_text(encoding="utf-8", errors="replace").split()
         except OSError:
             continue
-        if len(parts) < 2 or parts[0] != branch or parts[1] != base:
+        if len(parts) < 2 or parts[0] != branch or _normalize_base(parts[1]) != want_base:
             continue
         is_anc = subprocess.run(
             ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, tip],
@@ -677,6 +753,17 @@ def git_push(remote: str = "origin", branch: str = "") -> str:
     )
     if not ok_hook:
         return hook_note
+    # before-bash.py's `gh pr view` check can fail under macOS Keychain TLS in
+    # sandboxed MCP subprocesses, so verify open-PR status via REST API and
+    # enforce the reviewer gate directly when an open PR exists.
+    if _has_open_pr_api(active_root, target_branch) is True:
+        ok_pr_gate, pr_note = _run_before_bash_hook(
+            f"gh pr create --head {shlex.quote(target_branch)}", active_root
+        )
+        if not ok_pr_gate:
+            return pr_note
+        if pr_note:
+            hook_note = f"{hook_note}\n{pr_note}".strip() if hook_note else pr_note
     out = _run(["git", "push", "-u", remote, target_branch], cwd=active_root, timeout=60)
     return f"{hook_note}\n{out}".strip() if hook_note else out
 
@@ -765,6 +852,7 @@ def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str
         f"REQUIRED_LAST_LINE={expected_last}\n"
         "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
         "Do NOT run review.py or agy. "
+        "The review-context.sh output is already attached below; the subagent should NOT re-run it. "
         "The subagent must follow reviewer.md and the rules below and end its report with "
         "REQUIRED_LAST_LINE verbatim. "
         "Then pass the subagent's full report to record_review(report=..., base=...)."
@@ -804,31 +892,37 @@ def record_review(report: str, base: str = "origin/main") -> str:
         ["git", "-C", str(active_root), "rev-parse", branch], text=True
     ).strip()
     cleaned = report.strip()
-    lines = cleaned.splitlines()
-    last_line_re = re.compile(
-        cfg.LINE_FORMAT
-        .replace("<branch>", r"(\S+)")
-        .replace("<full sha>", r"([0-9a-f]{40})")
-        .replace("<base>", r"(\S+)")
-    )
-    found = last_line_re.fullmatch(lines[-1].strip()) if lines else None
-    if not found or found.group(1) != branch or found.group(2) != tip or found.group(3) != base:
-        expected = (
-            cfg.LINE_FORMAT.replace("<branch>", branch)
-            .replace("<full sha>", tip)
-            .replace("<base>", base)
+    store = _load_review_store(active_root)
+    if store is not None:
+        ok, msg = store.record_review_report(str(active_root), branch, base, cleaned, expected_sha=tip)
+        if not ok:
+            return f"Refused: {msg}"
+    else:
+        lines = cleaned.splitlines()
+        last_line_re = re.compile(
+            cfg.LINE_FORMAT
+            .replace("<branch>", r"(\S+)")
+            .replace("<full sha>", r"([0-9a-f]{40})")
+            .replace("<base>", r"(\S+)")
         )
-        return f"Refused: report's last line must be '{expected}'; nothing recorded."
-    os.makedirs(cfg.REVIEWED_DIR, exist_ok=True)
-    Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.REPORT_SUFFIX)).write_text(
-        cleaned + "\n", encoding="utf-8"
-    )
-    Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.HASH_SUFFIX)).write_text(
-        _diff_hash(active_root, base, tip) + "\n", encoding="utf-8"
-    )
-    Path(os.path.join(cfg.REVIEWED_DIR, tip)).write_text(
-        f"{branch} {base}\n", encoding="utf-8"
-    )
+        found = last_line_re.fullmatch(lines[-1].strip()) if lines else None
+        if not found or found.group(1) != branch or found.group(2) != tip or found.group(3) != base:
+            expected = (
+                cfg.LINE_FORMAT.replace("<branch>", branch)
+                .replace("<full sha>", tip)
+                .replace("<base>", base)
+            )
+            return f"Refused: report's last line must be '{expected}'; nothing recorded."
+        os.makedirs(cfg.REVIEWED_DIR, exist_ok=True)
+        Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.REPORT_SUFFIX)).write_text(
+            cleaned + "\n", encoding="utf-8"
+        )
+        Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.HASH_SUFFIX)).write_text(
+            _diff_hash(active_root, base, tip) + "\n", encoding="utf-8"
+        )
+        Path(os.path.join(cfg.REVIEWED_DIR, tip)).write_text(
+            f"{branch} {base}\n", encoding="utf-8"
+        )
     blocking = cfg.BLOCKING_TAG in cleaned
     status = "has blocking findings" if blocking else "clean (no blocking findings)"
     return f"Recorded review for {branch}@{tip} against {base} ({status})."
@@ -840,7 +934,8 @@ def run_ui_gallery() -> str:
     """Run game/ui-gallery.sh in the active party-quest root to generate UI contact sheets."""
     active_root = _active_repo_root()
     out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
-    _log_turn_event("shell", "./game/ui-gallery.sh")
+    if out.startswith("exit_code=0\n"):
+        _log_turn_event("shell", "./game/ui-gallery.sh")
     return out
 
 
