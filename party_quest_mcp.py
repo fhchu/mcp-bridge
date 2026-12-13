@@ -33,7 +33,6 @@ BLOCKED_WRITE_PREFIXES = (".agents/hooks",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-MAIN_REFS = frozenset({"main", "origin/main"})
 
 ACTIVE_WORKTREE_FILE = Path("/tmp/party_quest_mcp_active_worktree")
 TURN_ID_FILE = Path("/tmp/party_quest_mcp_turn_id")
@@ -368,58 +367,12 @@ def _load_hooks_config(root: Path):
 
 def _load_review_store(root: Path):
     store_path = root / ".agents/bin/review_store.py"
-    if not store_path.is_file():
-        return None
     spec = importlib.util.spec_from_file_location("party_quest_review_store", store_path)
     if spec is None or spec.loader is None:
-        return None
+        raise RuntimeError(f"Could not load {store_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _normalize_base(base: str) -> str:
-    return "main" if base in MAIN_REFS else base
-
-
-def _diff_hash(root: Path, base: str, sha: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(root), "diff", "--no-ext-diff", f"{base}...{sha}"],
-        capture_output=True,
-        check=True,
-    )
-    return hashlib.sha256(out.stdout).hexdigest()
-
-
-def _latest_ancestor_review(root: Path, cfg, branch: str, base: str, tip: str) -> str | None:
-    store = _load_review_store(root)
-    if store is not None:
-        return store.latest_ancestor_review(str(root), branch, base, tip)
-    if not os.path.isdir(cfg.REVIEWED_DIR):
-        return None
-    want_base = _normalize_base(base)
-    candidates: list[str] = []
-    for sha in os.listdir(cfg.REVIEWED_DIR):
-        if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == tip:
-            continue
-        path = os.path.join(cfg.REVIEWED_DIR, sha)
-        if not os.path.isfile(path + cfg.REPORT_SUFFIX):
-            continue
-        try:
-            parts = Path(path).read_text(encoding="utf-8", errors="replace").split()
-        except OSError:
-            continue
-        if len(parts) < 2 or parts[0] != branch or _normalize_base(parts[1]) != want_base:
-            continue
-        is_anc = subprocess.run(
-            ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, tip],
-            capture_output=True,
-        ).returncode == 0
-        if is_anc:
-            candidates.append(sha)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda s: os.path.getmtime(os.path.join(cfg.REVIEWED_DIR, s)))
 
 
 def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
@@ -632,12 +585,18 @@ def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
     """Read lines [start_line, end_line] (1-indexed) from a repo file."""
     p = _safe_path(path)
     in_party_quest = p.is_relative_to(REPO_ROOT)
+    if p.suffix.lower() in BINARY_IMAGE_SUFFIXES:
+        # TODO(image-serializer): read_file currently returns plain text, so
+        # binary images (including game/build/ui_gallery/contact_sheet.png)
+        # cannot be visually inspected through this tool. Deliberately skip
+        # _log_turn_event("read", ...) so this placeholder does not falsely
+        # satisfy ui-shots-on-stop.py; switch to mcp.types.ImageContent once
+        # verified with the host client.
+        size = p.stat().st_size if p.is_file() else 0
+        out = f"# {path} (binary image, {size} bytes at {p}; visual inspection requires a multimodal viewer)"
+        return _maybe_prepend_context(out) if in_party_quest else out
     if in_party_quest:
         _log_turn_event("read", str(p))
-    if p.suffix.lower() in BINARY_IMAGE_SUFFIXES:
-        size = p.stat().st_size if p.is_file() else 0
-        out = f"# {path} (binary image, {size} bytes at {p})"
-        return _maybe_prepend_context(out) if in_party_quest else out
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     start = max(1, start_line)
     end = min(len(lines), max(start, end_line))
@@ -669,29 +628,29 @@ def write_file(path: str, content: str) -> str:
 
 
 @mcp.tool()
-@_with_repo_context
-def apply_patch(unified_diff: str) -> str:
-    """Apply a unified diff to the active party-quest root after validating all target paths."""
-    active_root = _active_repo_root()
-    touched: list[Path] = []
-    for line in unified_diff.splitlines():
-        if line.startswith(("+++ b/", "--- a/")):
-            p = _safe_path(line[6:].strip(), for_write=True)
-            if p not in touched:
-                touched.append(p)
-    proc = subprocess.run(
-        ["git", "apply", "--3way", "-"],
-        input=unified_diff,
-        cwd=active_root,
-        capture_output=True,
-        text=True,
-        shell=False,
-    )
-    if proc.returncode == 0:
-        for p in touched:
-            if p.is_relative_to(REPO_ROOT):
-                _log_turn_event("edit", str(p))
-    return f"exit_code={proc.returncode}\n{proc.stdout}{proc.stderr}".strip()
+def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    """Replace an exact substring in an existing file inside the active root or allowed extra root."""
+    if not old_string:
+        raise ValueError("old_string must be non-empty")
+    p = _safe_path(path, for_write=True)
+    if not p.is_file():
+        raise ValueError(f"File not found: {path}")
+    text = p.read_text(encoding="utf-8")
+    count = text.count(old_string)
+    if count == 0:
+        raise ValueError(f"old_string not found in {path}")
+    if count > 1 and not replace_all:
+        raise ValueError(
+            f"old_string matched {count} times in {path}; include more surrounding context or set replace_all=True"
+        )
+    updated = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    p.write_text(updated, encoding="utf-8")
+    in_party_quest = p.is_relative_to(REPO_ROOT)
+    if in_party_quest:
+        _log_turn_event("edit", str(p))
+    replaced = count if replace_all else 1
+    out = f"Updated {path} ({replaced} replacement(s))"
+    return _maybe_prepend_context(out) if in_party_quest else out
 
 
 @mcp.tool()
@@ -748,22 +707,24 @@ def git_push(remote: str = "origin", branch: str = "") -> str:
         return f"Refused: cannot push '{target_branch}'. Use a feature branch."
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", target_branch):
         raise ValueError(f"Invalid branch name: {target_branch}")
-    ok_hook, hook_note = _run_before_bash_hook(
-        f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", active_root
-    )
-    if not ok_hook:
-        return hook_note
-    # before-bash.py's `gh pr view` check can fail under macOS Keychain TLS in
-    # sandboxed MCP subprocesses, so verify open-PR status via REST API and
-    # enforce the reviewer gate directly when an open PR exists.
-    if _has_open_pr_api(active_root, target_branch) is True:
-        ok_pr_gate, pr_note = _run_before_bash_hook(
+    # Check open-PR status via REST API first so we avoid running before-bash.py
+    # twice and avoid stalling on `gh pr view` under macOS Keychain TLS in
+    # sandboxed MCP subprocesses. Note: before-bash.py's drop_stale_records still
+    # calls `gh api graphql`, which degrades silently if Keychain TLS fails.
+    has_open_pr = _has_open_pr_api(active_root, target_branch)
+    hook_note = ""
+    if has_open_pr is True:
+        ok_pr_gate, hook_note = _run_before_bash_hook(
             f"gh pr create --head {shlex.quote(target_branch)}", active_root
         )
         if not ok_pr_gate:
-            return pr_note
-        if pr_note:
-            hook_note = f"{hook_note}\n{pr_note}".strip() if hook_note else pr_note
+            return hook_note
+    elif has_open_pr is None:
+        ok_hook, hook_note = _run_before_bash_hook(
+            f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", active_root
+        )
+        if not ok_hook:
+            return hook_note
     out = _run(["git", "push", "-u", remote, target_branch], cwd=active_root, timeout=60)
     return f"{hook_note}\n{out}".strip() if hook_note else out
 
@@ -798,6 +759,8 @@ def create_pr(title: str, body: str, base: str = "main", draft: bool = False) ->
 @_with_repo_context
 def stack_link(top_branch: str = "") -> str:
     """Link a stack of open GitHub PRs bottom-to-top via .agents/bin/stack-link.sh."""
+    # Note: stack-link.sh invokes `gh` CLI directly and may hit macOS Keychain
+    # TLS failures in sandboxed MCP subprocesses when GH_TOKEN isn't enough.
     active_root = _active_repo_root()
     branch = top_branch.strip()
     if not branch:
@@ -824,10 +787,11 @@ def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str
     if previous_sha and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
         raise ValueError(f"Invalid previous_sha: {previous_sha}")
     cfg = _load_hooks_config(active_root)
+    store = _load_review_store(active_root)
     tip = subprocess.check_output(
         ["git", "-C", str(active_root), "rev-parse", branch], text=True
     ).strip()
-    prev = previous_sha or _latest_ancestor_review(active_root, cfg, branch, base, tip)
+    prev = previous_sha or store.latest_ancestor_review(str(active_root), branch, base, tip)
     cmd = ["./.agents/bin/review-context.sh", str(active_root), branch, base]
     if prev:
         cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
@@ -838,11 +802,7 @@ def get_review_context(base: str = "origin/main", previous_sha: str = "") -> str
         if reviewer_md_path.is_file()
         else ""
     )
-    expected_last = (
-        cfg.LINE_FORMAT.replace("<branch>", branch)
-        .replace("<full sha>", tip)
-        .replace("<base>", base)
-    )
+    expected_last = store.expected_last_line(branch, tip, base)
     header = (
         f"WORKTREE={active_root}\n"
         f"BRANCH={branch}\n"
@@ -888,41 +848,14 @@ def record_review(report: str, base: str = "origin/main") -> str:
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
         raise ValueError(f"Invalid base ref: {base}")
     cfg = _load_hooks_config(active_root)
+    store = _load_review_store(active_root)
     tip = subprocess.check_output(
         ["git", "-C", str(active_root), "rev-parse", branch], text=True
     ).strip()
     cleaned = report.strip()
-    store = _load_review_store(active_root)
-    if store is not None:
-        ok, msg = store.record_review_report(str(active_root), branch, base, cleaned, expected_sha=tip)
-        if not ok:
-            return f"Refused: {msg}"
-    else:
-        lines = cleaned.splitlines()
-        last_line_re = re.compile(
-            cfg.LINE_FORMAT
-            .replace("<branch>", r"(\S+)")
-            .replace("<full sha>", r"([0-9a-f]{40})")
-            .replace("<base>", r"(\S+)")
-        )
-        found = last_line_re.fullmatch(lines[-1].strip()) if lines else None
-        if not found or found.group(1) != branch or found.group(2) != tip or found.group(3) != base:
-            expected = (
-                cfg.LINE_FORMAT.replace("<branch>", branch)
-                .replace("<full sha>", tip)
-                .replace("<base>", base)
-            )
-            return f"Refused: report's last line must be '{expected}'; nothing recorded."
-        os.makedirs(cfg.REVIEWED_DIR, exist_ok=True)
-        Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.REPORT_SUFFIX)).write_text(
-            cleaned + "\n", encoding="utf-8"
-        )
-        Path(os.path.join(cfg.REVIEWED_DIR, tip + cfg.HASH_SUFFIX)).write_text(
-            _diff_hash(active_root, base, tip) + "\n", encoding="utf-8"
-        )
-        Path(os.path.join(cfg.REVIEWED_DIR, tip)).write_text(
-            f"{branch} {base}\n", encoding="utf-8"
-        )
+    ok, msg = store.record_review_report(str(active_root), branch, base, cleaned, expected_sha=tip)
+    if not ok:
+        return f"Refused: {msg}"
     blocking = cfg.BLOCKING_TAG in cleaned
     status = "has blocking findings" if blocking else "clean (no blocking findings)"
     return f"Recorded review for {branch}@{tip} against {base} ({status})."
