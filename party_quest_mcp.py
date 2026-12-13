@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import ssl
 import subprocess
 import sys
@@ -414,20 +415,32 @@ def _run(
     if extra_env:
         env.update(extra_env)
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=run_cwd,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             shell=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return _scrub(f"exit_code=124\nCommand timed out after {timeout}s: {' '.join(cmd)}", secrets)
     except OSError as err:
         return _scrub(f"exit_code=127\nFailed to execute {cmd[0]}: {err}", secrets)
-    out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        stdout, stderr = proc.communicate()
+        partial = _scrub(((stdout or "") + ("\n" + stderr if stderr else "")).strip(), secrets)
+        msg = f"exit_code=124\nCommand timed out after {timeout}s: {' '.join(cmd)}"
+        if partial:
+            msg += f"\n{partial[-4000:]}"
+        return _scrub(msg, secrets)
+    out = _scrub(((stdout or "") + ("\n" + stderr if stderr else "")).strip(), secrets)
     if len(out) > max_chars:
         head = max_chars // 2 - 1_000
         tail = max_chars - head
@@ -1134,7 +1147,7 @@ def run_tests(
         return _run(["go", "test", "./..."], cwd=active_root / subsystem, timeout=180)
 
     if suite == "ui_gallery":
-        out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
+        out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=45)
         if out.startswith("exit_code=0\n"):
             _log_turn_event("shell", "./game/ui-gallery.sh")
         return out

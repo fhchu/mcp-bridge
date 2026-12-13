@@ -191,12 +191,21 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertEqual(cmd[5], "-f")
 
     def test_run_handles_timeout_cleanly(self) -> None:
-        with mock.patch.object(
-            subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["sleep", "10"], timeout=1)
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 99999
+        fake_proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd=["sleep", "10"], timeout=1),
+            ("partial out", "partial err"),
+        ]
+        with (
+            mock.patch.object(subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(os, "killpg") as killpg_mock,
         ):
             out = pqm._run(["sleep", "10"], cwd=self.root, timeout=1)
         self.assertTrue(out.startswith("exit_code=124\n"))
         self.assertIn("timed out after 1s", out)
+        self.assertIn("partial err", out)
+        killpg_mock.assert_called_once()
 
     def test_git_push_rejects_leading_hyphen_remote_and_gates_open_pr(self) -> None:
         with self.assertRaisesRegex(ValueError, "Invalid remote name"):
