@@ -51,7 +51,7 @@ def _load_always_on_context() -> str:
     other_rules: list[str] = []
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
-            text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+            text = rule_file.read_text(encoding="utf-8", errors='replace').strip()
             rel = rule_file.relative_to(REPO_ROOT).as_posix()
             if _parse_trigger(text) == "always_on":
                 sections.append(f"## {rel}\n{text}")
@@ -117,9 +117,16 @@ def _safe_path(rel_path: str, for_write: bool = False) -> Path:
 
 
 def _run(cmd: list[str], cwd: Path = REPO_ROOT, timeout: int = 180) -> str:
+    env = os.environ.copy()
+    path_parts = [p for p in env.get("PATH", "").split(":") if p]
+    for b in ("/usr/local/bin", "/opt/homebrew/bin"):
+        if b not in path_parts:
+            path_parts.insert(0, b)
+    env["PATH"] = ":".join(path_parts)
     proc = subprocess.run(
         cmd,
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
