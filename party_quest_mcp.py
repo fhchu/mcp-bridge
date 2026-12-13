@@ -115,8 +115,10 @@ def _load_always_on_context() -> str:
         )
 
     sections.append(
-        "## MCP reviewer workflow\n"
-        "Before `create_pr` (or pushing to a branch with an open PR), call `get_review_context`, "
+        "## MCP notes\n"
+        "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
+        "(never wrapped in backticks).\n"
+        "- Before `create_pr` (or pushing to a branch with an open PR), call `get_review_context`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `record_review` "
         "(never self-review)."
