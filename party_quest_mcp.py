@@ -51,7 +51,7 @@ def _load_always_on_context() -> str:
     other_rules: list[str] = []
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
-            text = rule_file.read_text(encoding="utf-8", errors='replace').strip()
+            text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
             rel = rule_file.relative_to(REPO_ROOT).as_posix()
             if _parse_trigger(text) == "always_on":
                 sections.append(f"## {rel}\n{text}")
@@ -116,6 +116,23 @@ def _safe_path(rel_path: str, for_write: bool = False) -> Path:
     return p
 
 
+def _load_mcp_env() -> dict[str, str]:
+    env_file = MCP_DIR / ".env"
+    if not env_file.is_file():
+        return {}
+    loaded: dict[str, str] = {}
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip("\"'")
+        if key in {"GH_TOKEN"} and val:
+            loaded[key] = val
+    return loaded
+
+
 def _run(cmd: list[str], cwd: Path = REPO_ROOT, timeout: int = 180) -> str:
     env = os.environ.copy()
     path_parts = [p for p in env.get("PATH", "").split(":") if p]
@@ -123,6 +140,8 @@ def _run(cmd: list[str], cwd: Path = REPO_ROOT, timeout: int = 180) -> str:
         if b not in path_parts:
             path_parts.insert(0, b)
     env["PATH"] = ":".join(path_parts)
+    secrets = _load_mcp_env()
+    env.update(secrets)
     proc = subprocess.run(
         cmd,
         cwd=cwd,
@@ -133,6 +152,9 @@ def _run(cmd: list[str], cwd: Path = REPO_ROOT, timeout: int = 180) -> str:
         shell=False,
     )
     out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    for secret in secrets.values():
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
     if len(out) > 20_000:
         out = out[:8_000] + "\n...[truncated]...\n" + out[-10_000:]
     return f"exit_code={proc.returncode}\n{out}"
@@ -248,6 +270,41 @@ def git_commit(message: str) -> str:
         return f"Refused: currently on '{branch}'. Switch to a WIP branch locally first."
     _run(["git", "add", "-A"])
     return _run(["git", "commit", "-m", message])
+
+
+@mcp.tool()
+@_with_repo_context
+def git_push(remote: str = "origin", branch: str = "") -> str:
+    """Push the current (or specified) branch of party-quest to remote. Refuses main/master."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote):
+        raise ValueError("Invalid remote name")
+    target_branch = branch.strip()
+    if not target_branch:
+        target_branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+    if target_branch in {"main", "master", "HEAD"}:
+        return f"Refused: cannot push '{target_branch}'. Use a feature branch."
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", target_branch):
+        raise ValueError(f"Invalid branch name: {target_branch}")
+    return _run(["git", "push", "-u", remote, target_branch], cwd=REPO_ROOT, timeout=60)
+
+
+@mcp.tool()
+@_with_repo_context
+def create_pr(title: str, body: str, base: str = "main", draft: bool = False) -> str:
+    """Open a GitHub pull request for the current party-quest branch via gh."""
+    branch = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, text=True
+    ).strip()
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base):
+        raise ValueError(f"Invalid base branch: {base}")
+    cmd = ["gh", "pr", "create", "--base", base, "--title", title, "--body", body]
+    if draft:
+        cmd.append("--draft")
+    return _run(cmd, cwd=REPO_ROOT, timeout=60)
 
 
 @mcp.tool()
