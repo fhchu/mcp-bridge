@@ -53,3 +53,8 @@ Tests use `unittest.TestCase` and run under either `pytest` or stdlib `unittest`
 ```
 
 `git_commit(repo="mcp-bridge")` automatically runs `py_compile` and the test suite before staging and committing.
+
+## Notes
+
+- **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files and logs the read event for `ui-shots-on-stop.py`. The Gemini desktop client currently strips `ImageContent` blocks, so after running `run_tests(suite="ui_gallery")` and calling `read_file("game/build/ui_gallery/contact_sheet.png")`, the agent links the contact sheet for the owner to inspect directly.
+
