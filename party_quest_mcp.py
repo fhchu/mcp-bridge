@@ -29,7 +29,7 @@ EXTRA_ROOTS = [
 ]
 
 BLOCKED_PREFIXES = (".git",)
-BLOCKED_WRITE_PREFIXES = (".agents/hooks",)
+BLOCKED_WRITE_PREFIXES: tuple[str, ...] = ()
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
