@@ -1,0 +1,17 @@
+[project]
+name = "party-quest-mcp-bridge"
+version = "0.1.0"
+description = "Guardrailed local stdio MCP bridge for working on party-quest from MCP-capable chat clients."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0a0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

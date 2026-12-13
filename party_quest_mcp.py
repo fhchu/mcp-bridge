@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Locked-down local stdio MCP server for party-quest."""
+"""Guardrailed local stdio MCP server for party-quest."""
 
+import base64
 import functools
 import hashlib
 import importlib.util
@@ -11,6 +12,7 @@ import shlex
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp_types import ImageContent, TextContent
 
 REPO_ROOT = Path(os.environ.get("REPO_ROOT", Path.home() / "Documents/party-quest")).resolve()
 MCP_DIR = Path(__file__).resolve().parent
@@ -33,20 +36,57 @@ BLOCKED_PREFIXES = (".git",)
 BLOCKED_WRITE_PREFIXES: tuple[str, ...] = ()
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
-BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+BINARY_IMAGE_SUFFIXES = set(IMAGE_MIME_TYPES)
+SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
+MAX_READ_BYTES = 2_000_000
+MAX_IMAGE_BYTES = 10_000_000
 
-ACTIVE_WORKTREE_FILE = Path("/tmp/party_quest_mcp_active_worktree")
-TURN_ID_FILE = Path("/tmp/party_quest_mcp_turn_id")
+# Optional in-memory fallback when MCP_IN_MEMORY_STATE=1 (for persistent stdio clients).
+_MEM_ACTIVE_ROOT: Path | None = None
+_MEM_TURN_ID: str | None = None
 
 # Per-server-process cache of (active_root, rules_digest) so each MCP session
 # receives repo rules once per active root without cross-session TTL leaks.
 _SENT_CONTEXT_KEY: tuple[str, str] | None = None
 
 
+def _use_in_memory_state() -> bool:
+    return os.environ.get("MCP_IN_MEMORY_STATE", "").strip() == "1"
+
+
+def _state_dir() -> Path:
+    raw = os.environ.get("MCP_SESSION_ID", "").strip()
+    if raw:
+        scope = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw) or "default"
+    else:
+        scope = f"ppid-{os.getppid()}"
+    return Path(tempfile.gettempdir()) / f"party_quest_mcp_{scope}"
+
+
+def _active_worktree_file() -> Path:
+    return _state_dir() / "active_worktree"
+
+
+def _turn_id_file() -> Path:
+    return _state_dir() / "turn_id"
+
+
 def _active_repo_root() -> Path:
+    if _use_in_memory_state():
+        if _MEM_ACTIVE_ROOT and _MEM_ACTIVE_ROOT.is_dir():
+            return _MEM_ACTIVE_ROOT
+        return REPO_ROOT
     try:
-        if ACTIVE_WORKTREE_FILE.is_file():
-            saved = Path(ACTIVE_WORKTREE_FILE.read_text(encoding="utf-8").strip()).resolve()
+        wt_file = _active_worktree_file()
+        if wt_file.is_file():
+            saved = Path(wt_file.read_text(encoding="utf-8").strip()).resolve()
             if saved.is_dir() and (saved == REPO_ROOT or saved.is_relative_to(WORKTREES_DIR)):
                 return saved
     except OSError:
@@ -55,28 +95,47 @@ def _active_repo_root() -> Path:
 
 
 def _set_active_repo_root(path: Path) -> None:
+    global _MEM_ACTIVE_ROOT
     resolved = path.resolve()
     if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
         raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
-    ACTIVE_WORKTREE_FILE.write_text(str(resolved), encoding="utf-8")
+    if _use_in_memory_state():
+        _MEM_ACTIVE_ROOT = resolved
+        return
+    sdir = _state_dir()
+    sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _active_worktree_file().write_text(str(resolved), encoding="utf-8")
 
 
 def _get_turn_id() -> tuple[str, bool]:
+    global _MEM_TURN_ID
+    if _use_in_memory_state():
+        if _MEM_TURN_ID:
+            return _MEM_TURN_ID, False
+        _MEM_TURN_ID = f"mcp-{uuid.uuid4().hex[:12]}"
+        return _MEM_TURN_ID, True
     try:
-        if TURN_ID_FILE.is_file():
-            saved = TURN_ID_FILE.read_text(encoding="utf-8").strip()
+        tid_file = _turn_id_file()
+        if tid_file.is_file():
+            saved = tid_file.read_text(encoding="utf-8").strip()
             if saved:
                 return saved, False
         new_id = f"mcp-{uuid.uuid4().hex[:12]}"
-        TURN_ID_FILE.write_text(new_id, encoding="utf-8")
+        sdir = _state_dir()
+        sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tid_file.write_text(new_id, encoding="utf-8")
         return new_id, True
     except OSError:
         return "mcp-fallback", True
 
 
 def _reset_turn_id() -> None:
+    global _MEM_TURN_ID
+    if _use_in_memory_state():
+        _MEM_TURN_ID = None
+        return
     try:
-        TURN_ID_FILE.unlink(missing_ok=True)
+        _turn_id_file().unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -175,6 +234,23 @@ def _with_repo_context(fn):
     return wrapper
 
 
+def _check_blocked_path(rel: Path, suffix: str, *, for_write: bool = False) -> str | None:
+    parts = rel.parts
+    rel_str = rel.as_posix()
+    for prefix in BLOCKED_PREFIXES:
+        if rel_str == prefix or rel_str.startswith(prefix + "/"):
+            return f"Access blocked for {prefix}"
+    if for_write:
+        for prefix in BLOCKED_WRITE_PREFIXES:
+            if rel_str == prefix or rel_str.startswith(prefix + "/"):
+                return f"Write access blocked for {prefix}"
+    if any(part.startswith(".env") or part in BLOCKED_NAMES for part in parts):
+        return "Access blocked for env/secret file"
+    if suffix.lower() in BLOCKED_SUFFIXES:
+        return "Access blocked for key/cert file"
+    return None
+
+
 def _safe_path(rel_path: str, for_write: bool = False) -> Path:
     active_root = _active_repo_root()
     allowed_roots = list(dict.fromkeys([active_root, REPO_ROOT, *EXTRA_ROOTS]))
@@ -184,19 +260,9 @@ def _safe_path(rel_path: str, for_write: bool = False) -> Path:
     if matched_root is None:
         raise ValueError("Path escapes ALLOWED_ROOTS")
     rel = p.relative_to(matched_root)
-    parts = rel.parts
-    rel_str = rel.as_posix()
-    for prefix in BLOCKED_PREFIXES:
-        if rel_str == prefix or rel_str.startswith(prefix + "/"):
-            raise ValueError(f"Access blocked for {prefix}")
-    if for_write:
-        for prefix in BLOCKED_WRITE_PREFIXES:
-            if rel_str == prefix or rel_str.startswith(prefix + "/"):
-                raise ValueError(f"Write access blocked for {prefix}")
-    if any(part.startswith(".env") or part in BLOCKED_NAMES for part in parts):
-        raise ValueError("Access blocked for env/secret file")
-    if p.suffix.lower() in BLOCKED_SUFFIXES:
-        raise ValueError("Access blocked for key/cert file")
+    reason = _check_blocked_path(rel, p.suffix, for_write=for_write)
+    if reason:
+        raise ValueError(reason)
     if for_write and p in allowed_roots:
         raise ValueError("Cannot overwrite a root directory")
     return p
@@ -214,7 +280,7 @@ def _load_mcp_env() -> dict[str, str]:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip().strip("\"'")
-        if key in {"GH_TOKEN"} and val:
+        if key in SECRET_ENV_KEYS and val:
             loaded[key] = val
     return loaded
 
@@ -230,7 +296,12 @@ def _mcp_env() -> tuple[dict[str, str], dict[str, str]]:
         env["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
     secrets = _load_mcp_env()
     env.update(secrets)
-    return env, secrets
+    scrub_secrets = dict(secrets)
+    for key in SECRET_ENV_KEYS:
+        val = env.get(key, "").strip()
+        if val:
+            scrub_secrets[key] = val
+    return env, scrub_secrets
 
 
 def _scrub(text: str, secrets: dict[str, str]) -> str:
@@ -339,15 +410,20 @@ def _run(
     env, secrets = _mcp_env()
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.run(
-        cmd,
-        cwd=run_cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        shell=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=run_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _scrub(f"exit_code=124\nCommand timed out after {timeout}s: {' '.join(cmd)}", secrets)
+    except OSError as err:
+        return _scrub(f"exit_code=127\nFailed to execute {cmd[0]}: {err}", secrets)
     out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
     if len(out) > max_chars:
         head = max_chars // 2 - 1_000
@@ -387,16 +463,21 @@ def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
         "workspacePaths": [str(root)],
         "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
     }
-    proc = subprocess.run(
-        [sys.executable, str(hook)],
-        input=json.dumps(payload),
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        shell=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(payload),
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Blocked: .agents/hooks/before-bash.py timed out after 60s"
+    except OSError as err:
+        return False, _scrub(f"Blocked: failed to run before-bash.py: {err}", secrets)
     raw = _scrub(proc.stdout.strip(), secrets)
     try:
         data = json.loads(raw) if raw else {}
@@ -465,16 +546,21 @@ def _run_ui_shots_hook() -> tuple[bool, str]:
         return True, ""
     env, secrets = _mcp_env()
     payload = {"conversationId": sid, "workspacePaths": [str(root)]}
-    proc = subprocess.run(
-        [sys.executable, str(hook)],
-        input=json.dumps(payload),
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        shell=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(payload),
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Blocked: .agents/hooks/ui-shots-on-stop.py timed out after 30s"
+    except OSError as err:
+        return False, _scrub(f"Blocked: failed to run ui-shots-on-stop.py: {err}", secrets)
     raw = _scrub(proc.stdout.strip(), secrets)
     try:
         data = json.loads(raw) if raw else {}
@@ -487,7 +573,12 @@ def _run_ui_shots_hook() -> tuple[bool, str]:
 
 def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False) -> str:
     cleaned = value.strip()
-    if not cleaned or not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned) or ".." in cleaned:
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned)
+        or ".." in cleaned
+    ):
         raise ValueError(f"Invalid {label}: {value}")
     if disallow_main and cleaned in {"main", "master", "HEAD"}:
         raise ValueError(f"Invalid {label}: {value}")
@@ -495,9 +586,12 @@ def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False
 
 
 def _current_branch(cwd: Path) -> str:
-    return subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True
-    ).strip()
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True, stderr=subprocess.PIPE
+        ).strip()
+    except (subprocess.CalledProcessError, OSError) as err:
+        raise ValueError(f"Failed to determine current git branch in {cwd}: {err}") from err
 
 
 def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"]) -> Path:
@@ -520,10 +614,14 @@ def worktree(
 ) -> str:
     """Manage party-quest git worktrees and roots: list, new, use, or done."""
     if action == "list":
+        global _SENT_CONTEXT_KEY
+        _SENT_CONTEXT_KEY = None
+        state_desc = "in-memory" if _use_in_memory_state() else str(_state_dir())
         lines = [
             f"ACTIVE_ROOT={_active_repo_root()}",
             f"REPO_ROOT={REPO_ROOT}",
             f"MCP_FILE={Path(__file__).resolve()}",
+            f"STATE_DIR={state_desc}",
             *(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS),
             _run(["git", "worktree", "list"], cwd=REPO_ROOT),
         ]
@@ -580,38 +678,69 @@ def list_files(subdir: str = ".", max_results: int = 200) -> str:
         lines = [l for l in proc.stdout.splitlines() if not l.startswith("game/addons/")]
         return _maybe_prepend_context("\n".join(lines[:max_results]))
     skip = {".git", ".venv", "__pycache__", "node_modules"}
+    matched_extra = next((r for r in EXTRA_ROOTS if target.is_relative_to(r)), target)
     lines = []
     for root, dirs, files in os.walk(target):
-        dirs[:] = sorted(d for d in dirs if d not in skip)
+        root_path = Path(root)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in skip
+            and _check_blocked_path((root_path / d).relative_to(matched_extra), "") is None
+        )
         for f in sorted(files):
-            lines.append(str(Path(root) / f))
+            if f == ".DS_Store":
+                continue
+            fpath = root_path / f
+            if _check_blocked_path(fpath.relative_to(matched_extra), fpath.suffix) is not None:
+                continue
+            lines.append(str(fpath))
             if len(lines) >= max_results:
                 return "\n".join(lines)
     return "\n".join(lines)
 
 
 @mcp.tool()
-def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
-    """Read lines [start_line, end_line] (1-indexed) from a repo file."""
+def read_file(
+    path: str, start_line: int = 1, end_line: int = 300
+) -> str | list[TextContent | ImageContent]:
+    """Read lines [start_line, end_line] (1-indexed) from a repo file, or return image content for images."""
     p = _safe_path(path)
+    if not p.is_file():
+        raise ValueError(f"File not found: {path}")
     in_party_quest = p.is_relative_to(REPO_ROOT)
-    if p.suffix.lower() in BINARY_IMAGE_SUFFIXES:
-        # TODO(image-serializer): read_file currently returns plain text, so
-        # binary images (including game/build/ui_gallery/contact_sheet.png)
-        # cannot be visually inspected through this tool. Deliberately skip
-        # _log_turn_event("read", ...) so this placeholder does not falsely
-        # satisfy ui-shots-on-stop.py; switch to mcp.types.ImageContent once
-        # verified with the host client.
-        size = p.stat().st_size if p.is_file() else 0
-        out = f"# {path} (binary image, {size} bytes at {p}; visual inspection requires a multimodal viewer)"
-        return _maybe_prepend_context(out) if in_party_quest else out
+    suffix = p.suffix.lower()
+    if suffix in BINARY_IMAGE_SUFFIXES:
+        size = p.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES} byte limit ({size} bytes): {path}")
+        mime = IMAGE_MIME_TYPES[suffix]
+        encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+        if in_party_quest:
+            _log_turn_event("read", str(p))
+        header = f"# {path} (image, {size} bytes, {mime})"
+        if in_party_quest:
+            header = _maybe_prepend_context(header)
+        return [
+            TextContent(type="text", text=header),
+            ImageContent(type="image", data=encoded, mime_type=mime),
+        ]
+    size = p.stat().st_size
+    if size > MAX_READ_BYTES:
+        raise ValueError(f"File exceeds {MAX_READ_BYTES} byte limit ({size} bytes): {path}")
     if in_party_quest:
         _log_turn_event("read", str(p))
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    total = len(lines)
     start = max(1, start_line)
-    end = min(len(lines), max(start, end_line))
-    numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
-    out = f"# {path} (lines {start}-{end} of {len(lines)})\n" + "\n".join(numbered)
+    if total == 0:
+        out = f"# {path} (empty file, 0 lines)"
+    elif start > total:
+        out = f"# {path} (start_line {start} exceeds {total} lines)"
+    else:
+        end = min(total, max(start, end_line))
+        numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
+        out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
     return _maybe_prepend_context(out) if in_party_quest else out
 
 
@@ -621,7 +750,10 @@ def search_code(pattern: str, pathspec: str = ".") -> str:
     """Regex search across the active party-quest root (excluding game/addons)."""
     active_root = _active_repo_root()
     target = _safe_path(pathspec).relative_to(active_root).as_posix()
-    return _run(["git", "grep", "--untracked", "-nIE", pattern, "--", target, ":!game/addons"], cwd=active_root)
+    return _run(
+        ["git", "grep", "--untracked", "-nIE", "-e", pattern, "--", target, ":!game/addons"],
+        cwd=active_root,
+    )
 
 
 @mcp.tool()
@@ -633,7 +765,8 @@ def write_file(path: str, content: str) -> str:
     in_party_quest = p.is_relative_to(REPO_ROOT)
     if in_party_quest:
         _log_turn_event("edit", str(p))
-    out = f"Wrote {len(content)} bytes to {path}"
+    byte_count = len(content.encode("utf-8"))
+    out = f"Wrote {byte_count} bytes to {path}"
     return _maybe_prepend_context(out) if in_party_quest else out
 
 
@@ -695,12 +828,68 @@ def git_diff(
     return _maybe_prepend_context(out) if repo == "party-quest" else out
 
 
+def _stage_paths(
+    root: Path,
+    repo: Literal["party-quest", "mcp-bridge"],
+    paths: list[str] | None,
+) -> str:
+    if not paths:
+        return _run(["git", "add", "-A"], cwd=root)
+    rels: list[str] = []
+    for raw_path in paths:
+        if repo == "mcp-bridge":
+            target = (MCP_DIR / raw_path).resolve()
+            if not target.is_relative_to(MCP_DIR):
+                raise ValueError(f"Path escapes MCP_DIR: {raw_path}")
+            rel_path = target.relative_to(MCP_DIR)
+            reason = _check_blocked_path(rel_path, target.suffix, for_write=True)
+            if reason:
+                raise ValueError(f"{reason}: {raw_path}")
+            rels.append(rel_path.as_posix())
+        else:
+            target = _safe_path(raw_path, for_write=True)
+            if not target.is_relative_to(root):
+                raise ValueError(f"Path is outside active repo root: {raw_path}")
+            rels.append(target.relative_to(root).as_posix())
+    return _run(["git", "add", "--", *rels], cwd=root)
+
+
+def _run_mcp_bridge_tests() -> tuple[bool, str]:
+    tests_dir = MCP_DIR / "tests"
+    if not tests_dir.is_dir():
+        return True, ""
+    has_pytest = importlib.util.find_spec("pytest") is not None
+    cmd = (
+        [sys.executable, "-m", "pytest", "-q"]
+        if has_pytest
+        else [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=MCP_DIR,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Refused: mcp-bridge tests timed out after 120s"
+    except OSError as err:
+        return False, f"Refused: failed to run mcp-bridge tests: {err}"
+    if proc.returncode != 0:
+        out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        return False, f"Refused: mcp-bridge tests failed:\n{out}"
+    return True, ""
+
+
 @mcp.tool()
 def git_commit(
     message: str,
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    paths: list[str] | None = None,
 ) -> str:
-    """Run repo checks/hooks, then stage and commit in party-quest (active root) or mcp-bridge."""
+    """Run repo checks/hooks, then stage (all or specified paths) and commit in party-quest or mcp-bridge."""
     root = _resolve_git_root(repo)
     if repo == "mcp-bridge":
         check = subprocess.run(
@@ -712,7 +901,12 @@ def git_commit(
         )
         if check.returncode != 0:
             return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
-        _run(["git", "add", "-A"], cwd=MCP_DIR)
+        ok_tests, test_err = _run_mcp_bridge_tests()
+        if not ok_tests:
+            return test_err
+        add_out = _stage_paths(MCP_DIR, "mcp-bridge", paths)
+        if not add_out.startswith("exit_code=0\n"):
+            return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
     ok_ui, ui_reason = _run_ui_shots_hook()
@@ -721,7 +915,9 @@ def git_commit(
     ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
     if not ok_hook:
         return _maybe_prepend_context(hook_note)
-    _run(["git", "add", "-A"], cwd=root)
+    add_out = _stage_paths(root, "party-quest", paths)
+    if not add_out.startswith("exit_code=0\n"):
+        return _maybe_prepend_context(f"Refused: git add failed:\n{add_out}")
     out = _run(["git", "commit", "-m", message], cwd=root)
     if out.startswith("exit_code=0\n"):
         _reset_turn_id()
@@ -737,14 +933,14 @@ def git_push(
 ) -> str:
     """Run hooks (for party-quest), then push the current (or specified) branch."""
     root = _resolve_git_root(repo)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
     target_branch = branch.strip() or _current_branch(root)
     if repo == "mcp-bridge":
         if target_branch == "HEAD":
             raise ValueError(f"Invalid or detached branch: {target_branch}")
         target_branch = _validate_ref(target_branch, "branch name")
-        return _run(["git", "push", remote, target_branch], cwd=MCP_DIR, timeout=60)
+        return _run(["git", "push", "--", remote, target_branch], cwd=MCP_DIR, timeout=60)
 
     if target_branch in {"main", "master", "HEAD"}:
         return _maybe_prepend_context(
@@ -753,8 +949,11 @@ def git_push(
     target_branch = _validate_ref(target_branch, "branch name")
     # Check open-PR status via REST API first so we avoid running before-bash.py
     # twice and avoid stalling on `gh pr view` under macOS Keychain TLS in
-    # sandboxed MCP subprocesses. Note: before-bash.py's drop_stale_records still
-    # calls `gh api graphql`, which degrades silently if Keychain TLS fails.
+    # sandboxed MCP subprocesses. When has_open_pr is False, before-bash.py is
+    # intentionally skipped because its only git-push rule (aside from --all /
+    # --mirror, which this tool cannot emit) is the open-PR reviewer gate.
+    # Note: before-bash.py's drop_stale_records still calls `gh api graphql`,
+    # which degrades silently if Keychain TLS fails.
     has_open_pr = _has_open_pr_api(root, target_branch)
     hook_note = ""
     if has_open_pr is True:
@@ -769,7 +968,7 @@ def git_push(
         )
         if not ok_hook:
             return _maybe_prepend_context(hook_note)
-    out = _run(["git", "push", "-u", remote, target_branch], cwd=root, timeout=60)
+    out = _run(["git", "push", "-u", "--", remote, target_branch], cwd=root, timeout=60)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
     return _maybe_prepend_context(res)
 
@@ -824,9 +1023,12 @@ def review(
     base_ref = _validate_ref(base, "base ref")
     cfg = _load_hooks_config(active_root)
     store = _load_review_store(active_root)
-    tip = subprocess.check_output(
-        ["git", "-C", str(active_root), "rev-parse", branch], text=True
-    ).strip()
+    try:
+        tip = subprocess.check_output(
+            ["git", "-C", str(active_root), "rev-parse", branch], text=True, stderr=subprocess.PIPE
+        ).strip()
+    except (subprocess.CalledProcessError, OSError) as err:
+        raise ValueError(f"Failed to resolve tip SHA for branch {branch}: {err}") from err
 
     if action == "context":
         if previous_sha and not re.fullmatch(r"[0-9a-f]{40}", previous_sha):
@@ -866,11 +1068,20 @@ def review(
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
         # review-context.sh omits always_on files that Claude Code/Antigravity inject
-        # into the reviewer's system prompt; include them for Gemini subagents.
-        for extra_rule in (".agents/AGENTS.md", ".agents/rules/calls.md"):
-            p = active_root / extra_rule
-            if p.is_file():
-                parts.append(f"== {extra_rule} ==\n{p.read_text(encoding='utf-8', errors='replace').strip()}")
+        # into the reviewer's system prompt; include them dynamically for Gemini subagents.
+        extra_rules: list[Path] = []
+        agents_md = active_root / ".agents/AGENTS.md"
+        if agents_md.is_file():
+            extra_rules.append(agents_md)
+        rules_dir = active_root / ".agents/rules"
+        if rules_dir.is_dir():
+            for rule_file in sorted(rules_dir.glob("*.md")):
+                text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+                if _parse_frontmatter(text).get("trigger") == "always_on":
+                    extra_rules.append(rule_file)
+        for rule_path in extra_rules:
+            rel_rule = rule_path.relative_to(active_root).as_posix()
+            parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
         parts.append(f"== review-context.sh ==\n{ctx_out}")
         return "\n\n".join(parts)
 

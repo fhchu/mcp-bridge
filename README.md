@@ -1,0 +1,55 @@
+# mcp-bridge
+
+Guardrailed local stdio MCP server (`party_quest_mcp.py`) for working on `party-quest` from MCP-capable chat clients (such as the Gemini desktop app). It replicates the repo's agent workflow: injecting `.agents/AGENTS.md` and `always_on` rules into context, enforcing `.agents/hooks/before-bash.py` and `.agents/hooks/ui-shots-on-stop.py`, managing git worktrees, and creating GitHub PRs via Python OpenSSL REST calls (avoiding `gh` CLI macOS Keychain TLS failures in sandboxed subprocesses).
+
+## Setup
+
+Create a virtual environment and install dependencies (Python 3.11+; tested on 3.15 with MCP SDK v2 `mcp.server.mcpserver.MCPServer`):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+Create `.env` in this directory (gitignored) with a GitHub personal access token scoped to `party-quest` and `mcp-bridge`:
+
+```dotenv
+GH_TOKEN=github_pat_...
+```
+
+## Environment Variables
+
+- `REPO_ROOT`: Path to the `party-quest` checkout (default: `~/Documents/party-quest`).
+- `EXTRA_ROOTS`: Optional colon-separated extra directories accessible to file tools (`mcp-bridge` itself is always included).
+- `MCP_SESSION_ID`: Optional session identifier to isolate active worktree and turn-log state under `/tmp/party_quest_mcp_<id>` across concurrent clients. When unset, state is scoped by parent PID (`ppid-<ppid>`).
+- `MCP_IN_MEMORY_STATE`: Set to `1` to keep active worktree and turn-log state purely in memory (useful for clients that keep a single persistent stdio server process per session).
+
+## Client Registration
+
+Register as a local stdio MCP server pointing at the venv Python and `party_quest_mcp.py`:
+
+```json
+{
+  "mcpServers": {
+    "mcp-bridge": {
+      "command": "/Users/felicity/Documents/GitHub/mcp-bridge/.venv/bin/python",
+      "args": ["/Users/felicity/Documents/GitHub/mcp-bridge/party_quest_mcp.py"],
+      "env": {
+        "REPO_ROOT": "/Users/felicity/Documents/party-quest"
+      }
+    }
+  }
+}
+```
+
+## Running Tests
+
+Tests use `unittest.TestCase` and run under either `pytest` or stdlib `unittest`:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+# or, if pytest is installed:
+.venv/bin/pytest -q
+```
+
+`git_commit(repo="mcp-bridge")` automatically runs `py_compile` and the test suite before staging and committing.
