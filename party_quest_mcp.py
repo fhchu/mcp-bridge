@@ -199,6 +199,8 @@ def _mcp_env() -> tuple[dict[str, str], dict[str, str]]:
         if b not in path_parts:
             path_parts.insert(0, b)
     env["PATH"] = ":".join(path_parts)
+    if "SSL_CERT_FILE" not in env and os.path.isfile("/etc/ssl/cert.pem"):
+        env["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
     secrets = _load_mcp_env()
     env.update(secrets)
     return env, secrets
