@@ -856,7 +856,8 @@ def record_review(report: str, base: str = "origin/main") -> str:
     ok, msg = store.record_review_report(str(active_root), branch, base, cleaned, expected_sha=tip)
     if not ok:
         return f"Refused: {msg}"
-    blocking = cfg.BLOCKING_TAG in cleaned
+    has_blocking_fn = getattr(cfg, "has_blocking_findings", lambda t: cfg.BLOCKING_TAG in t)
+    blocking = has_blocking_fn(cleaned)
     status = "has blocking findings" if blocking else "clean (no blocking findings)"
     return f"Recorded review for {branch}@{tip} against {base} ({status})."
 
