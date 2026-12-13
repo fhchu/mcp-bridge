@@ -3,11 +3,14 @@
 
 import functools
 import hashlib
+import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -24,10 +27,12 @@ BLOCKED_PREFIXES = (".git",)
 BLOCKED_WRITE_PREFIXES = (".agents/hooks",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
+BINARY_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 CONTEXT_TTL_SECS = int(os.environ.get("CONTEXT_TTL_SECS", "900"))
 CONTEXT_MARKER = Path("/tmp/party_quest_mcp_ctx_sent")
 ACTIVE_WORKTREE_FILE = Path("/tmp/party_quest_mcp_active_worktree")
+TURN_ID_FILE = Path("/tmp/party_quest_mcp_turn_id")
 
 
 def _active_repo_root() -> Path:
@@ -46,6 +51,26 @@ def _set_active_repo_root(path: Path) -> None:
     if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
         raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
     ACTIVE_WORKTREE_FILE.write_text(str(resolved), encoding="utf-8")
+
+
+def _get_turn_id() -> tuple[str, bool]:
+    try:
+        if TURN_ID_FILE.is_file():
+            saved = TURN_ID_FILE.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved, False
+        new_id = f"mcp-{uuid.uuid4().hex[:12]}"
+        TURN_ID_FILE.write_text(new_id, encoding="utf-8")
+        return new_id, True
+    except OSError:
+        return "mcp-fallback", True
+
+
+def _reset_turn_id() -> None:
+    try:
+        TURN_ID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _parse_trigger(text: str) -> str:
@@ -160,8 +185,7 @@ def _load_mcp_env() -> dict[str, str]:
     return loaded
 
 
-def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
-    run_cwd = cwd if cwd is not None else _active_repo_root()
+def _mcp_env() -> tuple[dict[str, str], dict[str, str]]:
     env = os.environ.copy()
     path_parts = [p for p in env.get("PATH", "").split(":") if p]
     for b in ("/usr/local/bin", "/opt/homebrew/bin"):
@@ -170,6 +194,19 @@ def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
     env["PATH"] = ":".join(path_parts)
     secrets = _load_mcp_env()
     env.update(secrets)
+    return env, secrets
+
+
+def _scrub(text: str, secrets: dict[str, str]) -> str:
+    for secret in secrets.values():
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
+    run_cwd = cwd if cwd is not None else _active_repo_root()
+    env, secrets = _mcp_env()
     proc = subprocess.run(
         cmd,
         cwd=run_cwd,
@@ -179,13 +216,123 @@ def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 180) -> str:
         timeout=timeout,
         shell=False,
     )
-    out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
-    for secret in secrets.values():
-        if secret:
-            out = out.replace(secret, "[REDACTED]")
+    out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
     if len(out) > 20_000:
         out = out[:8_000] + "\n...[truncated]...\n" + out[-10_000:]
     return f"exit_code={proc.returncode}\n{out}"
+
+
+def _run_before_bash_hook(command_line: str, cwd: Path) -> tuple[bool, str]:
+    """Run .agents/hooks/before-bash.py 1:1 with Antigravity's JSON contract."""
+    root = _active_repo_root()
+    hook = root / ".agents/hooks/before-bash.py"
+    if not hook.is_file():
+        return True, ""
+    env, secrets = _mcp_env()
+    payload = {
+        "workspacePaths": [str(root)],
+        "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
+    }
+    proc = subprocess.run(
+        [sys.executable, str(hook)],
+        input=json.dumps(payload),
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        shell=False,
+    )
+    raw = _scrub(proc.stdout.strip(), secrets)
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: before-bash.py returned invalid JSON (exit {proc.returncode}): {err}"
+    decision = data.get("decision")
+    reason = _scrub(str(data.get("reason") or ""), secrets)
+    if decision == "deny":
+        return False, reason or "Blocked by .agents/hooks/before-bash.py"
+    if proc.returncode != 0:
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: before-bash.py exited {proc.returncode}: {err}"
+    return True, reason
+
+
+def _log_turn_event(tool_name: str, args: dict[str, str]) -> None:
+    """Invoke .agents/hooks/log-turn.py 1:1 with Antigravity's JSON contract."""
+    root = _active_repo_root()
+    hook = root / ".agents/hooks/log-turn.py"
+    if not hook.is_file():
+        return
+    sid, is_new = _get_turn_id()
+    env, _ = _mcp_env()
+    try:
+        if is_new:
+            init_payload = {
+                "conversationId": sid,
+                "workspacePaths": [str(root)],
+                "lastUserInput": f"mcp-turn-{sid}",
+                "modelName": "gemini-mcp",
+            }
+            subprocess.run(
+                [sys.executable, str(hook)],
+                input=json.dumps(init_payload),
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                shell=False,
+            )
+        call_payload = {
+            "conversationId": sid,
+            "workspacePaths": [str(root)],
+            "toolCall": {"name": tool_name, "args": args},
+        }
+        subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(call_payload),
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_ui_shots_hook() -> tuple[bool, str]:
+    """Run .agents/hooks/ui-shots-on-stop.py 1:1 with Antigravity's JSON contract."""
+    root = _active_repo_root()
+    hook = root / ".agents/hooks/ui-shots-on-stop.py"
+    if not hook.is_file():
+        return True, ""
+    sid, is_new = _get_turn_id()
+    if is_new:
+        return True, ""
+    env, secrets = _mcp_env()
+    payload = {"conversationId": sid, "workspacePaths": [str(root)]}
+    proc = subprocess.run(
+        [sys.executable, str(hook)],
+        input=json.dumps(payload),
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        shell=False,
+    )
+    raw = _scrub(proc.stdout.strip(), secrets)
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return True, ""
+    if data.get("decision") == "continue":
+        return False, _scrub(str(data.get("reason") or "Blocked by ui-shots-on-stop.py"), secrets)
+    return True, ""
 
 
 mcp = MCPServer("party-quest-local")
@@ -223,6 +370,7 @@ def worktree_new(branch: str, base: str = "origin/main") -> str:
         wt_path = (WORKTREES_DIR / branch).resolve()
         if wt_path.is_dir():
             _set_active_repo_root(wt_path)
+            _reset_turn_id()
             return f"{out}\nACTIVE_ROOT={wt_path}"
     return out
 
@@ -233,6 +381,7 @@ def worktree_use(branch: str = "") -> str:
     """Switch active MCP root to an existing worktree under .claude/worktrees/<branch> (or main REPO_ROOT if empty)."""
     if not branch.strip():
         _set_active_repo_root(REPO_ROOT)
+        _reset_turn_id()
         return f"ACTIVE_ROOT={REPO_ROOT}"
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", branch) or ".." in branch:
         raise ValueError(f"Invalid branch name: {branch}")
@@ -240,6 +389,7 @@ def worktree_use(branch: str = "") -> str:
     if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
         raise ValueError(f"Worktree not found: {wt_path}")
     _set_active_repo_root(wt_path)
+    _reset_turn_id()
     return f"ACTIVE_ROOT={wt_path}"
 
 
@@ -254,6 +404,7 @@ def worktree_done(branch: str) -> str:
         wt_path = (WORKTREES_DIR / branch).resolve()
         if _active_repo_root() == wt_path:
             _set_active_repo_root(REPO_ROOT)
+            _reset_turn_id()
             return f"{out}\nACTIVE_ROOT={REPO_ROOT}"
     return out
 
@@ -284,12 +435,19 @@ def list_files(subdir: str = ".", max_results: int = 200) -> str:
 def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
     """Read lines [start_line, end_line] (1-indexed) from a repo file."""
     p = _safe_path(path)
+    in_party_quest = p.is_relative_to(REPO_ROOT)
+    if in_party_quest:
+        _log_turn_event("read_file", {"Path": str(p)})
+    if p.suffix.lower() in BINARY_IMAGE_SUFFIXES:
+        size = p.stat().st_size if p.is_file() else 0
+        out = f"# {path} (binary image, {size} bytes at {p})"
+        return _maybe_prepend_context(out) if in_party_quest else out
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     start = max(1, start_line)
     end = min(len(lines), max(start, end_line))
     numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
     out = f"# {path} (lines {start}-{end} of {len(lines)})\n" + "\n".join(numbered)
-    return _maybe_prepend_context(out) if p.is_relative_to(REPO_ROOT) else out
+    return _maybe_prepend_context(out) if in_party_quest else out
 
 
 @mcp.tool()
@@ -307,8 +465,11 @@ def write_file(path: str, content: str) -> str:
     p = _safe_path(path, for_write=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
+    in_party_quest = p.is_relative_to(REPO_ROOT)
+    if in_party_quest:
+        _log_turn_event("write_file", {"Path": str(p)})
     out = f"Wrote {len(content)} bytes to {path}"
-    return _maybe_prepend_context(out) if p.is_relative_to(REPO_ROOT) else out
+    return _maybe_prepend_context(out) if in_party_quest else out
 
 
 @mcp.tool()
@@ -316,9 +477,12 @@ def write_file(path: str, content: str) -> str:
 def apply_patch(unified_diff: str) -> str:
     """Apply a unified diff to the active party-quest root after validating all target paths."""
     active_root = _active_repo_root()
+    touched: list[Path] = []
     for line in unified_diff.splitlines():
         if line.startswith(("+++ b/", "--- a/")):
-            _safe_path(line[6:].strip(), for_write=True)
+            p = _safe_path(line[6:].strip(), for_write=True)
+            if p not in touched:
+                touched.append(p)
     proc = subprocess.run(
         ["git", "apply", "--3way", "-"],
         input=unified_diff,
@@ -327,6 +491,10 @@ def apply_patch(unified_diff: str) -> str:
         text=True,
         shell=False,
     )
+    if proc.returncode == 0:
+        for p in touched:
+            if p.is_relative_to(REPO_ROOT):
+                _log_turn_event("edit_file", {"Path": str(p)})
     return f"exit_code={proc.returncode}\n{proc.stdout}{proc.stderr}".strip()
 
 
@@ -353,21 +521,25 @@ def git_diff(path: str = "", staged: bool = False) -> str:
 @mcp.tool()
 @_with_repo_context
 def git_commit(message: str) -> str:
-    """Stage all changes and commit in the active party-quest root. Refuses to commit on main/master."""
+    """Run UI-shot and before-bash.py hooks, then stage and commit in the active party-quest root."""
     active_root = _active_repo_root()
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
-    ).strip()
-    if branch in {"main", "master", "HEAD"}:
-        return f"Refused: currently on '{branch}'. Create/switch to a worktree branch first."
+    ok_ui, ui_reason = _run_ui_shots_hook()
+    if not ok_ui:
+        return ui_reason
+    ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", active_root)
+    if not ok_hook:
+        return hook_note
     _run(["git", "add", "-A"], cwd=active_root)
-    return _run(["git", "commit", "-m", message], cwd=active_root)
+    out = _run(["git", "commit", "-m", message], cwd=active_root)
+    if out.startswith("exit_code=0\n"):
+        _reset_turn_id()
+    return f"{hook_note}\n{out}".strip() if hook_note else out
 
 
 @mcp.tool()
 @_with_repo_context
 def git_push(remote: str = "origin", branch: str = "") -> str:
-    """Push the current (or specified) branch of the active party-quest root to remote. Refuses main/master."""
+    """Run before-bash.py hook, then push the current (or specified) branch of the active party-quest root."""
     active_root = _active_repo_root()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote):
         raise ValueError("Invalid remote name")
@@ -380,13 +552,19 @@ def git_push(remote: str = "origin", branch: str = "") -> str:
         return f"Refused: cannot push '{target_branch}'. Use a feature branch."
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", target_branch):
         raise ValueError(f"Invalid branch name: {target_branch}")
-    return _run(["git", "push", "-u", remote, target_branch], cwd=active_root, timeout=60)
+    ok_hook, hook_note = _run_before_bash_hook(
+        f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}", active_root
+    )
+    if not ok_hook:
+        return hook_note
+    out = _run(["git", "push", "-u", remote, target_branch], cwd=active_root, timeout=60)
+    return f"{hook_note}\n{out}".strip() if hook_note else out
 
 
 @mcp.tool()
 @_with_repo_context
 def create_pr(title: str, body: str, base: str = "main", draft: bool = False) -> str:
-    """Open a GitHub pull request for the current branch of the active party-quest root via gh."""
+    """Run UI-shot and before-bash.py hooks, then open a GitHub PR for the active party-quest branch."""
     active_root = _active_repo_root()
     branch = subprocess.check_output(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
@@ -395,10 +573,45 @@ def create_pr(title: str, body: str, base: str = "main", draft: bool = False) ->
         return f"Refused: currently on '{branch}'. Switch to a feature branch first."
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", base):
         raise ValueError(f"Invalid base branch: {base}")
+    ok_ui, ui_reason = _run_ui_shots_hook()
+    if not ok_ui:
+        return ui_reason
     cmd = ["gh", "pr", "create", "--base", base, "--title", title, "--body", body]
     if draft:
         cmd.append("--draft")
-    return _run(cmd, cwd=active_root, timeout=60)
+    ok_hook, hook_note = _run_before_bash_hook(shlex.join(cmd), active_root)
+    if not ok_hook:
+        return hook_note
+    out = _run(cmd, cwd=active_root, timeout=60)
+    return f"{hook_note}\n{out}".strip() if hook_note else out
+
+
+@mcp.tool()
+@_with_repo_context
+def run_review(base: str = "origin/main") -> str:
+    """Run .agents/bin/review.py on the active party-quest branch to satisfy before-bash.py's reviewer gate."""
+    active_root = _active_repo_root()
+    branch = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=active_root, text=True
+    ).strip()
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", base) or ".." in base:
+        raise ValueError(f"Invalid base ref: {base}")
+    cmd = [sys.executable, "./.agents/bin/review.py", str(active_root), branch, base]
+    out = _run(cmd, cwd=active_root, timeout=300)
+    _log_turn_event("run_command", {"CommandLine": shlex.join(cmd)})
+    return out
+
+
+@mcp.tool()
+@_with_repo_context
+def run_ui_gallery() -> str:
+    """Run game/ui-gallery.sh in the active party-quest root to generate UI contact sheets."""
+    active_root = _active_repo_root()
+    out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=240)
+    _log_turn_event("run_command", {"CommandLine": "./game/ui-gallery.sh"})
+    return out
 
 
 @mcp.tool()
@@ -457,7 +670,9 @@ def mcp_git_push(remote: str = "origin", branch: str = "") -> str:
 def run_check(all_subsystems: bool = False) -> str:
     """Run scripts/check.sh (all linters, rule checks, tests, and pass_record) in the active party-quest root."""
     cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
-    return _run(cmd, timeout=300)
+    out = _run(cmd, timeout=300)
+    _log_turn_event("run_command", {"CommandLine": shlex.join(cmd)})
+    return out
 
 
 @mcp.tool()
@@ -466,7 +681,10 @@ def run_game_tests(target: str = "res://tests") -> str:
     """Run GdUnit4 headless tests via game/run-tests.sh (e.g. res://tests/sim) in the active party-quest root."""
     if ".." in target or not re.fullmatch(r"res://tests(/[A-Za-z0-9_./-]+)?", target):
         raise ValueError("target must match res://tests[/subpath]")
-    return _run(["./run-tests.sh", target], cwd=_active_repo_root() / "game", timeout=240)
+    cmd = ["./run-tests.sh", target]
+    out = _run(cmd, cwd=_active_repo_root() / "game", timeout=240)
+    _log_turn_event("run_command", {"CommandLine": f"./game/run-tests.sh {target}"})
+    return out
 
 
 @mcp.tool()
@@ -475,7 +693,9 @@ def run_go_tests(subsystem: str) -> str:
     """Run go test ./... in 'relay' or 'backend' of the active party-quest root."""
     if subsystem not in {"relay", "backend"}:
         raise ValueError("subsystem must be 'relay' or 'backend'")
-    return _run(["go", "test", "./..."], cwd=_active_repo_root() / subsystem, timeout=180)
+    out = _run(["go", "test", "./..."], cwd=_active_repo_root() / subsystem, timeout=180)
+    _log_turn_event("run_command", {"CommandLine": f"go test ./..."})
+    return out
 
 
 if __name__ == "__main__":
