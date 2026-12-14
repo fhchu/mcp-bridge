@@ -513,5 +513,177 @@ class ViewPrsTests(unittest.TestCase):
         self.assertIn("GH_TOKEN is not configured", out)
 
 
+class GitHubRestToolsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        self.root.mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(pqm, "REPO_ROOT", self.root),
+            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
+            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_github_repo_slug", return_value="owner/party-quest"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_github_token_supports_gh_token_and_github_token(self) -> None:
+        self.assertEqual(pqm._github_token({"GH_TOKEN": "a", "GITHUB_TOKEN": "b"}), "a")
+        self.assertEqual(pqm._github_token({"GITHUB_TOKEN": "b"}), "b")
+        self.assertEqual(pqm._github_token({}), "")
+
+    def test_create_pr_uses_rest_api_only_and_never_falls_back_to_gh_cli(self) -> None:
+        with (
+            mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
+            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_mcp_env", return_value=({}, {})),
+            mock.patch.object(pqm, "_run") as run_mock,
+        ):
+            out = pqm.create_pr(title="Test PR", body="Body", base="main")
+        self.assertIn("GH_TOKEN is not configured", out)
+        run_mock.assert_not_called()
+
+        with (
+            mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
+            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(
+                pqm,
+                "_github_api_request",
+                return_value=(True, {"html_url": "https://example.com/pull/99"}),
+            ) as req_mock,
+            mock.patch.object(pqm, "_run") as run_mock,
+        ):
+            out = pqm.create_pr(title="Test PR", body="Body", base="main", draft=True)
+        self.assertEqual(out, "exit_code=0\nhttps://example.com/pull/99")
+        req_mock.assert_called_once_with(
+            self.root,
+            "POST",
+            "pulls",
+            payload={
+                "title": "Test PR",
+                "body": "Body",
+                "head": "feat/rest-only",
+                "base": "main",
+                "draft": True,
+            },
+            timeout=30,
+        )
+        run_mock.assert_not_called()
+
+    def test_stack_link_creates_new_stack_bottom_to_top_via_rest(self) -> None:
+        def fake_get(cwd, endpoint, *, params=None, **kwargs):
+            if endpoint == "pulls":
+                head = (params or {}).get("head", "")
+                if head == "owner:feat/top":
+                    return True, [{"number": 103, "base": {"ref": "feat/mid"}}]
+                if head == "owner:feat/mid":
+                    return True, [{"number": 102, "base": {"ref": "feat/base"}}]
+                if head == "owner:feat/base":
+                    return True, [{"number": 101, "base": {"ref": "main"}}]
+            if endpoint == "stacks":
+                return True, []
+            raise AssertionError(f"Unexpected GET {endpoint} {params}")
+
+        with (
+            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get),
+            mock.patch.object(
+                pqm, "_github_api_request", return_value=(True, {"number": 7})
+            ) as req_mock,
+            mock.patch.object(pqm, "_run") as run_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/top")
+
+        self.assertEqual(out, "exit_code=0\nLinked stack #7 with PRs #101 #102 #103 (bottom to top).")
+        req_mock.assert_called_once_with(
+            self.root,
+            "POST",
+            "stacks",
+            payload={"pull_requests": [101, 102, 103]},
+            api_version=pqm.GITHUB_STACKS_API_VERSION,
+            timeout=30,
+        )
+        run_mock.assert_not_called()
+
+    def test_stack_link_appends_to_existing_stack_and_is_idempotent(self) -> None:
+        def fake_get_with_existing(existing_prs):
+            def _get(cwd, endpoint, *, params=None, **kwargs):
+                if endpoint == "pulls":
+                    head = (params or {}).get("head", "")
+                    if head == "owner:feat/top":
+                        return True, [{"number": 103, "base": {"ref": "feat/mid"}}]
+                    if head == "owner:feat/mid":
+                        return True, [{"number": 102, "base": {"ref": "feat/base"}}]
+                    if head == "owner:feat/base":
+                        return True, [{"number": 101, "base": {"ref": "main"}}]
+                if endpoint == "stacks":
+                    return True, [{"number": 7, "pull_requests": [{"number": n} for n in existing_prs]}]
+                raise AssertionError(f"Unexpected GET {endpoint} {params}")
+
+            return _get
+
+        # Appends PR #103 onto existing stack #7 ([101, 102])
+        with (
+            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102])),
+            mock.patch.object(
+                pqm, "_github_api_request", return_value=(True, {"number": 7})
+            ) as req_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/top")
+        self.assertIn("Appended PRs #103 to stack #7", out)
+        req_mock.assert_called_once_with(
+            self.root,
+            "POST",
+            "stacks/7/add",
+            payload={"pull_requests": [103]},
+            api_version=pqm.GITHUB_STACKS_API_VERSION,
+            timeout=30,
+        )
+
+        # Already linked -> idempotent no-op
+        with (
+            mock.patch.object(
+                pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102, 103])
+            ),
+            mock.patch.object(pqm, "_github_api_request") as req_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/top")
+        self.assertEqual(
+            out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
+        )
+        req_mock.assert_not_called()
+
+    def test_stack_link_errors_on_single_pr_missing_pr_and_cycle(self) -> None:
+        # Single PR based on main
+        with mock.patch.object(
+            pqm, "_github_api_get", return_value=(True, [{"number": 101, "base": {"ref": "main"}}])
+        ):
+            out = pqm.stack_link(top_branch="feat/solo")
+        self.assertIn("no stack to link", out)
+
+        # Missing open PR
+        with mock.patch.object(pqm, "_github_api_get", return_value=(True, [])):
+            out = pqm.stack_link(top_branch="feat/missing")
+        self.assertIn("feat/missing has no open PR", out)
+
+        # Cycle detection
+        def fake_cycle(cwd, endpoint, *, params=None, **kwargs):
+            head = (params or {}).get("head", "")
+            if head == "owner:feat/a":
+                return True, [{"number": 1, "base": {"ref": "feat/b"}}]
+            return True, [{"number": 2, "base": {"ref": "feat/a"}}]
+
+        with mock.patch.object(pqm, "_github_api_get", side_effect=fake_cycle):
+            out = pqm.stack_link(top_branch="feat/a")
+        self.assertIn("Cycle detected", out)
+
+
 if __name__ == "__main__":
     unittest.main()

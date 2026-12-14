@@ -525,85 +525,31 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=cafile)
 
 
-def _has_open_pr_api(cwd: Path, branch: str) -> bool | None:
-    """Check whether branch has an open GitHub PR via REST API (bypasses gh CLI
-    Keychain TLS failures in sandboxed MCP subprocesses). Returns None if
-    unavailable."""
-    env, _ = _mcp_env()
-    token = env.get("GH_TOKEN", "").strip()
-    slug = _github_repo_slug(cwd)
-    if not token or not slug or "/" not in slug:
-        return None
-    owner = slug.split("/", 1)[0]
-    query = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open"})
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{slug}/pulls?{query}",
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "party-quest-mcp",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, context=_ssl_context(), timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return bool(data)
-    except (urllib.error.URLError, OSError, json.JSONDecodeError):
-        return None
+GITHUB_API_VERSION = "2022-11-28"
+GITHUB_STACKS_API_VERSION = "2026-03-10"
 
 
-def _create_github_pr_api(
-    cwd: Path, head: str, base: str, title: str, body: str, draft: bool
-) -> str | None:
-    """Create a GitHub PR via REST API using Python OpenSSL (bypasses Go/gh
-    macOS Keychain TLS OSStatus -26276 in sandboxed MCP subprocesses).
-    Returns formatted output string, or None to fall back to gh CLI."""
-    env, secrets = _mcp_env()
-    token = env.get("GH_TOKEN", "").strip()
-    slug = _github_repo_slug(cwd)
-    if not token or not slug:
-        return None
-    payload = json.dumps(
-        {"title": title, "body": body, "head": head, "base": base, "draft": draft}
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{slug}/pulls",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "party-quest-mcp",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, context=_ssl_context(), timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            url = data.get("html_url", "")
-            return f"exit_code=0\n{url}"
-    except urllib.error.HTTPError as err:
-        detail = _scrub(err.read().decode("utf-8", errors="replace").strip(), secrets)
-        return f"exit_code=1\nGitHub API HTTP {err.code}: {detail}"
-    except (urllib.error.URLError, OSError) as err:
-        return f"exit_code=1\nGitHub API request failed: {_scrub(str(err), secrets)}"
+def _github_token(env: dict[str, str]) -> str:
+    return (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
 
 
-def _github_api_get(
+def _github_api_request(
     cwd: Path,
+    method: str,
     endpoint: str,
     *,
     params: dict[str, str | int] | None = None,
+    payload: dict | list | None = None,
     accept: str = "application/vnd.github+json",
+    api_version: str = GITHUB_API_VERSION,
     timeout: int = 20,
 ) -> tuple[bool, object]:
-    """Perform a GET request to the GitHub REST API for cwd's origin repo.
-    Returns (True, parsed_json_or_text) on success or (False, error_message) on failure."""
+    """Perform an HTTP request to the GitHub REST API for cwd's origin repo
+    using Python OpenSSL (bypasses Go/gh macOS Keychain TLS OSStatus -26276
+    in sandboxed MCP subprocesses). Returns (True, parsed_json_or_text) on
+    success or (False, error_message) on failure."""
     env, secrets = _mcp_env()
-    token = env.get("GH_TOKEN", "").strip()
+    token = _github_token(env)
     if not token:
         return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
     slug = _github_repo_slug(cwd)
@@ -612,27 +558,177 @@ def _github_api_get(
     url = f"https://api.github.com/repos/{slug}/{endpoint.lstrip('/')}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": accept,
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "party-quest-mcp",
-        },
-    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": accept,
+        "X-GitHub-Api-Version": api_version,
+        "User-Agent": "party-quest-mcp",
+    }
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             if accept == "application/vnd.github+json":
-                return True, json.loads(raw)
+                return True, json.loads(raw) if raw.strip() else {}
             return True, raw
     except urllib.error.HTTPError as err:
         detail = _scrub(err.read().decode("utf-8", errors="replace").strip(), secrets)
         return False, f"exit_code=1\nGitHub API HTTP {err.code}: {detail}"
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
         return False, f"exit_code=1\nGitHub API request failed: {_scrub(str(err), secrets)}"
+
+
+def _github_api_get(
+    cwd: Path,
+    endpoint: str,
+    *,
+    params: dict[str, str | int] | None = None,
+    accept: str = "application/vnd.github+json",
+    api_version: str = GITHUB_API_VERSION,
+    timeout: int = 20,
+) -> tuple[bool, object]:
+    """Perform a GET request to the GitHub REST API for cwd's origin repo.
+    Returns (True, parsed_json_or_text) on success or (False, error_message) on failure."""
+    return _github_api_request(
+        cwd,
+        "GET",
+        endpoint,
+        params=params,
+        accept=accept,
+        api_version=api_version,
+        timeout=timeout,
+    )
+
+
+def _has_open_pr_api(cwd: Path, branch: str) -> bool | None:
+    """Check whether branch has an open GitHub PR via REST API (bypasses gh CLI
+    Keychain TLS failures in sandboxed MCP subprocesses). Returns None if
+    unavailable."""
+    slug = _github_repo_slug(cwd)
+    if not slug or "/" not in slug:
+        return None
+    owner = slug.split("/", 1)[0]
+    ok, data = _github_api_get(
+        cwd,
+        "pulls",
+        params={"head": f"{owner}:{branch}", "state": "open"},
+        timeout=15,
+    )
+    if not ok:
+        return None
+    return bool(data)
+
+
+def _create_github_pr_api(
+    cwd: Path, head: str, base: str, title: str, body: str, draft: bool
+) -> str:
+    """Create a GitHub PR via REST API using Python OpenSSL (bypasses Go/gh
+    macOS Keychain TLS OSStatus -26276 in sandboxed MCP subprocesses)."""
+    ok, data = _github_api_request(
+        cwd,
+        "POST",
+        "pulls",
+        payload={"title": title, "body": body, "head": head, "base": base, "draft": draft},
+        timeout=30,
+    )
+    if not ok:
+        return str(data)
+    url = data.get("html_url", "") if isinstance(data, dict) else ""
+    return f"exit_code=0\n{url}"
+
+
+def _link_pr_stack_api(cwd: Path, top_branch: str) -> str:
+    """Walk open PRs from top_branch down to main and link them into a GitHub
+    stack via the REST API (bypasses gh CLI / stack-link.sh)."""
+    slug = _github_repo_slug(cwd)
+    if not slug or "/" not in slug:
+        return "exit_code=1\nCould not determine GitHub owner/repo from git origin remote."
+    owner = slug.split("/", 1)[0]
+
+    pr_numbers: list[int] = []
+    seen_branches: set[str] = set()
+    branch = top_branch
+    while branch != "main":
+        if branch in seen_branches:
+            return f"exit_code=1\nCycle detected in PR base branches at '{branch}'."
+        seen_branches.add(branch)
+        ok, data = _github_api_get(
+            cwd,
+            "pulls",
+            params={"head": f"{owner}:{branch}", "state": "open", "per_page": 10},
+        )
+        if not ok:
+            return str(data)
+        prs = data if isinstance(data, list) else []
+        if not prs:
+            return f"exit_code=1\n{branch} has no open PR; open it before linking the stack."
+        pr = prs[0]
+        num = pr.get("number") if isinstance(pr, dict) else None
+        base_ref = (pr.get("base") or {}).get("ref", "") if isinstance(pr, dict) else ""
+        if not isinstance(num, int) or not base_ref:
+            return f"exit_code=1\nUnexpected PR response for branch '{branch}'."
+        pr_numbers.insert(0, num)
+        branch = base_ref
+
+    if len(pr_numbers) < 2:
+        return f"exit_code=1\n{top_branch}'s PR is based on main: there's no stack to link."
+
+    nums_str = " ".join(f"#{n}" for n in pr_numbers)
+    ok_list, stacks_data = _github_api_get(
+        cwd,
+        "stacks",
+        params={"pull_request": pr_numbers[0]},
+        api_version=GITHUB_STACKS_API_VERSION,
+    )
+    existing_stack: dict | None = None
+    if ok_list and isinstance(stacks_data, list) and stacks_data:
+        first = stacks_data[0]
+        if isinstance(first, dict) and first.get("number") is not None:
+            existing_stack = first
+
+    if existing_stack is not None:
+        stack_num = existing_stack["number"]
+        existing_nums = [
+            p.get("number")
+            for p in (existing_stack.get("pull_requests") or [])
+            if isinstance(p, dict) and isinstance(p.get("number"), int)
+        ]
+        to_add = [n for n in pr_numbers if n not in existing_nums]
+        if not to_add:
+            return f"exit_code=0\nStack #{stack_num} already links PRs {nums_str} (bottom to top)."
+        ok_add, add_data = _github_api_request(
+            cwd,
+            "POST",
+            f"stacks/{stack_num}/add",
+            payload={"pull_requests": to_add},
+            api_version=GITHUB_STACKS_API_VERSION,
+            timeout=30,
+        )
+        if not ok_add:
+            return str(add_data)
+        added_str = " ".join(f"#{n}" for n in to_add)
+        return (
+            f"exit_code=0\n"
+            f"Appended PRs {added_str} to stack #{stack_num} (full stack: {nums_str}, bottom to top)."
+        )
+
+    ok_create, create_data = _github_api_request(
+        cwd,
+        "POST",
+        "stacks",
+        payload={"pull_requests": pr_numbers},
+        api_version=GITHUB_STACKS_API_VERSION,
+        timeout=30,
+    )
+    if not ok_create:
+        return str(create_data)
+    stack_num = create_data.get("number") if isinstance(create_data, dict) else None
+    label = f"stack #{stack_num}" if stack_num is not None else "stack"
+    return f"exit_code=0\nLinked {label} with PRs {nums_str} (bottom to top)."
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -1415,8 +1511,7 @@ def create_pr(
     )
     if not ok_hook:
         return _prepend_context_for(hook_note, active_root, worktree)
-    api_out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
-    out = api_out if api_out is not None else _run(cmd, cwd=active_root, timeout=60)
+    out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
     return _prepend_context_for(res, active_root, worktree)
 
@@ -1523,12 +1618,10 @@ def view_prs(
 
 @mcp.tool()
 def stack_link(top_branch: str = "", worktree: str = "") -> str:
-    """Link a stack of open GitHub PRs bottom-to-top via .agents/bin/stack-link.sh."""
-    # Note: stack-link.sh invokes `gh` CLI directly and may hit macOS Keychain
-    # TLS failures in sandboxed MCP subprocesses when GH_TOKEN isn't enough.
+    """Link a stack of open GitHub PRs bottom-to-top via the GitHub REST API."""
     active_root = _resolve_party_quest_root(worktree)
     branch = _validate_ref(top_branch or _current_branch(active_root), "top branch", disallow_main=True)
-    out = _run(["./.agents/bin/stack-link.sh", branch], cwd=active_root, timeout=60)
+    out = _link_pr_stack_api(active_root, branch)
     return _prepend_context_for(out, active_root, worktree)
 
 

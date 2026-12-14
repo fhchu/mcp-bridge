@@ -1,6 +1,6 @@
 # mcp-bridge
 
-Guardrailed local stdio MCP server (`party_quest_mcp.py`) for working on `party-quest` from MCP-capable chat clients (such as the Gemini desktop app). It replicates the repo's agent workflow: injecting `.agents/AGENTS.md` and `always_on` rules into context, enforcing `.agents/hooks/before-bash.py` and `.agents/hooks/ui-shots-on-stop.py`, managing git worktrees, and creating GitHub PRs via Python OpenSSL REST calls (avoiding `gh` CLI macOS Keychain TLS failures in sandboxed subprocesses).
+Guardrailed local stdio MCP server (`party_quest_mcp.py`) for working on `party-quest` from MCP-capable chat clients (such as the Gemini desktop app). It replicates the repo's agent workflow: injecting `.agents/AGENTS.md` and `always_on` rules into context, enforcing `.agents/hooks/before-bash.py` and `.agents/hooks/ui-shots-on-stop.py`, managing git worktrees, and interacting with GitHub PRs and stacks via Python OpenSSL REST calls (avoiding `gh` CLI macOS Keychain TLS failures in sandboxed subprocesses).
 
 ## Setup
 
