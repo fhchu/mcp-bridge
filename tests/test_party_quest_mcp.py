@@ -974,6 +974,132 @@ class ShellToolTests(unittest.TestCase):
                      "git_commit", "git_push", "create_pr", "view_prs", "stack_link", "review"):
             self.assertTrue(hasattr(pqm, kept), f"{kept} should exist")
 
+    def test_shell_blocks_review_py_and_agy(self) -> None:
+        out_rev = pqm.shell("python3 .agents/bin/review.py /tmp/wt feat origin/main")
+        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_rev)
+        self.assertIn("review(action='context'", out_rev)
+
+        out_agy = pqm.shell("FOO=1 agy chat --prompt hi")
+        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
+
+    def test_shell_runs_ui_shots_hook_on_commit_and_pr_create_and_resets_turn_id(self) -> None:
+        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked by UI shots")) as ui_mock:
+            out = pqm.shell("git commit -m 'msg'")
+        self.assertEqual(out, "Blocked by UI shots")
+        ui_mock.assert_called_once()
+
+        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked PR by UI shots")) as ui_mock:
+            out_pr = pqm.shell("gh pr create --title x --body y")
+        self.assertEqual(out_pr, "Blocked PR by UI shots")
+        ui_mock.assert_called_once()
+
+        # When UI shots passes with a latch bypass warning, surface it and reset turn_id on exit 0
+        with (
+            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "WARNING: UI latch bypassed")),
+            mock.patch.object(pqm, "_reset_turn_id") as reset_mock,
+        ):
+            # Use a fake `git` in PATH that succeeds for `git commit`
+            fake_bin = self.root / "fake_bin"
+            fake_bin.mkdir()
+            fake_git = fake_bin / "git"
+            fake_git.write_text("#!/bin/sh\necho committed\nexit 0\n", encoding="utf-8")
+            fake_git.chmod(0o755)
+            out_ok = pqm.shell(f"PATH={pqm.shlex.quote(str(fake_bin))}:$PATH git commit -m ok")
+        self.assertIn("WARNING: UI latch bypassed", out_ok)
+        self.assertIn("exit_code=0", out_ok)
+        reset_mock.assert_called_once_with(root=self.root)
+
+
+class ParityFixesTests(unittest.TestCase):
+    def test_sent_rules_only_persists_with_explicit_mcp_session_id(self) -> None:
+        # Without MCP_SESSION_ID (ppid fallback), two SessionState instances must NOT share sent_rules.json
+        with mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "0"}, clear=False):
+            os.environ.pop("MCP_SESSION_ID", None)
+            s1 = pqm.SessionState()
+            s2 = pqm.SessionState()
+            self.assertFalse(s1._persist_sent_rules())
+            self.assertTrue(s1.claim_context_digest("d1"))
+            self.assertFalse(s1.claim_context_digest("d1"))
+            # Fresh process (s2) in same ppid still receives rules!
+            self.assertTrue(s2.claim_context_digest("d1"))
+            self.assertTrue(s1.claim_conditional_rule(".agents/rules/ui.md", "h1"))
+            self.assertTrue(s2.claim_conditional_rule(".agents/rules/ui.md", "h1"))
+
+        # With explicit MCP_SESSION_ID, sent_rules.json persists across instances and resets cleanly
+        sid = f"test-persist-{pqm.uuid.uuid4().hex[:8]}"
+        with mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "0", "MCP_SESSION_ID": sid}, clear=False):
+            s1 = pqm.SessionState()
+            s2 = pqm.SessionState()
+            try:
+                self.assertTrue(s1._persist_sent_rules())
+                self.assertTrue(s1.claim_context_digest("d2"))
+                self.assertFalse(s2.claim_context_digest("d2"))
+                s1.reset_sent_rules()
+                self.assertTrue(s2.claim_context_digest("d2"))
+            finally:
+                pqm.shutil.rmtree(s1.state_dir(), ignore_errors=True)
+
+    def test_workflow_md_rewrite_and_reviewer_tools_stripping(self) -> None:
+        wf = (
+            "---\ntrigger: always_on\n---\n"
+            "- Keep commits clean.\n"
+            "- For non-trivial PRs, run `python3 .agents/bin/review.py <wt> <branch> <base>` in the background.\n"
+            "- Merge when green.\n"
+        )
+        rewritten = pqm._rewrite_workflow_for_mcp(wf)
+        self.assertIn("review(action='context'", rewritten)
+        self.assertIn("Do NOT run `.agents/bin/review.py` or `agy`", rewritten)
+        self.assertNotIn("python3 .agents/bin/review.py", rewritten)
+        self.assertIn("- Keep commits clean.", rewritten)
+        self.assertIn("- Merge when green.", rewritten)
+
+        rev_md = "---\nname: reviewer\ntools: [Read, Grep, Glob, Bash]\nmodel: sonnet\n---\n# Reviewer\nCheck bugs."
+        stripped = pqm._strip_frontmatter_tools(rev_md)
+        self.assertNotIn("tools:", stripped)
+        self.assertIn("name: reviewer", stripped)
+        self.assertIn("model: sonnet", stripped)
+        self.assertIn("# Reviewer\nCheck bugs.", stripped)
+
+    def test_ui_shots_latch_bypass_surfaces_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            turns_dir = Path(td) / "turns"
+            (root / ".agents/hooks").mkdir(parents=True)
+            turns_dir.mkdir(parents=True)
+            hook = root / ".agents/hooks/ui-shots-on-stop.py"
+            hook.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'decision': 'stop'}))\n", encoding="utf-8")
+            sid = "mcp-latch123"
+            log_path = turns_dir / f"{sid}.jsonl"
+            log_path.write_text(
+                "\n".join([
+                    pqm.json.dumps({"start": 1.0, "prompt": "t"}),
+                    pqm.json.dumps({"tool": "edit", "path": f"{root}/game/client/ui/hud.gd"}),
+                    pqm.json.dumps({"kept_going": True}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            fake_cfg = types.SimpleNamespace(TURNS_DIR=str(turns_dir))
+            with (
+                mock.patch.object(pqm._STATE, "peek_turn_id", return_value=sid),
+                mock.patch.object(pqm, "_load_hooks_config", return_value=fake_cfg),
+            ):
+                ok, note = pqm._run_ui_shots_hook(root=root)
+            self.assertTrue(ok)
+            self.assertIn("WARNING: UI screenshot gate", note)
+            self.assertIn("retry latch", note)
+
+            # Once ui-gallery.sh + contact_sheet.png read are logged after the edit, no warning
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(pqm.json.dumps({"tool": "shell", "command": "./ui-gallery.sh"}) + "\n")
+                f.write(pqm.json.dumps({"tool": "read", "path": f"{root}/game/build/ui_gallery/contact_sheet.png"}) + "\n")
+            with (
+                mock.patch.object(pqm._STATE, "peek_turn_id", return_value=sid),
+                mock.patch.object(pqm, "_load_hooks_config", return_value=fake_cfg),
+            ):
+                ok2, note2 = pqm._run_ui_shots_hook(root=root)
+            self.assertTrue(ok2)
+            self.assertEqual(note2, "")
+
 
 if __name__ == "__main__":
     unittest.main()

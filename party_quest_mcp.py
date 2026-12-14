@@ -254,11 +254,20 @@ class SessionState:
             except OSError:
                 pass
 
+    def _persist_sent_rules(self) -> bool:
+        """Only persist sent_rules.json when MCP_SESSION_ID is explicitly set.
+
+        Without MCP_SESSION_ID, state_dir() falls back to ppid-<pid>, which is
+        shared across all chats in the same desktop app process; persisting
+        sent_rules.json there would silently drop repo rules in every new chat.
+        """
+        return bool(os.environ.get("MCP_SESSION_ID", "").strip()) and not self.use_in_memory()
+
     def sent_rules_file(self) -> Path:
         return self.state_dir() / "sent_rules.json"
 
     def _read_sent_rules_unlocked(self) -> tuple[str | None, dict[str, str]]:
-        if self.use_in_memory():
+        if not self._persist_sent_rules():
             return self._mem_context_digest, dict(self._mem_conditional_rules)
         try:
             rf = self.sent_rules_file()
@@ -278,7 +287,7 @@ class SessionState:
     def _write_sent_rules_unlocked(
         self, context_digest: str | None, conditional_rules: dict[str, str]
     ) -> None:
-        if self.use_in_memory():
+        if not self._persist_sent_rules():
             self._mem_context_digest = context_digest
             self._mem_conditional_rules = dict(conditional_rules)
             return
@@ -289,6 +298,16 @@ class SessionState:
             _atomic_write_text(self.sent_rules_file(), payload)
         except OSError:
             pass
+
+    def reset_sent_rules(self) -> None:
+        with self.locked():
+            self._mem_context_digest = None
+            self._mem_conditional_rules = {}
+            if self._persist_sent_rules():
+                try:
+                    self.sent_rules_file().unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def claim_context_digest(self, digest: str) -> bool:
         """Return True if digest has not been sent yet in this session (and record it)."""
@@ -495,6 +514,35 @@ def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
     )
 
 
+def _rewrite_workflow_for_mcp(text: str) -> str:
+    """Replace Antigravity-specific review.py bullet in workflow.md with MCP review guidance."""
+    replacement = (
+        "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or touching "
+        "`.agents/`, `.claude/`, `.github/`, or `scripts/`), call `review(action='context', base=...)`, "
+        "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) with the full "
+        "context inlined, fix blocking findings, and record its report via "
+        "`review(action='record', report=..., base=...)` before opening or updating the PR. "
+        "Do NOT run `.agents/bin/review.py` or `agy`."
+    )
+    return re.sub(
+        r"^- [^\n]*\.agents/bin/review\.py[^\n]*$",
+        replacement,
+        text,
+        flags=re.MULTILINE,
+    )
+
+
+def _strip_frontmatter_tools(text: str) -> str:
+    """Remove the `tools:` line from leading YAML frontmatter (subagents have no MCP/filesystem tools)."""
+    match = re.match(r"^(---\s*\n)(.*?)(\n---(?:\s*\n|$))", text, flags=re.DOTALL)
+    if not match:
+        return text
+    fm_lines = [
+        line for line in match.group(2).splitlines() if not re.match(r"^\s*tools\s*:", line)
+    ]
+    return match.group(1) + "\n".join(fm_lines) + match.group(3) + text[match.end() :]
+
+
 def _load_always_on_context(root: Path | None = None) -> str:
     target_root = root if root is not None else _active_repo_root()
     sections: list[str] = []
@@ -512,6 +560,8 @@ def _load_always_on_context(root: Path | None = None) -> str:
             rel = rule_file.relative_to(target_root).as_posix()
             meta = _parse_frontmatter(text)
             if meta.get("trigger") == "always_on":
+                if rule_file.name == "workflow.md":
+                    text = _rewrite_workflow_for_mcp(text)
                 sections.append(f"## {rel}\n{text}")
             else:
                 desc = meta.get("description", "")
@@ -548,9 +598,9 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "(never wrapped in backticks).\n"
         "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
         "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
-        "`git status`, `git diff`, `git log`, `git grep`, and file listing. `shell` runs in a "
-        "sandbox without outbound internet or `GH_TOKEN`; use `git_commit`, `git_push`, `create_pr`, "
-        "`view_prs`, and `stack_link` for commits, pushes, and GitHub operations.\n"
+        "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
+        "sandbox without outbound internet or `GH_TOKEN` and enforces `before-bash.py` plus the UI-shots gate "
+        "on commits; use `git_push`, `create_pr`, `view_prs`, and `stack_link` for pushes and GitHub operations.\n"
         "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
@@ -1157,6 +1207,50 @@ def _log_turn_event(kind: str, value: str, root: Path | None = None) -> None:
         pass
 
 
+def _ui_shots_latch_bypassed(target_root: Path, sid: str) -> bool:
+    """Return True if ui-shots-on-stop.py allowed stop via its retry latch without fresh screenshots."""
+    try:
+        cfg = _load_hooks_config(target_root)
+        log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
+        if not log_path.is_file():
+            return False
+        entries: list[dict] = []
+        for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+        last_ui_edit = -1
+        for idx, entry in enumerate(entries):
+            if entry.get("tool") == "edit" and "/game/client/ui/" in str(entry.get("path", "")).replace("\\", "/"):
+                last_ui_edit = idx
+        if last_ui_edit < 0:
+            return False
+        if not any(entry.get("kept_going") for entry in entries):
+            return False
+        gallery_idx = -1
+        sheet_read_after_gallery = False
+        for idx in range(last_ui_edit + 1, len(entries)):
+            entry = entries[idx]
+            tool = entry.get("tool")
+            if tool == "shell" and "ui-gallery.sh" in str(entry.get("command", "")):
+                gallery_idx = idx
+            elif (
+                tool == "read"
+                and gallery_idx >= 0
+                and str(entry.get("path", "")).replace("\\", "/").endswith("/game/build/ui_gallery/contact_sheet.png")
+            ):
+                sheet_read_after_gallery = True
+        return not sheet_read_after_gallery
+    except (OSError, RuntimeError):
+        return False
+
+
 def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
     """Run .agents/hooks/ui-shots-on-stop.py 1:1 with Antigravity's JSON contract."""
     target_root = root if root is not None else _active_repo_root()
@@ -1190,6 +1284,13 @@ def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
         return True, ""
     if data.get("decision") == "continue":
         return False, _scrub(str(data.get("reason") or "Blocked by ui-shots-on-stop.py"), secrets)
+    if _ui_shots_latch_bypassed(target_root, sid):
+        return (
+            True,
+            "WARNING: UI screenshot gate (ui-shots-on-stop.py) was bypassed via its retry latch "
+            "without fresh ui-gallery.sh / contact_sheet.png review after editing game/client/ui/. "
+            "Tell the owner explicitly that the UI screenshot gate was bypassed.",
+        )
     return True, ""
 
 
@@ -1439,6 +1540,89 @@ def _sandbox_enabled() -> bool:
     return _SANDBOX_AVAILABLE
 
 
+def _parse_shell_commands(command: str) -> list[list[str]]:
+    """Split a bash command string into argv-like segments across control operators."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = [t for seg in re.split(r"(?:&&|\|\||[;|&])", command) for t in (seg.split() + [";"])]
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in {"&&", "||", ";", "|", "&"}:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+
+    cleaned: list[list[str]] = []
+    for seg in segments:
+        idx = 0
+        while idx < len(seg):
+            tok = seg[idx]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in {"env", "command"}:
+                idx += 1
+                continue
+            break
+        if idx < len(seg):
+            cleaned.append(seg[idx:])
+    return cleaned
+
+
+def _shell_invokes_blocked_review(command: str) -> str | None:
+    """Return a block message if the shell command invokes review.py or agy."""
+    for seg in _parse_shell_commands(command):
+        exe = Path(seg[0]).name
+        if exe == "agy" or any(
+            tok == "review.py" or tok.replace("\\", "/").endswith("/review.py") for tok in seg
+        ):
+            return (
+                "Blocked: Do not invoke .agents/bin/review.py or agy in shell. "
+                "Use the MCP review workflow instead: call review(action='context', base=...), "
+                "delegate to an independent invoke_subagent (role 'Code Reviewer') with the full "
+                "context inlined, and record its report via review(action='record', report=..., base=...)."
+            )
+    return None
+
+
+def _shell_invokes_git_commit(command: str) -> bool:
+    """Return True if any command segment runs `git ... commit`."""
+    flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+    for seg in _parse_shell_commands(command):
+        if Path(seg[0]).name != "git":
+            continue
+        i = 1
+        while i < len(seg):
+            tok = seg[i]
+            if tok in flags_with_arg:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == "commit":
+                return True
+            break
+    return False
+
+
+def _shell_invokes_gh_pr_create(command: str) -> bool:
+    """Return True if any command segment runs `gh pr create`."""
+    for seg in _parse_shell_commands(command):
+        if Path(seg[0]).name != "gh":
+            continue
+        non_flags = [tok for tok in seg[1:] if not tok.startswith("-")]
+        if len(non_flags) >= 2 and non_flags[0] == "pr" and non_flags[1] == "create":
+            return True
+    return False
+
+
 class _ShellJob:
     """Background-capable shell command with non-blocking output capture."""
 
@@ -1509,6 +1693,8 @@ class _ShellJob:
                     _log_turn_event("shell", self.command, root=self.root)
                 else:
                     _log_turn_event("shell", self.command)
+            if rc == 0 and self.repo == "party-quest" and _shell_invokes_git_commit(self.command):
+                _reset_turn_id(root=self.root)
             self.done_event.set()
 
     def output(self) -> str:
@@ -1618,6 +1804,7 @@ def worktree(
             if wt_path.is_dir():
                 _set_active_repo_root(wt_path)
                 _reset_turn_id(root=wt_path)
+                _STATE.reset_sent_rules()
                 return f"{out}\nACTIVE_ROOT={wt_path}"
         return out
 
@@ -1791,7 +1978,19 @@ def shell(
     root = _resolve_git_root(repo, worktree=worktree)
     run_cwd = _resolve_shell_cwd(root, cwd)
 
+    pre_notes: list[str] = []
     if repo == "party-quest":
+        blocked_review = _shell_invokes_blocked_review(cleaned)
+        if blocked_review:
+            return _prepend_context_for(blocked_review, root, worktree)
+        if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
+            ok_ui, ui_note = (
+                _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+            )
+            if not ok_ui:
+                return _prepend_context_for(ui_note, root, worktree)
+            if ui_note:
+                pre_notes.append(ui_note)
         ok_hook, hook_note = (
             _run_before_bash_hook(cleaned, run_cwd, root=root)
             if worktree.strip()
@@ -1799,6 +1998,8 @@ def shell(
         )
         if not ok_hook:
             return _prepend_context_for(hook_note, root, worktree)
+        if hook_note:
+            pre_notes.append(hook_note)
 
     _prune_shell_jobs()
     env, secrets = _shell_env()
@@ -1832,6 +2033,8 @@ def shell(
         job.done_event.wait(timeout=wait)
 
     res = _format_shell_result(job)
+    if pre_notes:
+        res = "\n".join(pre_notes + [res]).strip()
     if job.done_event.is_set():
         with _SHELL_JOBS_LOCK:
             _SHELL_JOBS.pop(job_id, None)
@@ -1966,7 +2169,8 @@ def git_commit(
     out = _run(["git", "commit", "-m", message], cwd=root)
     if out.startswith("exit_code=0\n"):
         _reset_turn_id(root=root)
-    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    notes = [n for n in (ui_reason, hook_note) if n]
+    res = "\n".join(notes + [out]).strip() if notes else out
     return _prepend_context_for(res, root, worktree)
 
 
@@ -2051,7 +2255,8 @@ def create_pr(
     if not ok_hook:
         return _prepend_context_for(hook_note, active_root, worktree)
     out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
-    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    notes = [n for n in (ui_reason, hook_note) if n]
+    res = "\n".join(notes + [out]).strip() if notes else out
     return _prepend_context_for(res, active_root, worktree)
 
 
@@ -2199,7 +2404,9 @@ def review(
         ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
         reviewer_md_path = active_root / ".agents/agents/reviewer.md"
         reviewer_md = (
-            reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
+            _strip_frontmatter_tools(
+                reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
+            )
             if reviewer_md_path.is_file()
             else ""
         )
@@ -2213,7 +2420,11 @@ def review(
             f"REQUIRED_LAST_LINE={expected_last}\n"
             "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
             "Do NOT run review.py or agy. "
-            "The review-context.sh output is already attached below; the subagent should NOT re-run it. "
+            "IMPORTANT: The Code Reviewer subagent has NO MCP or local filesystem tools and can ONLY read "
+            "what you inline into its prompt. The review-context.sh output is attached below; if it omits "
+            "any large files (>40 KB) or truncates (>120,000 chars), YOU (the parent agent) must fetch the "
+            "omitted files/diff hunks via read_file or shell('git diff ...') and inline them into the "
+            "subagent prompt (or split the review by file group) before invoking it. "
             "Focus on real behavioral bugs, missing edge cases, and test quality (tautological assertions, "
             "untested failure paths, or tests that wouldn't fail without the fix)—not just style. "
             "The subagent must follow reviewer.md and the rules below and end its report with "
@@ -2224,7 +2435,9 @@ def review(
         if "\n...[truncated]...\n" in ctx_out:
             parts.append(
                 "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
-                "Have the reviewer inspect omitted files via read_file or shell('git diff ...')."
+                "The Code Reviewer subagent has no MCP or filesystem tools—fetch omitted files or diff hunks "
+                "yourself via read_file or shell('git diff ...') and inline them into the subagent prompt "
+                "(or split the review by file group)."
             )
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
