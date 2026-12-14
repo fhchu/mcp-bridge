@@ -524,9 +524,14 @@ def _rewrite_workflow_for_mcp(text: str) -> str:
         "`review(action='record', report=..., base=...)` before opening or updating the PR. "
         "Do NOT run `.agents/bin/review.py` or `agy`."
     )
+
+    def _replace_bullet(match: re.Match[str]) -> str:
+        block = match.group(0)
+        return replacement if ".agents/bin/review.py" in block else block
+
     return re.sub(
-        r"^- [^\n]*\.agents/bin/review\.py[^\n]*$",
-        replacement,
+        r"^- [^\n]*(?:\n  [^\n]*)*$",
+        _replace_bullet,
         text,
         flags=re.MULTILINE,
     )
@@ -824,10 +829,10 @@ def _github_api_get(
     )
 
 
-def _has_open_pr_api(cwd: Path, branch: str) -> bool | None:
-    """Check whether branch has an open GitHub PR via REST API (bypasses gh CLI
-    Keychain TLS failures in sandboxed MCP subprocesses). Returns None if
-    unavailable."""
+def _open_pr_base_api(cwd: Path, branch: str) -> str | None:
+    """Return the base branch ref of branch's open GitHub PR via REST API
+    (bypasses gh CLI Keychain TLS failures in sandboxed MCP subprocesses).
+    Returns '' if no open PR exists, or None if the API is unavailable."""
     slug = _github_repo_slug(cwd)
     if not slug or "/" not in slug:
         return None
@@ -840,7 +845,14 @@ def _has_open_pr_api(cwd: Path, branch: str) -> bool | None:
     )
     if not ok:
         return None
-    return bool(data)
+    if not isinstance(data, list) or not data:
+        return ""
+    first = data[0]
+    if isinstance(first, dict):
+        base_ref = ((first.get("base") or {}).get("ref") or "").strip()
+        if base_ref:
+            return base_ref
+    return "main"
 
 
 def _create_github_pr_api(
@@ -988,6 +1000,7 @@ def _format_pr_detail(
     reviews: list[dict] | None = None,
     review_comments: list[dict] | None = None,
     issue_comments: list[dict] | None = None,
+    check_runs: list[dict] | None = None,
     diff: str | None = None,
 ) -> str:
     num = pr.get("number", "?")
@@ -1050,6 +1063,23 @@ def _format_pr_detail(
             c_body = (ic.get("body") or "").strip()
             comment_blocks.append(f"[Comment] @{c_user} ({c_time})\n{c_body}")
         parts.append("== Reviews & Comments ==\n" + ("\n\n".join(comment_blocks) if comment_blocks else "(none)"))
+
+    if check_runs is not None:
+        if check_runs:
+            chk_lines: list[str] = []
+            for cr in check_runs:
+                if not isinstance(cr, dict):
+                    continue
+                c_name = cr.get("name", "?")
+                c_status = cr.get("status", "?")
+                c_concl = cr.get("conclusion") or ""
+                c_state = f"{c_status}/{c_concl}" if c_concl else c_status
+                c_title = ((cr.get("output") or {}).get("title") or "").strip()
+                suffix = f" — {c_title}" if c_title else ""
+                chk_lines.append(f"- {c_name}: {c_state}{suffix}")
+            parts.append("== CI Checks ==\n" + ("\n".join(chk_lines) if chk_lines else "(none)"))
+        else:
+            parts.append("== CI Checks ==\n(none)")
 
     if diff is not None:
         parts.append(f"== Diff ==\n{_truncate_text(diff.strip(), 25_000)}")
@@ -1541,18 +1571,23 @@ def _sandbox_enabled() -> bool:
 
 
 def _parse_shell_commands(command: str) -> list[list[str]]:
-    """Split a bash command string into argv-like segments across control operators."""
+    """Split a bash command string into argv-like segments across control operators and newlines."""
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
         lexer.whitespace_split = True
+        lexer.whitespace = lexer.whitespace.replace("\n", "")
         tokens = list(lexer)
     except ValueError:
-        tokens = [t for seg in re.split(r"(?:&&|\|\||[;|&])", command) for t in (seg.split() + [";"])]
+        tokens = [
+            t
+            for seg in re.split(r"(?:&&|\|\||[;&|\n])", command)
+            for t in (seg.split() + [";"])
+        ]
 
     segments: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
-        if tok in {"&&", "||", ";", "|", "&"}:
+        if tok in {"&&", "||", ";", "|", "&"} or (tok and set(tok) <= {"\n"}):
             if cur:
                 segments.append(cur)
                 cur = []
@@ -1566,8 +1601,28 @@ def _parse_shell_commands(command: str) -> list[list[str]]:
         idx = 0
         while idx < len(seg):
             tok = seg[idx]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in {"env", "command"}:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
                 idx += 1
+                continue
+            if tok == "command":
+                idx += 1
+                while idx < len(seg) and seg[idx] in {"-p", "-v", "-V", "--"}:
+                    was_end = seg[idx] == "--"
+                    idx += 1
+                    if was_end:
+                        break
+                continue
+            if tok == "env":
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    flag = seg[idx]
+                    if flag == "--":
+                        idx += 1
+                        break
+                    if flag in {"-u", "-C", "-S"}:
+                        idx += 2
+                    else:
+                        idx += 1
                 continue
             break
         if idx < len(seg):
@@ -1621,6 +1676,62 @@ def _shell_invokes_gh_pr_create(command: str) -> bool:
         if len(non_flags) >= 2 and non_flags[0] == "pr" and non_flags[1] == "create":
             return True
     return False
+
+
+def _shell_git_push_targets(command: str, root: Path) -> list[str] | None:
+    """If any command segment runs `git ... push`, return target branch names (or None)."""
+    git_flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+    push_flags_with_arg = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
+    targets: list[str] = []
+    found_push = False
+    for seg in _parse_shell_commands(command):
+        if Path(seg[0]).name != "git":
+            continue
+        i = 1
+        while i < len(seg):
+            tok = seg[i]
+            if tok in git_flags_with_arg:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == "push":
+                found_push = True
+                i += 1
+                pos_args: list[str] = []
+                after_dd = False
+                while i < len(seg):
+                    arg = seg[i]
+                    if not after_dd and arg == "--":
+                        after_dd = True
+                        i += 1
+                        continue
+                    if not after_dd and arg in push_flags_with_arg:
+                        i += 2
+                        continue
+                    if not after_dd and arg.startswith("-"):
+                        i += 1
+                        continue
+                    pos_args.append(arg)
+                    i += 1
+                # pos_args: [remote, refspec1, refspec2, ...]
+                refspecs = pos_args[1:] if len(pos_args) >= 2 else []
+                if not refspecs:
+                    try:
+                        targets.append(_current_branch(root))
+                    except ValueError:
+                        targets.append("HEAD")
+                else:
+                    for spec in refspecs:
+                        dst = spec.split(":", 1)[1] if ":" in spec else spec
+                        dst = dst.lstrip("+")
+                        if dst.startswith("refs/heads/"):
+                            dst = dst[len("refs/heads/") :]
+                        if dst:
+                            targets.append(dst)
+            break
+    return targets if found_push else None
 
 
 class _ShellJob:
@@ -1811,14 +1922,12 @@ def worktree(
     if action == "use":
         if not branch.strip():
             _set_active_repo_root(REPO_ROOT)
-            _reset_turn_id(root=REPO_ROOT)
             return f"ACTIVE_ROOT={REPO_ROOT}"
         target = _validate_ref(branch, "branch name")
         wt_path = (WORKTREES_DIR / target).resolve()
         if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
             raise ValueError(f"Worktree not found: {wt_path}")
         _set_active_repo_root(wt_path)
-        _reset_turn_id(root=wt_path)
         return f"ACTIVE_ROOT={wt_path}"
 
     if action == "done":
@@ -1991,6 +2100,25 @@ def shell(
                 return _prepend_context_for(ui_note, root, worktree)
             if ui_note:
                 pre_notes.append(ui_note)
+        push_targets = _shell_git_push_targets(cleaned, root)
+        if push_targets is not None:
+            for target_branch in push_targets:
+                if target_branch in {"main", "master", "HEAD"}:
+                    return _prepend_context_for(
+                        f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
+                    )
+                pr_base = _open_pr_base_api(root, target_branch)
+                if pr_base:
+                    cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
+                    ok_pr_gate, pr_note = (
+                        _run_before_bash_hook(cmd_str, root, root=root)
+                        if worktree.strip()
+                        else _run_before_bash_hook(cmd_str, root)
+                    )
+                    if not ok_pr_gate:
+                        return _prepend_context_for(pr_note, root, worktree)
+                    if pr_note:
+                        pre_notes.append(pr_note)
         ok_hook, hook_note = (
             _run_before_bash_hook(cleaned, run_cwd, root=root)
             if worktree.strip()
@@ -2204,10 +2332,10 @@ def git_push(
     # --mirror, which this tool cannot emit) is the open-PR reviewer gate.
     # Note: before-bash.py's drop_stale_records still calls `gh api graphql`,
     # which degrades silently if Keychain TLS fails.
-    has_open_pr = _has_open_pr_api(root, target_branch)
+    pr_base = _open_pr_base_api(root, target_branch)
     hook_note = ""
-    if has_open_pr is True:
-        cmd_str = f"gh pr create --head {shlex.quote(target_branch)}"
+    if pr_base:
+        cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
         ok_pr_gate, hook_note = (
             _run_before_bash_hook(cmd_str, root, root=root)
             if worktree.strip()
@@ -2215,7 +2343,7 @@ def git_push(
         )
         if not ok_pr_gate:
             return _prepend_context_for(hook_note, root, worktree)
-    elif has_open_pr is None:
+    elif pr_base is None:
         cmd_str = f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}"
         ok_hook, hook_note = (
             _run_before_bash_hook(cmd_str, root, root=root)
@@ -2339,6 +2467,15 @@ def view_prs(
             return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
         issue_comments = ic_data if isinstance(ic_data, list) else []
 
+    check_runs: list[dict] | None = None
+    full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
+    if full_head_sha:
+        ok_chk, chk_data = _github_api_get(
+            root, f"commits/{full_head_sha}/check-runs", params={"per_page": 100}
+        )
+        if ok_chk and isinstance(chk_data, dict) and isinstance(chk_data.get("check_runs"), list):
+            check_runs = chk_data["check_runs"]
+
     diff: str | None = None
     if include_diff:
         ok_d, d_data = _github_api_get(
@@ -2355,6 +2492,7 @@ def view_prs(
         reviews=reviews,
         review_comments=review_comments,
         issue_comments=issue_comments,
+        check_runs=check_runs,
         diff=diff,
     )
     return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
@@ -2442,8 +2580,20 @@ def review(
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
         # review-context.sh omits always_on files that Claude Code/Antigravity inject
-        # into the reviewer's system prompt; include them dynamically for Gemini subagents,
-        # excluding workflow.md (worktree/Docker/PR instructions irrelevant to a read-only reviewer).
+        # into the reviewer's system prompt, and only hardcodes a subset of conditional
+        # rules; include always_on (excluding workflow.md) plus any conditional rules
+        # matching changed files that review-context.sh did not already include.
+        changed_paths: list[str] = []
+        diff_range = f"{prev}..{tip}" if prev else f"{base_ref}...{tip}"
+        try:
+            diff_names = subprocess.check_output(
+                ["git", "-C", str(active_root), "diff", "--name-only", diff_range],
+                text=True,
+                stderr=subprocess.PIPE,
+            )
+            changed_paths = [ln.strip() for ln in diff_names.splitlines() if ln.strip()]
+        except (subprocess.CalledProcessError, OSError):
+            changed_paths = []
         extra_rules: list[Path] = []
         agents_md = active_root / ".agents/AGENTS.md"
         if agents_md.is_file():
@@ -2454,8 +2604,17 @@ def review(
                 if rule_file.name == "workflow.md":
                     continue
                 text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+                rel_rule = rule_file.relative_to(active_root).as_posix()
+                if f"== {rel_rule}" in ctx_out:
+                    continue
                 if _parse_frontmatter(text).get("trigger") == "always_on":
                     extra_rules.append(rule_file)
+                elif changed_paths:
+                    patterns = _parse_rule_paths(text)
+                    if patterns and any(
+                        _match_rule_glob(cp, pat) for cp in changed_paths for pat in patterns
+                    ):
+                        extra_rules.append(rule_file)
         for rule_path in extra_rules:
             rel_rule = rule_path.relative_to(active_root).as_posix()
             parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")

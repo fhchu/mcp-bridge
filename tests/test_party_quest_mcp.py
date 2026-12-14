@@ -200,20 +200,20 @@ class GitAndSubprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid remote name"):
             pqm.git_push(remote="--delete", branch="feat/x")
 
-        # Open PR -> runs gh pr create hook and passes -- before remote
+        # Open stacked PR -> runs gh pr create hook with --base and passes -- before remote
         with (
-            mock.patch.object(pqm, "_has_open_pr_api", return_value=True),
+            mock.patch.object(pqm, "_open_pr_base_api", return_value="feat/parent"),
             mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
             mock.patch.object(pqm, "_run", return_value="exit_code=0\nok") as run_mock,
         ):
             out = pqm.git_push(remote="origin", branch="feat/x")
         self.assertIn("exit_code=0", out)
-        self.assertIn("gh pr create --head feat/x", hook_mock.call_args.args[0])
+        self.assertIn("gh pr create --head feat/x --base feat/parent", hook_mock.call_args.args[0])
         self.assertEqual(run_mock.call_args.args[0], ["git", "push", "-u", "--", "origin", "feat/x"])
 
         # No open PR -> skips before-bash.py (documented) and pushes
         with (
-            mock.patch.object(pqm, "_has_open_pr_api", return_value=False),
+            mock.patch.object(pqm, "_open_pr_base_api", return_value=""),
             mock.patch.object(pqm, "_run_before_bash_hook") as hook_mock,
             mock.patch.object(pqm, "_run", return_value="exit_code=0\nok"),
         ):
@@ -222,7 +222,7 @@ class GitAndSubprocessTests(unittest.TestCase):
 
         # Unknown PR status (None) -> falls back to git push before-bash.py check
         with (
-            mock.patch.object(pqm, "_has_open_pr_api", return_value=None),
+            mock.patch.object(pqm, "_open_pr_base_api", return_value=None),
             mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Blocked")) as hook_mock,
             mock.patch.object(pqm, "_run") as run_mock,
         ):
@@ -473,11 +473,12 @@ class ViewPrsTests(unittest.TestCase):
             (True, [{"user": {"login": "bob"}, "state": "APPROVED", "body": "LGTM", "submitted_at": "2026-12-12T11:00:00Z"}]),
             (True, [{"user": {"login": "bob"}, "path": "relay/main.go", "line": 42, "body": "Nice catch", "created_at": "2026-12-12T10:30:00Z"}]),
             (True, [{"user": {"login": "alice"}, "body": "Ready for review", "created_at": "2026-12-11T01:00:00Z"}]),
+            (True, {"check_runs": [{"name": "ci / tests", "status": "completed", "conclusion": "success", "output": {"title": "All 42 passed"}}]}),
             (True, "diff --git a/relay/main.go b/relay/main.go\n+retry()\n"),
         ]
         with mock.patch.object(pqm, "_github_api_get", side_effect=responses) as api_mock:
             out = pqm.view_prs(number=7, include_files=True, include_comments=True, include_diff=True)
-        self.assertEqual(api_mock.call_count, 6)
+        self.assertEqual(api_mock.call_count, 7)
         self.assertIn("PR #7: Fix relay reconnect", out)
         self.assertIn("State: merged", out)
         self.assertIn("Labels: bug", out)
@@ -485,6 +486,8 @@ class ViewPrsTests(unittest.TestCase):
         self.assertIn("[Review: APPROVED] @bob", out)
         self.assertIn("[Inline relay/main.go:42] @bob", out)
         self.assertIn("[Comment] @alice", out)
+        self.assertIn("== CI Checks ==", out)
+        self.assertIn("ci / tests: completed/success — All 42 passed", out)
         self.assertIn("+retry()", out)
 
     def test_view_prs_validates_args_and_handles_missing_token(self) -> None:
@@ -1043,7 +1046,9 @@ class ParityFixesTests(unittest.TestCase):
         wf = (
             "---\ntrigger: always_on\n---\n"
             "- Keep commits clean.\n"
-            "- For non-trivial PRs, run `python3 .agents/bin/review.py <wt> <branch> <base>` in the background.\n"
+            "- For non-trivial PRs (over 120 non-test lines),\n"
+            "  run `python3 .agents/bin/review.py <wt> <branch> <base>`\n"
+            "  in the background.\n"
             "- Merge when green.\n"
         )
         rewritten = pqm._rewrite_workflow_for_mcp(wf)
@@ -1099,6 +1104,47 @@ class ParityFixesTests(unittest.TestCase):
                 ok2, note2 = pqm._run_ui_shots_hook(root=root)
             self.assertTrue(ok2)
             self.assertEqual(note2, "")
+
+    def test_multiline_shell_and_env_flags_enforce_guardrails(self) -> None:
+        self.assertTrue(pqm._shell_invokes_git_commit("git add -A\ngit commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_git_commit("env -u FOO git commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_gh_pr_create("echo hi\ngh pr create --title x"))
+        self.assertIsNotNone(pqm._shell_invokes_blocked_review("echo hi\nagy chat"))
+
+    def test_shell_git_push_enforces_main_refusal_and_open_pr_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+            ):
+                out_main = pqm.shell("git push origin main")
+                self.assertIn("Refused: cannot push 'main'", out_main)
+
+                with (
+                    mock.patch.object(pqm, "_open_pr_base_api", return_value="feat/parent"),
+                    mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Need review")) as hook_mock,
+                ):
+                    out_pr = pqm.shell("git push origin feat/child")
+                self.assertEqual(out_pr, "Need review")
+                self.assertIn("gh pr create --head feat/child --base feat/parent", hook_mock.call_args.args[0])
+
+    def test_worktree_use_preserves_turn_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "repo"
+            wt_dir = root / ".claude/worktrees/feat-ui"
+            wt_dir.mkdir(parents=True)
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_set_active_repo_root"),
+                mock.patch.object(pqm, "_reset_turn_id") as reset_mock,
+            ):
+                pqm.worktree(action="use", branch="feat-ui")
+                pqm.worktree(action="use", branch="")
+            reset_mock.assert_not_called()
 
 
 if __name__ == "__main__":
