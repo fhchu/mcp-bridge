@@ -57,9 +57,15 @@ STATE_DIR_PREFIX = "party_quest_mcp_"
 PPID_STALE_TTL_SECONDS = 24 * 60 * 60
 NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
 
-# Per-server-process cache of (active_root, rules_digest) so each MCP session
-# receives repo rules once per active root without cross-session TTL leaks.
-_SENT_CONTEXT_KEY: tuple[str, str] | None = None
+# Per-server-process caches so each MCP session receives always_on rules and
+# matching conditional rules once per content digest without redundant tokens.
+_SENT_CONTEXT_DIGEST: str | None = None
+_SENT_CONDITIONAL_RULES: set[tuple[str, str]] = set()
+
+SHELL_MAX_OUTPUT_CHARS = 30_000
+SHELL_MAX_WAIT_SECONDS = 60
+SHELL_JOB_TTL_SECONDS = 600
+SHELL_MAX_JOBS = 32
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -337,6 +343,101 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return meta
 
 
+def _parse_rule_paths(text: str) -> list[str]:
+    """Extract YAML `paths:` glob patterns from rule frontmatter."""
+    m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
+    if not m:
+        return []
+    paths: list[str] = []
+    in_paths = False
+    for line in m.group(1).splitlines():
+        if not in_paths:
+            pm = re.match(r"^\s*paths\s*:\s*(.*)\s*$", line)
+            if not pm:
+                continue
+            inline = pm.group(1).strip()
+            if inline.startswith("[") and inline.endswith("]"):
+                for item in inline[1:-1].split(","):
+                    cleaned = item.strip().strip("\"'")
+                    if cleaned:
+                        paths.append(cleaned)
+                break
+            in_paths = True
+            continue
+        item_match = re.match(r"^\s*-\s+(.+?)\s*$", line)
+        if item_match:
+            cleaned = item_match.group(1).strip().strip("\"'")
+            if cleaned:
+                paths.append(cleaned)
+        elif line.strip() and not line.lstrip().startswith("#"):
+            break
+    return paths
+
+
+def _match_rule_glob(rel_posix: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a rule glob supporting `**`, `*`, `?`."""
+    norm_path = rel_posix.lstrip("./")
+    norm_pat = pattern.lstrip("./")
+    regex_parts = ["^"]
+    i = 0
+    n = len(norm_pat)
+    while i < n:
+        if norm_pat[i : i + 3] == "**/":
+            regex_parts.append("(?:.*/)?")
+            i += 3
+        elif norm_pat[i : i + 2] == "**":
+            regex_parts.append(".*")
+            i += 2
+        elif norm_pat[i] == "*":
+            regex_parts.append("[^/]*")
+            i += 1
+        elif norm_pat[i] == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(norm_pat[i]))
+            i += 1
+    regex_parts.append("$")
+    return re.match("".join(regex_parts), norm_path) is not None
+
+
+def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
+    """Return newly matched conditional rules for touched_path (injected once per session)."""
+    if not touched_path.is_relative_to(root):
+        return ""
+    rel_posix = touched_path.relative_to(root).as_posix()
+    rules_dir = root / ".agents/rules"
+    if not rules_dir.is_dir():
+        return ""
+    matched_sections: list[str] = []
+    for rule_file in sorted(rules_dir.glob("*.md")):
+        try:
+            text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        meta = _parse_frontmatter(text)
+        if meta.get("trigger") == "always_on":
+            continue
+        patterns = _parse_rule_paths(text)
+        if not patterns or not any(_match_rule_glob(rel_posix, pat) for pat in patterns):
+            continue
+        rel_rule = rule_file.relative_to(root).as_posix()
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        key = (rel_rule, digest)
+        with _STATE._lock:
+            if key in _SENT_CONDITIONAL_RULES:
+                continue
+            _SENT_CONDITIONAL_RULES.add(key)
+        matched_sections.append(f"## {rel_rule}\n{text}")
+    if not matched_sections:
+        return ""
+    return (
+        "<party_quest_conditional_rules>\n"
+        + "\n\n".join(matched_sections)
+        + "\n</party_quest_conditional_rules>\n\n"
+    )
+
+
 def _load_always_on_context(root: Path | None = None) -> str:
     target_root = root if root is not None else _active_repo_root()
     sections: list[str] = []
@@ -374,7 +475,7 @@ def _load_always_on_context(root: Path | None = None) -> str:
 
     if other_rules:
         sections.append(
-            "## Other conditional rules (read via read_file when relevant)\n"
+            "## Conditional rules (auto-injected when reading/editing matching files; also readable via read_file)\n"
             + "\n".join(other_rules)
         )
 
@@ -388,11 +489,16 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "## MCP notes\n"
         "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
         "(never wrapped in backticks).\n"
+        "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
+        "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
+        "`git status`, `git diff`, `git log`, `git grep`, and file listing. `shell` runs in a "
+        "sandbox without outbound internet or `GH_TOKEN`; use `git_commit`, `git_push`, `create_pr`, "
+        "`view_prs`, and `stack_link` for commits, pushes, and GitHub operations.\n"
         "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`).\n"
-        "- After editing `game/client/ui/`, run `run_tests(suite='ui_gallery')` and call "
+        "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
         "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
         "The Gemini desktop client strips `ImageContent` blocks, so link the contact sheet for the owner to inspect."
     )
@@ -401,23 +507,30 @@ def _load_always_on_context(root: Path | None = None) -> str:
 
 
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
-    global _SENT_CONTEXT_KEY
+    global _SENT_CONTEXT_DIGEST
     target_root = root if root is not None else _active_repo_root()
     ctx = _load_always_on_context(target_root)
     if not ctx:
         return result
-    key = (str(target_root), hashlib.sha256(ctx.encode("utf-8")).hexdigest())
+    digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
     with _STATE._lock:
-        if _SENT_CONTEXT_KEY == key:
+        if _SENT_CONTEXT_DIGEST == digest:
             return result
-        _SENT_CONTEXT_KEY = key
+        _SENT_CONTEXT_DIGEST = digest
     return ctx + result
 
 
-def _prepend_context_for(result: str, root: Path, worktree: str) -> str:
+def _prepend_context_for(
+    result: str, root: Path, worktree: str, *, touched_path: Path | None = None
+) -> str:
+    out = result
+    if touched_path is not None:
+        cond = _load_matching_conditional_rules(touched_path, root)
+        if cond:
+            out = cond + out
     if worktree.strip():
-        return _maybe_prepend_context(result, root=root)
-    return _maybe_prepend_context(result)
+        return _maybe_prepend_context(out, root=root)
+    return _maybe_prepend_context(out)
 
 
 def _with_repo_context(fn):
@@ -1079,6 +1192,307 @@ def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"], worktree: str 
     raise ValueError(f"Invalid repo: {repo} (expected 'party-quest' or 'mcp-bridge')")
 
 
+def _run_edit_diagnostics(path: Path, root: Path) -> str:
+    """Run a fast, non-blocking single-file static check after write_file/edit_file.
+
+    Returns an empty string when clean or when no matching linter is available,
+    or a formatted `[diagnostics: ...]` block when issues are detected.
+    """
+    suffix = path.suffix.lower()
+    env, secrets = _mcp_env()
+    for key in SECRET_ENV_KEYS:
+        env.pop(key, None)
+
+    cmd: list[str] | None = None
+    cwd = root
+    tool_name = ""
+    timeout = 10
+    tmp_pycache: tempfile.TemporaryDirectory[str] | None = None
+
+    if suffix == ".py":
+        tmp_pycache = tempfile.TemporaryDirectory(prefix="mcp_pyc_")
+        env["PYTHONPYCACHEPREFIX"] = tmp_pycache.name
+        cmd = [sys.executable, "-m", "py_compile", str(path)]
+        tool_name = "py_compile"
+    elif suffix == ".gd":
+        game_dir = root / "game"
+        if path.is_relative_to(game_dir) and shutil.which("gdstyle", path=env.get("PATH")):
+            rel = path.relative_to(game_dir).as_posix()
+            cmd = ["gdstyle", "check", "--no-color", "--max-warnings", "0", rel]
+            cwd = game_dir
+            tool_name = "gdstyle"
+    elif suffix == ".go":
+        if shutil.which("go", path=env.get("PATH")):
+            for sub in ("relay", "backend"):
+                sub_dir = root / sub
+                if path.is_relative_to(sub_dir):
+                    rel_parent = path.parent.relative_to(sub_dir).as_posix()
+                    pkg = "." if rel_parent in ("", ".") else f"./{rel_parent}"
+                    cmd = ["go", "vet", pkg]
+                    cwd = sub_dir
+                    tool_name = f"go vet ({sub})"
+                    timeout = 15
+                    break
+    elif suffix == ".sh":
+        if shutil.which("shellcheck", path=env.get("PATH")):
+            cmd = ["shellcheck", "-x", str(path)]
+            cwd = root
+            tool_name = "shellcheck"
+
+    if not cmd:
+        if tmp_pycache is not None:
+            tmp_pycache.cleanup()
+        return ""
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"\n\n[diagnostics: {tool_name} timed out after {timeout}s]"
+    except OSError:
+        return ""
+    finally:
+        if tmp_pycache is not None:
+            tmp_pycache.cleanup()
+
+    if proc.returncode == 0:
+        return ""
+    out = _scrub(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
+    out = _truncate_text(out, 4_000)
+    return f"\n\n[diagnostics: {tool_name} failed (exit {proc.returncode})]\n{out}"
+
+
+def _shell_env() -> tuple[dict[str, str], dict[str, str]]:
+    """Build subprocess environment for `shell`, stripping GitHub tokens."""
+    env, secrets = _mcp_env()
+    for key in SECRET_ENV_KEYS:
+        env.pop(key, None)
+    return env, secrets
+
+
+def _sbpl_escape(path_str: str) -> str:
+    return path_str.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"]) -> str:
+    """Build a macOS Seatbelt (sandbox-exec) profile for `shell`.
+
+    Allows normal tool execution while blocking:
+    - Outbound non-localhost network access (prevents data exfiltration)
+    - File writes outside the active repo/worktree, git metadata, /tmp, /dev, and tool caches
+    - File reads of sensitive credential directories and mcp-bridge/.env
+    """
+    home = Path.home().resolve()
+    write_paths: list[Path] = [
+        root.resolve(),
+        Path("/dev"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path(tempfile.gettempdir()).resolve(),
+        home / "Library/Caches",
+        home / "Library/Application Support/Godot",
+        home / "go/pkg",
+        home / ".cache",
+        home / ".local/state/party-quest",
+    ]
+    if repo == "party-quest" and root.resolve() != REPO_ROOT:
+        write_paths.append((REPO_ROOT / ".git").resolve())
+
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    unique_writes: list[str] = []
+    for p in write_paths:
+        s = str(p)
+        if s not in seen:
+            seen.add(s)
+            unique_writes.append(s)
+
+    deny_read_subpaths = [
+        home / ".ssh",
+        home / ".aws",
+        home / ".gnupg",
+        home / ".kube",
+        home / ".config/gh",
+        home / "Library/Keychains",
+    ]
+    deny_read_literals = [
+        home / ".netrc",
+        (MCP_DIR / ".env").resolve(),
+    ]
+
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network-outbound (remote ip))",
+        '(allow network-outbound (remote ip "localhost:*"))',
+        '(allow network-outbound (remote ip "127.0.0.1:*"))',
+        '(allow network-outbound (remote ip "[::1]:*"))',
+        "(deny file-write*)",
+    ]
+    for wp in unique_writes:
+        lines.append(f'(allow file-write* (subpath "{_sbpl_escape(wp)}"))')
+    for dp in deny_read_subpaths:
+        lines.append(f'(deny file-read* (subpath "{_sbpl_escape(str(dp))}"))')
+    for dl in deny_read_literals:
+        lines.append(f'(deny file-read* (literal "{_sbpl_escape(str(dl))}"))')
+        lines.append(f'(deny file-write* (literal "{_sbpl_escape(str(dl))}"))')
+    return "\n".join(lines) + "\n"
+
+
+def _sandbox_enabled() -> bool:
+    if os.environ.get("MCP_DISABLE_SANDBOX", "").strip() == "1":
+        return False
+    return sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec")
+
+
+class _ShellJob:
+    """Background-capable shell command with non-blocking output capture."""
+
+    def __init__(
+        self,
+        job_id: str,
+        command: str,
+        cwd: Path,
+        repo: Literal["party-quest", "mcp-bridge"],
+        root: Path,
+        worktree: str,
+        proc: subprocess.Popen[str],
+        secrets: dict[str, str],
+    ) -> None:
+        self.job_id = job_id
+        self.command = command
+        self.cwd = cwd
+        self.repo = repo
+        self.root = root
+        self.worktree = worktree
+        self.proc = proc
+        self.secrets = secrets
+        self.started_at = time.time()
+        self.finished_at: float | None = None
+        self.exit_code: int | None = None
+        self.killed = False
+        self._chunks: list[str] = []
+        self._buf_len = 0
+        self._lock = threading.Lock()
+        self.done_event = threading.Event()
+        self._ui_logged = False
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self._reader.start()
+
+    def _drain(self) -> None:
+        try:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                with self._lock:
+                    self._chunks.append(line)
+                    self._buf_len += len(line)
+                    # Cap in-memory buffer to avoid unbounded growth on noisy runs
+                    if self._buf_len > SHELL_MAX_OUTPUT_CHARS * 4:
+                        joined = "".join(self._chunks)
+                        kept = _truncate_text(joined, SHELL_MAX_OUTPUT_CHARS * 2)
+                        self._chunks = [kept]
+                        self._buf_len = len(kept)
+        except (OSError, ValueError):
+            pass
+        finally:
+            rc = self.proc.wait()
+            with self._lock:
+                self.exit_code = rc
+                self.finished_at = time.time()
+            if (
+                rc == 0
+                and self.repo == "party-quest"
+                and not self._ui_logged
+                and _is_ui_turn_event("shell", self.command)
+            ):
+                self._ui_logged = True
+                if self.worktree.strip():
+                    _log_turn_event("shell", self.command, root=self.root)
+                else:
+                    _log_turn_event("shell", self.command)
+            self.done_event.set()
+
+    def output(self) -> str:
+        with self._lock:
+            raw = "".join(self._chunks)
+        cleaned = _scrub(raw.strip(), self.secrets)
+        return _truncate_text(cleaned, SHELL_MAX_OUTPUT_CHARS)
+
+    def kill(self) -> None:
+        self.killed = True
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        self.done_event.wait(timeout=5)
+
+
+_SHELL_JOBS: dict[str, _ShellJob] = {}
+_SHELL_JOBS_LOCK = threading.Lock()
+
+
+def _prune_shell_jobs() -> None:
+    now = time.time()
+    with _SHELL_JOBS_LOCK:
+        expired = [
+            jid
+            for jid, job in _SHELL_JOBS.items()
+            if job.finished_at is not None and (now - job.finished_at) >= SHELL_JOB_TTL_SECONDS
+        ]
+        for jid in expired:
+            _SHELL_JOBS.pop(jid, None)
+        if len(_SHELL_JOBS) > SHELL_MAX_JOBS:
+            finished_oldest = sorted(
+                ((job.finished_at, jid) for jid, job in _SHELL_JOBS.items() if job.finished_at is not None)
+            )
+            for _, jid in finished_oldest[: len(_SHELL_JOBS) - SHELL_MAX_JOBS]:
+                _SHELL_JOBS.pop(jid, None)
+
+
+def _resolve_shell_cwd(root: Path, cwd: str) -> Path:
+    cleaned = cwd.strip()
+    if not cleaned or cleaned == ".":
+        return root
+    raw = Path(cleaned).expanduser()
+    target = (raw if raw.is_absolute() else root / raw).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"cwd escapes repo root: {cwd}")
+    if not target.is_dir():
+        raise ValueError(f"cwd directory not found: {cwd}")
+    return target
+
+
+def _format_shell_result(job: _ShellJob) -> str:
+    out = job.output()
+    if job.done_event.is_set():
+        status_prefix = "status=killed\n" if job.killed else ""
+        code = job.exit_code if job.exit_code is not None else -1
+        return f"{status_prefix}exit_code={code}\n{out}".rstrip()
+    elapsed = int(time.time() - job.started_at)
+    parts = [
+        "status=running",
+        f"job_id={job.job_id}",
+        f"elapsed={elapsed}s",
+    ]
+    if out:
+        parts.append(out[-4_000:])
+    parts.append(
+        f"Still running. Call shell_job(job_id='{job.job_id}', action='poll') to wait for more output "
+        f"or shell_job(job_id='{job.job_id}', action='kill') to stop it."
+    )
+    return "\n".join(parts)
+
+
 mcp = MCPServer("party-quest-local")
 
 
@@ -1091,9 +1505,6 @@ def worktree(
 ) -> str:
     """Manage party-quest git worktrees and roots: list, new, use, or done."""
     if action == "list":
-        global _SENT_CONTEXT_KEY
-        with _STATE._lock:
-            _SENT_CONTEXT_KEY = None
         state_desc = "in-memory" if _use_in_memory_state() else str(_state_dir())
         lines = [
             f"ACTIVE_ROOT={_active_repo_root()}",
@@ -1147,40 +1558,6 @@ def worktree(
 
 
 @mcp.tool()
-def list_files(subdir: str = ".", max_results: int = 200, worktree: str = "") -> str:
-    """List files under subdir (git-tracked/untracked inside active/specified repo root, or directory walk in extra roots)."""
-    active_root = _resolve_party_quest_root(worktree)
-    target = _safe_path(subdir, root=active_root)
-    if target.is_relative_to(active_root):
-        rel = target.relative_to(active_root).as_posix()
-        cmd = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", rel]
-        proc = subprocess.run(cmd, cwd=active_root, capture_output=True, text=True, shell=False)
-        lines = [l for l in proc.stdout.splitlines() if not l.startswith("game/addons/")]
-        return _prepend_context_for("\n".join(lines[:max_results]), active_root, worktree)
-    skip = {".git", ".venv", "__pycache__", "node_modules"}
-    matched_extra = next((r for r in EXTRA_ROOTS if target.is_relative_to(r)), target)
-    lines = []
-    for root, dirs, files in os.walk(target):
-        root_path = Path(root)
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d not in skip
-            and _check_blocked_path((root_path / d).relative_to(matched_extra), "") is None
-        )
-        for f in sorted(files):
-            if f == ".DS_Store":
-                continue
-            fpath = root_path / f
-            if _check_blocked_path(fpath.relative_to(matched_extra), fpath.suffix) is not None:
-                continue
-            lines.append(str(fpath))
-            if len(lines) >= max_results:
-                return "\n".join(lines)
-    return "\n".join(lines)
-
-
-@mcp.tool()
 def read_file(
     path: str, start_line: int = 1, end_line: int = 300, worktree: str = ""
 ) -> str | list[TextContent | ImageContent]:
@@ -1207,7 +1584,7 @@ def read_file(
                 _log_turn_event("read", str(p))
         header = f"# {path} (image, {size} bytes, {mime})"
         if in_party_quest:
-            header = _prepend_context_for(header, active_root, worktree)
+            header = _prepend_context_for(header, active_root, worktree, touched_path=p)
         return [
             TextContent(type="text", text=header),
             ImageContent(type="image", data=encoded, mime_type=mime),
@@ -1231,24 +1608,12 @@ def read_file(
         end = min(total, max(start, end_line))
         numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
         out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
-    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
-
-
-@mcp.tool()
-def search_code(pattern: str, pathspec: str = ".", worktree: str = "") -> str:
-    """Regex search across the active (or specified) party-quest root (excluding game/addons)."""
-    active_root = _resolve_party_quest_root(worktree)
-    target = _safe_path(pathspec, root=active_root).relative_to(active_root).as_posix()
-    out = _run(
-        ["git", "grep", "--untracked", "-nIE", "-e", pattern, "--", target, ":!game/addons"],
-        cwd=active_root,
-    )
-    return _prepend_context_for(out, active_root, worktree)
+    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
 def write_file(path: str, content: str, worktree: str = "") -> str:
-    """Write full contents to a file inside the active (or specified) root or allowed extra root."""
+    """Write full contents to a file inside the active (or specified) root or allowed extra root, running fast inline diagnostics."""
     active_root = _resolve_party_quest_root(worktree)
     p = _safe_path(path, for_write=True, root=active_root)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1260,15 +1625,17 @@ def write_file(path: str, content: str, worktree: str = "") -> str:
         else:
             _log_turn_event("edit", str(p))
     byte_count = len(content.encode("utf-8"))
-    out = f"Wrote {byte_count} bytes to {path}"
-    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
+    diag_root = active_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
+    diag = _run_edit_diagnostics(p, diag_root)
+    out = f"Wrote {byte_count} bytes to {path}{diag}"
+    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
 def edit_file(
     path: str, old_string: str, new_string: str, replace_all: bool = False, worktree: str = ""
 ) -> str:
-    """Replace an exact substring in an existing file inside the active (or specified) root or allowed extra root."""
+    """Replace an exact substring in an existing file inside the active (or specified) root or allowed extra root, running fast inline diagnostics."""
     if not old_string:
         raise ValueError("old_string must be non-empty")
     active_root = _resolve_party_quest_root(worktree)
@@ -1292,41 +1659,110 @@ def edit_file(
         else:
             _log_turn_event("edit", str(p))
     replaced = count if replace_all else 1
-    out = f"Updated {path} ({replaced} replacement(s))"
-    return _prepend_context_for(out, active_root, worktree) if in_party_quest else out
+    diag_root = active_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
+    diag = _run_edit_diagnostics(p, diag_root)
+    out = f"Updated {path} ({replaced} replacement(s)){diag}"
+    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
-def git_status(repo: Literal["party-quest", "mcp-bridge"] = "party-quest", worktree: str = "") -> str:
-    """Show current branch and working tree status for party-quest (active/specified root) or mcp-bridge."""
-    root = _resolve_git_root(repo, worktree=worktree)
-    out = _run(["git", "status", "-sb"], cwd=root)
-    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
-
-
-@mcp.tool()
-def git_diff(
-    path: str = "",
-    staged: bool = False,
+def shell(
+    command: str,
+    cwd: str = "",
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
     worktree: str = "",
+    wait_seconds: int = 25,
+    background: bool = False,
 ) -> str:
-    """Show git diff for party-quest (active/specified root) or mcp-bridge (optionally scoped to one file)."""
+    """Run a sandboxed bash command in party-quest (active/specified worktree) or mcp-bridge.
+
+    Runs inside a macOS sandbox (no outbound internet, writes restricted to the active repo/tmp/caches,
+    credentials and GH_TOKEN blocked) and enforces .agents/hooks/before-bash.py for party-quest.
+    If the command is still running after wait_seconds (or background=True), returns a job_id to poll
+    or kill via shell_job so long commands like check.sh or ui-gallery.sh never hit MCP timeouts.
+    """
+    cleaned = command.strip()
+    if not cleaned:
+        raise ValueError("command must be non-empty")
+    wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
     root = _resolve_git_root(repo, worktree=worktree)
-    cmd = ["git", "diff"]
-    if staged:
-        cmd.append("--cached")
-    if path:
-        if repo == "mcp-bridge":
-            target = (MCP_DIR / path).resolve()
-            if not target.is_relative_to(MCP_DIR):
-                raise ValueError("Path escapes MCP_DIR")
-            rel = target.relative_to(MCP_DIR).as_posix()
-        else:
-            rel = _safe_path(path, root=root).relative_to(root).as_posix()
-        cmd.extend(["--", rel])
-    out = _run(cmd, cwd=root)
-    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+    run_cwd = _resolve_shell_cwd(root, cwd)
+
+    if repo == "party-quest":
+        ok_hook, hook_note = (
+            _run_before_bash_hook(cleaned, run_cwd, root=root)
+            if worktree.strip()
+            else _run_before_bash_hook(cleaned, run_cwd)
+        )
+        if not ok_hook:
+            return _prepend_context_for(hook_note, root, worktree)
+
+    _prune_shell_jobs()
+    env, secrets = _shell_env()
+    if _sandbox_enabled():
+        profile = _build_sandbox_profile(root, repo)
+        argv = ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", cleaned]
+    else:
+        argv = ["/bin/bash", "-lc", cleaned]
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=run_cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            shell=False,
+            start_new_session=True,
+        )
+    except OSError as err:
+        out = _scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
+        return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+
+    job_id = uuid.uuid4().hex[:10]
+    job = _ShellJob(job_id, cleaned, run_cwd, repo, root, worktree, proc, secrets)
+    with _SHELL_JOBS_LOCK:
+        _SHELL_JOBS[job_id] = job
+
+    if not background and wait > 0:
+        job.done_event.wait(timeout=wait)
+
+    res = _format_shell_result(job)
+    if job.done_event.is_set():
+        with _SHELL_JOBS_LOCK:
+            _SHELL_JOBS.pop(job_id, None)
+    return _prepend_context_for(res, root, worktree) if repo == "party-quest" else res
+
+
+@mcp.tool()
+def shell_job(
+    job_id: str,
+    action: Literal["poll", "kill"] = "poll",
+    wait_seconds: int = 25,
+) -> str:
+    """Poll output/completion of a background shell job or kill it."""
+    jid = job_id.strip()
+    with _SHELL_JOBS_LOCK:
+        job = _SHELL_JOBS.get(jid)
+    if job is None:
+        raise ValueError(f"Unknown or expired shell job_id: {job_id}")
+    if action == "kill":
+        job.kill()
+        res = _format_shell_result(job)
+        with _SHELL_JOBS_LOCK:
+            _SHELL_JOBS.pop(jid, None)
+        return res
+    if action == "poll":
+        wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
+        if wait > 0 and not job.done_event.is_set():
+            job.done_event.wait(timeout=wait)
+        res = _format_shell_result(job)
+        if job.done_event.is_set():
+            with _SHELL_JOBS_LOCK:
+                _SHELL_JOBS.pop(jid, None)
+        return res
+    raise ValueError(f"Invalid shell_job action: {action}")
 
 
 def _stage_paths(
@@ -1683,7 +2119,7 @@ def review(
         if "\n...[truncated]...\n" in ctx_out:
             parts.append(
                 "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
-                "Have the reviewer inspect omitted files via read_file or git_diff."
+                "Have the reviewer inspect omitted files via read_file or shell('git diff ...')."
             )
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
@@ -1720,48 +2156,6 @@ def review(
         )
 
     raise ValueError(f"Invalid review action: {action}")
-
-
-@mcp.tool()
-def run_tests(
-    suite: Literal["check", "game", "go", "ui_gallery"] = "check",
-    target: str = "",
-    base: str = "",
-    all_subsystems: bool = False,
-    worktree: str = "",
-) -> str:
-    """Run checks/tests in the active (or specified) party-quest root: check, game, go (target='relay'|'backend'), or ui_gallery."""
-    active_root = _resolve_party_quest_root(worktree)
-    if suite == "check":
-        extra_env = {"BASE": _validate_ref(base, "base ref")} if base.strip() else None
-        cmd = ["./scripts/check.sh", "--all"] if all_subsystems else ["./scripts/check.sh"]
-        out = _run(cmd, cwd=active_root, timeout=300, extra_env=extra_env)
-        return _prepend_context_for(out, active_root, worktree)
-
-    if suite == "game":
-        test_target = target.strip() or "res://tests"
-        if ".." in test_target or not re.fullmatch(r"res://tests(/[A-Za-z0-9_./-]+)?", test_target):
-            raise ValueError("target must match res://tests[/subpath]")
-        out = _run(["./run-tests.sh", test_target], cwd=active_root / "game", timeout=240)
-        return _prepend_context_for(out, active_root, worktree)
-
-    if suite == "go":
-        subsystem = target.strip()
-        if subsystem not in {"relay", "backend"}:
-            raise ValueError("target must be 'relay' or 'backend' when suite='go'")
-        out = _run(["go", "test", "./..."], cwd=active_root / subsystem, timeout=180)
-        return _prepend_context_for(out, active_root, worktree)
-
-    if suite == "ui_gallery":
-        out = _run(["./ui-gallery.sh"], cwd=active_root / "game", timeout=45)
-        if out.startswith("exit_code=0\n"):
-            if worktree.strip():
-                _log_turn_event("shell", "./game/ui-gallery.sh", root=active_root)
-            else:
-                _log_turn_event("shell", "./game/ui-gallery.sh")
-        return _prepend_context_for(out, active_root, worktree)
-
-    raise ValueError(f"Invalid test suite: {suite}")
 
 
 if __name__ == "__main__":

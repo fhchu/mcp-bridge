@@ -158,14 +158,6 @@ class FileToolTests(unittest.TestCase):
         self.assertIn("2 replacement(s)", out)
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "baz bar baz")
 
-    def test_list_files_filters_blocked_files_in_extra_roots(self) -> None:
-        (self.extra / ".env").write_text("GH_TOKEN=secret", encoding="utf-8")
-        (self.extra / ".DS_Store").write_text("junk", encoding="utf-8")
-        (self.extra / "secret.pem").write_text("key", encoding="utf-8")
-        (self.extra / "keep.py").write_text("print(1)\n", encoding="utf-8")
-        out = pqm.list_files(str(self.extra))
-        self.assertEqual(out.splitlines(), [str(self.extra / "keep.py")])
-
 
 class GitAndSubprocessTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -185,13 +177,6 @@ class GitAndSubprocessTests(unittest.TestCase):
         for p in reversed(self._patches):
             p.stop()
         self._tmp.cleanup()
-
-    def test_search_code_uses_dash_e_for_pattern(self) -> None:
-        with mock.patch.object(pqm, "_run", return_value="exit_code=0\n") as run_mock:
-            pqm.search_code("-f", ".")
-        cmd = run_mock.call_args.args[0]
-        self.assertEqual(cmd[:5], ["git", "grep", "--untracked", "-nIE", "-e"])
-        self.assertEqual(cmd[5], "-f")
 
     def test_run_handles_timeout_cleanly(self) -> None:
         fake_proc = mock.MagicMock()
@@ -683,6 +668,212 @@ class GitHubRestToolsTests(unittest.TestCase):
         with mock.patch.object(pqm, "_github_api_get", side_effect=fake_cycle):
             out = pqm.stack_link(top_branch="feat/a")
         self.assertIn("Cycle detected", out)
+
+
+class ConditionalRuleInjectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        (self.root / ".agents/rules").mkdir(parents=True)
+        (self.root / ".agents/rules/workflow.md").write_text(
+            "---\ntrigger: always_on\n---\n# Always On\n", encoding="utf-8"
+        )
+        (self.root / ".agents/rules/tests.md").write_text(
+            '---\ntrigger: model_decision\ndescription: "Test rules"\npaths:\n  - "game/tests/**"\n  - "**/*_test.go"\n---\n# Test Rules Body\n',
+            encoding="utf-8",
+        )
+        (self.root / ".agents/rules/ui.md").write_text(
+            '---\ntrigger: model_decision\ndescription: "UI rules"\npaths:\n  - "game/client/**"\n  - "**/*.tscn"\n---\n# UI Rules Body\n',
+            encoding="utf-8",
+        )
+        self._patches = [
+            mock.patch.object(pqm, "REPO_ROOT", self.root),
+            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
+            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_log_turn_event"),
+            mock.patch.object(pqm, "_SENT_CONDITIONAL_RULES", set()),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_parse_rule_paths_and_glob_matching(self) -> None:
+        text = '---\ntrigger: model_decision\npaths:\n  - "game/tests/**"\n  - "**/*_test.go"\n---\n# Body\n'
+        self.assertEqual(pqm._parse_rule_paths(text), ["game/tests/**", "**/*_test.go"])
+        inline = '---\npaths: ["**/*.gd", "game/ui-gallery.sh"]\n---\n'
+        self.assertEqual(pqm._parse_rule_paths(inline), ["**/*.gd", "game/ui-gallery.sh"])
+
+        self.assertTrue(pqm._match_rule_glob("game/tests/foo_test.gd", "game/tests/**"))
+        self.assertTrue(pqm._match_rule_glob("relay/server_test.go", "**/*_test.go"))
+        self.assertTrue(pqm._match_rule_glob("server_test.go", "**/*_test.go"))
+        self.assertFalse(pqm._match_rule_glob("game/client/main.gd", "game/tests/**"))
+        self.assertTrue(pqm._match_rule_glob("game/client/ui/hud.tscn", "**/*.tscn"))
+
+    def test_auto_injects_matching_rules_once_per_session(self) -> None:
+        test_file = self.root / "game/tests/foo_test.gd"
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text("extends GdUnitTestSuite\n", encoding="utf-8")
+
+        first = pqm.read_file("game/tests/foo_test.gd")
+        self.assertIn("<party_quest_conditional_rules>", first)
+        self.assertIn("# Test Rules Body", first)
+        self.assertNotIn("# UI Rules Body", first)
+        self.assertNotIn("# Always On", first)
+
+        # Second read of a matching test file should not re-inject the same rule
+        second = pqm.read_file("game/tests/foo_test.gd")
+        self.assertNotIn("<party_quest_conditional_rules>", second)
+
+        # Writing a matching UI file injects ui.md
+        ui_out = pqm.write_file("game/client/hud.tscn", "[gd_scene]\n")
+        self.assertIn("<party_quest_conditional_rules>", ui_out)
+        self.assertIn("# UI Rules Body", ui_out)
+
+
+class EditDiagnosticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        self.root.mkdir(parents=True)
+        self._patches = [
+            mock.patch.object(pqm, "REPO_ROOT", self.root),
+            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
+            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_log_turn_event"),
+            mock.patch.object(pqm, "_SENT_CONDITIONAL_RULES", set()),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_python_diagnostics_report_syntax_error_and_stay_silent_when_clean(self) -> None:
+        bad = pqm.write_file("broken.py", "def f(:\n    pass\n")
+        self.assertIn("[diagnostics: py_compile failed", bad)
+
+        good = pqm.edit_file("broken.py", "def f(:", "def f():")
+        self.assertNotIn("[diagnostics:", good)
+
+    def test_gdscript_and_go_diagnostics_invoke_expected_commands(self) -> None:
+        gd_path = self.root / "game/client/foo.gd"
+        gd_path.parent.mkdir(parents=True)
+        gd_path.write_text("extends Node\n", encoding="utf-8")
+
+        fake_fail = types.SimpleNamespace(returncode=1, stdout="foo.gd:1: bad style", stderr="")
+        with (
+            mock.patch.object(pqm.shutil, "which", return_value="/usr/local/bin/gdstyle"),
+            mock.patch.object(subprocess, "run", return_value=fake_fail) as run_mock,
+        ):
+            diag = pqm._run_edit_diagnostics(gd_path, self.root)
+        self.assertIn("[diagnostics: gdstyle failed (exit 1)]", diag)
+        self.assertIn("foo.gd:1: bad style", diag)
+        self.assertEqual(
+            run_mock.call_args.args[0],
+            ["gdstyle", "check", "--no-color", "--max-warnings", "0", "client/foo.gd"],
+        )
+
+        go_path = self.root / "relay/internal/net/conn.go"
+        go_path.parent.mkdir(parents=True)
+        go_path.write_text("package net\n", encoding="utf-8")
+        with (
+            mock.patch.object(pqm.shutil, "which", return_value="/usr/local/bin/go"),
+            mock.patch.object(subprocess, "run", return_value=fake_fail) as run_mock,
+        ):
+            diag_go = pqm._run_edit_diagnostics(go_path, self.root)
+        self.assertIn("[diagnostics: go vet (relay) failed (exit 1)]", diag_go)
+        self.assertEqual(run_mock.call_args.args[0], ["go", "vet", "./internal/net"])
+
+
+class ShellToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        self.root.mkdir(parents=True)
+        (self.root / "sub").mkdir()
+        self._patches = [
+            mock.patch.object(pqm, "REPO_ROOT", self.root),
+            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
+            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_log_turn_event"),
+            mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        with pqm._SHELL_JOBS_LOCK:
+            jobs = list(pqm._SHELL_JOBS.values())
+            pqm._SHELL_JOBS.clear()
+        for job in jobs:
+            if not job.done_event.is_set():
+                job.kill()
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_shell_runs_command_strips_secrets_and_validates_cwd(self) -> None:
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_value"}, clear=False):
+            out = pqm.shell("echo hi && echo token=$GH_TOKEN", cwd="sub")
+        self.assertIn("exit_code=0", out)
+        self.assertIn("hi", out)
+        self.assertIn("token=", out)
+        self.assertNotIn("ghp_secret_value", out)
+
+        with self.assertRaisesRegex(ValueError, "cwd escapes repo root"):
+            pqm.shell("pwd", cwd="..")
+
+    def test_shell_enforces_before_bash_hook_and_logs_ui_gallery(self) -> None:
+        with mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied by hook")):
+            out = pqm.shell("git commit -m test")
+        self.assertEqual(out, "Denied by hook")
+
+        with mock.patch.object(pqm, "_log_turn_event") as log_mock:
+            out = pqm.shell("true # ui-gallery.sh")
+        self.assertIn("exit_code=0", out)
+        log_mock.assert_called_once_with("shell", "true # ui-gallery.sh")
+
+    def test_shell_background_poll_and_kill(self) -> None:
+        started = pqm.shell("sleep 0.2 && echo done_bg", background=True)
+        self.assertIn("status=running", started)
+        m = pqm.re.search(r"job_id=([0-9a-f]+)", started)
+        self.assertIsNotNone(m)
+        jid = m.group(1)
+        finished = pqm.shell_job(jid, action="poll", wait_seconds=5)
+        self.assertIn("exit_code=0", finished)
+        self.assertIn("done_bg", finished)
+
+        long_started = pqm.shell("sleep 30", background=True)
+        m2 = pqm.re.search(r"job_id=([0-9a-f]+)", long_started)
+        self.assertIsNotNone(m2)
+        killed = pqm.shell_job(m2.group(1), action="kill")
+        self.assertIn("status=killed", killed)
+
+    def test_sandbox_profile_blocks_secrets_writes_and_outbound_net(self) -> None:
+        profile = pqm._build_sandbox_profile(self.root, "party-quest")
+        self.assertIn("(deny network-outbound (remote ip))", profile)
+        self.assertIn('(allow network-outbound (remote ip "localhost:*"))', profile)
+        self.assertIn("(deny file-write*)", profile)
+        self.assertIn(f'(allow file-write* (subpath "{self.root}"))', profile)
+        self.assertIn(".ssh", profile)
+        self.assertIn(".env", profile)
+
+    def test_trimmed_tool_surface(self) -> None:
+        for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests"):
+            self.assertFalse(hasattr(pqm, removed), f"{removed} should be trimmed")
+        for kept in ("worktree", "read_file", "write_file", "edit_file", "shell", "shell_job",
+                     "git_commit", "git_push", "create_pr", "view_prs", "stack_link", "review"):
+            self.assertTrue(hasattr(pqm, kept), f"{kept} should exist")
 
 
 if __name__ == "__main__":

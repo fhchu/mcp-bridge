@@ -1,6 +1,6 @@
 # mcp-bridge
 
-Guardrailed local stdio MCP server (`party_quest_mcp.py`) for working on `party-quest` from MCP-capable chat clients (such as the Gemini desktop app). It replicates the repo's agent workflow: injecting `.agents/AGENTS.md` and `always_on` rules into context, enforcing `.agents/hooks/before-bash.py` and `.agents/hooks/ui-shots-on-stop.py`, managing git worktrees, and interacting with GitHub PRs and stacks via Python OpenSSL REST calls (avoiding `gh` CLI macOS Keychain TLS failures in sandboxed subprocesses).
+Guardrailed local stdio MCP server (`party_quest_mcp.py`) for working on `party-quest` from MCP-capable chat clients (such as the Gemini desktop app). It replicates the repo's agent workflow: injecting `.agents/AGENTS.md` and `always_on` rules, auto-injecting path-matched conditional `.agents/rules/*.md` when files are read or edited, running fast inline static diagnostics on `write_file`/`edit_file`, providing a sandboxed async `shell` (`shell` + `shell_job`), enforcing `.agents/hooks/before-bash.py` and `.agents/hooks/ui-shots-on-stop.py`, managing git worktrees, and interacting with GitHub PRs and stacks via Python OpenSSL REST calls (avoiding `gh` CLI macOS Keychain TLS failures in sandboxed subprocesses).
 
 ## Setup
 
@@ -23,6 +23,7 @@ GH_TOKEN=github_pat_...
 - `EXTRA_ROOTS`: Optional colon-separated extra directories accessible to file tools (`mcp-bridge` itself is always included).
 - `MCP_SESSION_ID`: Optional session identifier to isolate active worktree and turn-log state under `/tmp/party_quest_mcp_<id>` across concurrent clients. When unset, state is scoped by parent PID (`ppid-<ppid>`).
 - `MCP_IN_MEMORY_STATE`: Set to `1` to keep active worktree and turn-log state purely in memory (useful for clients that keep a single persistent stdio server process per session).
+- `MCP_DISABLE_SANDBOX`: Set to `1` to disable macOS `sandbox-exec` wrapping around `shell` commands (enabled by default on macOS; blocks outbound non-localhost network, writes outside the active repo/tmp/caches, and reads of `~/.ssh`, `~/.aws`, Keychains, and `mcp-bridge/.env`).
 
 ## Client Registration
 
@@ -56,5 +57,5 @@ Tests use `unittest.TestCase` and run under either `pytest` or stdlib `unittest`
 
 ## Notes
 
-- **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files and logs the read event for `ui-shots-on-stop.py`. The Gemini desktop client currently strips `ImageContent` blocks, so after running `run_tests(suite="ui_gallery")` and calling `read_file("game/build/ui_gallery/contact_sheet.png")`, the agent links the contact sheet for the owner to inspect directly.
+- **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files and logs the read event for `ui-shots-on-stop.py`. The Gemini desktop client currently strips `ImageContent` blocks, so after running `shell("./ui-gallery.sh", cwd="game")` and calling `read_file("game/build/ui_gallery/contact_sheet.png")`, the agent links the contact sheet for the owner to inspect directly.
 
