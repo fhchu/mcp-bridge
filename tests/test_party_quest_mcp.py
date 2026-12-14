@@ -140,6 +140,7 @@ class FileToolTests(unittest.TestCase):
         self.assertIsInstance(res, list)
         self.assertEqual(len(res), 2)
         self.assertEqual(res[0].type, "text")
+        self.assertIn("STAGED_IMAGE=", res[0].text)
         self.assertEqual(res[1].type, "image")
         self.assertEqual(res[1].mime_type, "image/png")
         self.assertEqual(base64.b64decode(res[1].data), png_bytes)
@@ -686,13 +687,15 @@ class ConditionalRuleInjectionTests(unittest.TestCase):
             '---\ntrigger: model_decision\ndescription: "UI rules"\npaths:\n  - "game/client/**"\n  - "**/*.tscn"\n---\n# UI Rules Body\n',
             encoding="utf-8",
         )
+        self.state = pqm.SessionState()
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
             mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             mock.patch.object(pqm, "_log_turn_event"),
-            mock.patch.object(pqm, "_SENT_CONDITIONAL_RULES", set()),
+            mock.patch.object(pqm, "_STATE", self.state),
+            mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "1"}, clear=False),
         ]
         for p in self._patches:
             p.start()
@@ -734,19 +737,44 @@ class ConditionalRuleInjectionTests(unittest.TestCase):
         self.assertIn("<party_quest_conditional_rules>", ui_out)
         self.assertIn("# UI Rules Body", ui_out)
 
+    def test_sent_rules_persist_across_session_state_instances(self) -> None:
+        tmp_state = Path(self._tmp.name).resolve() / "state_tmp"
+        tmp_state.mkdir(parents=True)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MCP_SESSION_ID": "persist-rules", "MCP_IN_MEMORY_STATE": ""},
+                clear=False,
+            ),
+            mock.patch.object(tempfile, "gettempdir", return_value=str(tmp_state)),
+        ):
+            s1 = pqm.SessionState()
+            self.assertTrue(s1.claim_context_digest("ctx-hash-1"))
+            self.assertFalse(s1.claim_context_digest("ctx-hash-1"))
+            self.assertTrue(s1.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-1"))
+
+            # A fresh SessionState (simulating a new per-turn process) sees persisted digests
+            s2 = pqm.SessionState()
+            self.assertFalse(s2.claim_context_digest("ctx-hash-1"))
+            self.assertFalse(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-1"))
+            # Updating the rule content hash causes re-injection
+            self.assertTrue(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-2"))
+
 
 class EditDiagnosticsTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name).resolve() / "repo"
         self.root.mkdir(parents=True)
+        self.state = pqm.SessionState()
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
             mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             mock.patch.object(pqm, "_log_turn_event"),
-            mock.patch.object(pqm, "_SENT_CONDITIONAL_RULES", set()),
+            mock.patch.object(pqm, "_STATE", self.state),
+            mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "1"}, clear=False),
         ]
         for p in self._patches:
             p.start()
@@ -768,17 +796,34 @@ class EditDiagnosticsTests(unittest.TestCase):
         gd_path.parent.mkdir(parents=True)
         gd_path.write_text("extends Node\n", encoding="utf-8")
 
-        fake_fail = types.SimpleNamespace(returncode=1, stdout="foo.gd:1: bad style", stderr="")
+        fake_gdstyle_fail = types.SimpleNamespace(returncode=1, stdout="foo.gd:1: bad style", stderr="")
+        fake_godot_parse_err = types.SimpleNamespace(
+            returncode=0,
+            stdout='SCRIPT ERROR: Parse Error: Cannot return a value of type "String" as "int".',
+            stderr="",
+        )
         with (
-            mock.patch.object(pqm.shutil, "which", return_value="/usr/local/bin/gdstyle"),
-            mock.patch.object(subprocess, "run", return_value=fake_fail) as run_mock,
+            mock.patch.object(
+                pqm.shutil,
+                "which",
+                side_effect=lambda name, **_: f"/usr/local/bin/{name}" if name in ("gdstyle", "godot") else None,
+            ),
+            mock.patch.object(
+                subprocess, "run", side_effect=[fake_gdstyle_fail, fake_godot_parse_err]
+            ) as run_mock,
         ):
             diag = pqm._run_edit_diagnostics(gd_path, self.root)
         self.assertIn("[diagnostics: gdstyle failed (exit 1)]", diag)
         self.assertIn("foo.gd:1: bad style", diag)
+        self.assertIn("[diagnostics: godot --check-only failed (exit 0)]", diag)
+        self.assertIn("SCRIPT ERROR: Parse Error", diag)
         self.assertEqual(
-            run_mock.call_args.args[0],
+            run_mock.call_args_list[0].args[0],
             ["gdstyle", "check", "--no-color", "--max-warnings", "0", "client/foo.gd"],
+        )
+        self.assertEqual(
+            run_mock.call_args_list[1].args[0],
+            ["godot", "--headless", "--path", ".", "--check-only", "--script", "res://client/foo.gd"],
         )
 
         go_path = self.root / "relay/internal/net/conn.go"
@@ -786,7 +831,7 @@ class EditDiagnosticsTests(unittest.TestCase):
         go_path.write_text("package net\n", encoding="utf-8")
         with (
             mock.patch.object(pqm.shutil, "which", return_value="/usr/local/bin/go"),
-            mock.patch.object(subprocess, "run", return_value=fake_fail) as run_mock,
+            mock.patch.object(subprocess, "run", return_value=fake_gdstyle_fail) as run_mock,
         ):
             diag_go = pqm._run_edit_diagnostics(go_path, self.root)
         self.assertIn("[diagnostics: go vet (relay) failed (exit 1)]", diag_go)
@@ -915,6 +960,12 @@ class ShellToolTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertNotEqual(bad_read.returncode, 0)
+
+    def test_shell_strips_ansi_escape_codes(self) -> None:
+        out = pqm.shell(r"printf '\033[38;2;34;139;34mPASSED\033[0m\n'")
+        self.assertIn("exit_code=0", out)
+        self.assertIn("PASSED", out)
+        self.assertNotIn("\x1b[", out)
 
     def test_trimmed_tool_surface(self) -> None:
         for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests"):

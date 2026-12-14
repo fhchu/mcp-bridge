@@ -54,13 +54,16 @@ MAX_READ_BYTES = 2_000_000
 MAX_IMAGE_BYTES = 10_000_000
 
 STATE_DIR_PREFIX = "party_quest_mcp_"
+STAGED_IMAGES_DIR = Path(tempfile.gettempdir()) / "party_quest_mcp_images"
 PPID_STALE_TTL_SECONDS = 24 * 60 * 60
 NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
 
-# Per-server-process caches so each MCP session receives always_on rules and
-# matching conditional rules once per content digest without redundant tokens.
-_SENT_CONTEXT_DIGEST: str | None = None
-_SENT_CONDITIONAL_RULES: set[tuple[str, str]] = set()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
 
 SHELL_MAX_OUTPUT_CHARS = 30_000
 SHELL_MAX_WAIT_SECONDS = 60
@@ -111,6 +114,8 @@ class SessionState:
         self._lock = threading.Lock()
         self._mem_active_root: Path | None = None
         self._mem_turn_ids: dict[str, str] = {}
+        self._mem_context_digest: str | None = None
+        self._mem_conditional_rules: dict[str, str] = {}
 
     def use_in_memory(self) -> bool:
         return os.environ.get("MCP_IN_MEMORY_STATE", "").strip() == "1"
@@ -248,6 +253,61 @@ class SessionState:
                 (self.state_dir() / f"turn_id_{digest}").unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def sent_rules_file(self) -> Path:
+        return self.state_dir() / "sent_rules.json"
+
+    def _read_sent_rules_unlocked(self) -> tuple[str | None, dict[str, str]]:
+        if self.use_in_memory():
+            return self._mem_context_digest, dict(self._mem_conditional_rules)
+        try:
+            rf = self.sent_rules_file()
+            if rf.is_file():
+                data = json.loads(rf.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    ctx = data.get("context_digest")
+                    cond = data.get("conditional_rules")
+                    return (
+                        ctx if isinstance(ctx, str) else None,
+                        dict(cond) if isinstance(cond, dict) else {},
+                    )
+        except (OSError, json.JSONDecodeError):
+            pass
+        return None, {}
+
+    def _write_sent_rules_unlocked(
+        self, context_digest: str | None, conditional_rules: dict[str, str]
+    ) -> None:
+        if self.use_in_memory():
+            self._mem_context_digest = context_digest
+            self._mem_conditional_rules = dict(conditional_rules)
+            return
+        try:
+            payload = json.dumps(
+                {"context_digest": context_digest, "conditional_rules": conditional_rules}
+            )
+            _atomic_write_text(self.sent_rules_file(), payload)
+        except OSError:
+            pass
+
+    def claim_context_digest(self, digest: str) -> bool:
+        """Return True if digest has not been sent yet in this session (and record it)."""
+        with self.locked():
+            ctx, cond = self._read_sent_rules_unlocked()
+            if ctx == digest:
+                return False
+            self._write_sent_rules_unlocked(digest, cond)
+            return True
+
+    def claim_conditional_rule(self, rel_rule: str, digest: str) -> bool:
+        """Return True if (rel_rule, digest) has not been sent yet in this session (and record it)."""
+        with self.locked():
+            ctx, cond = self._read_sent_rules_unlocked()
+            if cond.get(rel_rule) == digest:
+                return False
+            cond[rel_rule] = digest
+            self._write_sent_rules_unlocked(ctx, cond)
+            return True
 
 
 _STATE = SessionState()
@@ -423,11 +483,8 @@ def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
             continue
         rel_rule = rule_file.relative_to(root).as_posix()
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        key = (rel_rule, digest)
-        with _STATE._lock:
-            if key in _SENT_CONDITIONAL_RULES:
-                continue
-            _SENT_CONDITIONAL_RULES.add(key)
+        if not _STATE.claim_conditional_rule(rel_rule, digest):
+            continue
         matched_sections.append(f"## {rel_rule}\n{text}")
     if not matched_sections:
         return ""
@@ -500,23 +557,23 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "(never self-review, and never invoke `review.py` or `agy`).\n"
         "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
         "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
-        "The Gemini desktop client strips `ImageContent` blocks, so link the contact sheet for the owner to inspect."
+        "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
+        "`STAGED_IMAGE` under `/tmp/party_quest_mcp_images/`; to inspect it visually, copy `STAGED_IMAGE` "
+        "into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it with `client:view_file` "
+        "(and still link the contact sheet for the owner)."
     )
 
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
 
 
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
-    global _SENT_CONTEXT_DIGEST
     target_root = root if root is not None else _active_repo_root()
     ctx = _load_always_on_context(target_root)
     if not ctx:
         return result
     digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
-    with _STATE._lock:
-        if _SENT_CONTEXT_DIGEST == digest:
-            return result
-        _SENT_CONTEXT_DIGEST = digest
+    if not _STATE.claim_context_digest(digest):
+        return result
     return ctx + result
 
 
@@ -987,7 +1044,7 @@ def _run(
         if partial:
             msg += f"\n{partial[-4000:]}"
         return _scrub(msg, secrets)
-    out = _scrub(((stdout or "") + ("\n" + stderr if stderr else "")).strip(), secrets)
+    out = _scrub(_strip_ansi(((stdout or "") + ("\n" + stderr if stderr else "")).strip()), secrets)
     if len(out) > max_chars:
         head = max_chars // 2 - 1_000
         tail = max_chars - head
@@ -1193,34 +1250,42 @@ def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"], worktree: str 
 
 
 def _run_edit_diagnostics(path: Path, root: Path) -> str:
-    """Run a fast, non-blocking single-file static check after write_file/edit_file.
+    """Run fast, non-blocking single-file static checks after write_file/edit_file.
 
     Returns an empty string when clean or when no matching linter is available,
-    or a formatted `[diagnostics: ...]` block when issues are detected.
+    or formatted `[diagnostics: ...]` blocks when issues are detected.
     """
     suffix = path.suffix.lower()
     env, secrets = _mcp_env()
     for key in SECRET_ENV_KEYS:
         env.pop(key, None)
 
-    cmd: list[str] | None = None
-    cwd = root
-    tool_name = ""
-    timeout = 10
+    checks: list[tuple[str, list[str], Path, int, bool]] = []
+    # Tuple fields: (tool_name, cmd, cwd, timeout, check_godot_errors)
     tmp_pycache: tempfile.TemporaryDirectory[str] | None = None
 
     if suffix == ".py":
         tmp_pycache = tempfile.TemporaryDirectory(prefix="mcp_pyc_")
         env["PYTHONPYCACHEPREFIX"] = tmp_pycache.name
-        cmd = [sys.executable, "-m", "py_compile", str(path)]
-        tool_name = "py_compile"
+        checks.append(("py_compile", [sys.executable, "-m", "py_compile", str(path)], root, 10, False))
     elif suffix == ".gd":
         game_dir = root / "game"
-        if path.is_relative_to(game_dir) and shutil.which("gdstyle", path=env.get("PATH")):
+        if path.is_relative_to(game_dir):
             rel = path.relative_to(game_dir).as_posix()
-            cmd = ["gdstyle", "check", "--no-color", "--max-warnings", "0", rel]
-            cwd = game_dir
-            tool_name = "gdstyle"
+            if shutil.which("gdstyle", path=env.get("PATH")):
+                checks.append(
+                    ("gdstyle", ["gdstyle", "check", "--no-color", "--max-warnings", "0", rel], game_dir, 10, False)
+                )
+            if shutil.which("godot", path=env.get("PATH")):
+                checks.append(
+                    (
+                        "godot --check-only",
+                        ["godot", "--headless", "--path", ".", "--check-only", "--script", f"res://{rel}"],
+                        game_dir,
+                        12,
+                        True,
+                    )
+                )
     elif suffix == ".go":
         if shutil.which("go", path=env.get("PATH")):
             for sub in ("relay", "backend"):
@@ -1228,45 +1293,52 @@ def _run_edit_diagnostics(path: Path, root: Path) -> str:
                 if path.is_relative_to(sub_dir):
                     rel_parent = path.parent.relative_to(sub_dir).as_posix()
                     pkg = "." if rel_parent in ("", ".") else f"./{rel_parent}"
-                    cmd = ["go", "vet", pkg]
-                    cwd = sub_dir
-                    tool_name = f"go vet ({sub})"
-                    timeout = 15
+                    checks.append((f"go vet ({sub})", ["go", "vet", pkg], sub_dir, 15, False))
                     break
     elif suffix == ".sh":
         if shutil.which("shellcheck", path=env.get("PATH")):
-            cmd = ["shellcheck", "-x", str(path)]
-            cwd = root
-            tool_name = "shellcheck"
+            checks.append(("shellcheck", ["shellcheck", "-x", str(path)], root, 10, False))
 
-    if not cmd:
+    if not checks:
         if tmp_pycache is not None:
             tmp_pycache.cleanup()
         return ""
 
+    blocks: list[str] = []
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-        )
-    except subprocess.TimeoutExpired:
-        return f"\n\n[diagnostics: {tool_name} timed out after {timeout}s]"
-    except OSError:
-        return ""
+        for tool_name, cmd, cwd, timeout, check_godot_errors in checks:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired:
+                blocks.append(f"[diagnostics: {tool_name} timed out after {timeout}s]")
+                continue
+            except OSError:
+                continue
+
+            combined = _scrub(
+                _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
+                secrets,
+            )
+            has_godot_err = check_godot_errors and (
+                "SCRIPT ERROR:" in combined or "ERROR: Failed to load script" in combined
+            )
+            if proc.returncode == 0 and not has_godot_err:
+                continue
+            out = _truncate_text(combined, 4_000)
+            blocks.append(f"[diagnostics: {tool_name} failed (exit {proc.returncode})]\n{out}")
     finally:
         if tmp_pycache is not None:
             tmp_pycache.cleanup()
 
-    if proc.returncode == 0:
-        return ""
-    out = _scrub(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
-    out = _truncate_text(out, 4_000)
-    return f"\n\n[diagnostics: {tool_name} failed (exit {proc.returncode})]\n{out}"
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
 
 
 def _shell_env() -> tuple[dict[str, str], dict[str, str]]:
@@ -1442,7 +1514,7 @@ class _ShellJob:
     def output(self) -> str:
         with self._lock:
             raw = "".join(self._chunks)
-        cleaned = _scrub(raw.strip(), self.secrets)
+        cleaned = _scrub(_strip_ansi(raw).strip(), self.secrets)
         return _truncate_text(cleaned, SHELL_MAX_OUTPUT_CHARS)
 
     def kill(self) -> None:
@@ -1593,16 +1665,27 @@ def read_file(
         if size > MAX_IMAGE_BYTES:
             raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES} byte limit ({size} bytes): {path}")
         mime = IMAGE_MIME_TYPES[suffix]
-        encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+        raw_bytes = p.read_bytes()
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        staged_note = ""
+        try:
+            STAGED_IMAGES_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+            staged_path = STAGED_IMAGES_DIR / p.name
+            staged_path.write_bytes(raw_bytes)
+            staged_path.chmod(0o644)
+            staged_note = f"\nSTAGED_IMAGE={staged_path}"
+        except OSError:
+            pass
         # Log the read event so ui-shots-on-stop.py is unblocked after ui_gallery runs.
         # Clients that support ImageContent receive the image; in the Gemini desktop client
-        # (which strips ImageContent), the owner inspects the generated contact sheet directly.
+        # (which strips ImageContent), the agent can copy STAGED_IMAGE into $GEMINI_WORKSPACE_DIR
+        # and inspect it with client:view_file, and still link the contact sheet for the owner.
         if in_party_quest:
             if worktree.strip():
                 _log_turn_event("read", str(p), root=active_root)
             else:
                 _log_turn_event("read", str(p))
-        header = f"# {path} (image, {size} bytes, {mime})"
+        header = f"# {path} (image, {size} bytes, {mime}){staged_note}"
         if in_party_quest:
             header = _prepend_context_for(header, active_root, worktree, touched_path=p)
         return [
@@ -2131,6 +2214,8 @@ def review(
             "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
             "Do NOT run review.py or agy. "
             "The review-context.sh output is already attached below; the subagent should NOT re-run it. "
+            "Focus on real behavioral bugs, missing edge cases, and test quality (tautological assertions, "
+            "untested failure paths, or tests that wouldn't fail without the fix)—not just style. "
             "The subagent must follow reviewer.md and the rules below and end its report with "
             "REQUIRED_LAST_LINE verbatim. "
             "Then pass the subagent's full report to review(action='record', report=..., base=...)."
@@ -2144,7 +2229,8 @@ def review(
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
         # review-context.sh omits always_on files that Claude Code/Antigravity inject
-        # into the reviewer's system prompt; include them dynamically for Gemini subagents.
+        # into the reviewer's system prompt; include them dynamically for Gemini subagents,
+        # excluding workflow.md (worktree/Docker/PR instructions irrelevant to a read-only reviewer).
         extra_rules: list[Path] = []
         agents_md = active_root / ".agents/AGENTS.md"
         if agents_md.is_file():
@@ -2152,6 +2238,8 @@ def review(
         rules_dir = active_root / ".agents/rules"
         if rules_dir.is_dir():
             for rule_file in sorted(rules_dir.glob("*.md")):
+                if rule_file.name == "workflow.md":
+                    continue
                 text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
                 if _parse_frontmatter(text).get("trigger") == "always_on":
                     extra_rules.append(rule_file)

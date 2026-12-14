@@ -57,5 +57,5 @@ Tests use `unittest.TestCase` and run under either `pytest` or stdlib `unittest`
 
 ## Notes
 
-- **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files and logs the read event for `ui-shots-on-stop.py`. The Gemini desktop client currently strips `ImageContent` blocks, so after running `shell("./ui-gallery.sh", cwd="game")` and calling `read_file("game/build/ui_gallery/contact_sheet.png")`, the agent links the contact sheet for the owner to inspect directly.
+- **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files, stages a readable copy under `/tmp/party_quest_mcp_images/` (`STAGED_IMAGE=...`), and logs the read event for `ui-shots-on-stop.py`. Because Gemini desktop strips MCP `ImageContent` blocks, the agent can copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` and inspect it natively via `client:view_file` (in addition to linking the contact sheet for the owner).
 
