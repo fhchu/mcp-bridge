@@ -1332,8 +1332,6 @@ def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"
         "(allow default)",
         "(deny network-outbound (remote ip))",
         '(allow network-outbound (remote ip "localhost:*"))',
-        '(allow network-outbound (remote ip "127.0.0.1:*"))',
-        '(allow network-outbound (remote ip "[::1]:*"))',
         "(deny file-write*)",
     ]
     for wp in unique_writes:
@@ -1346,10 +1344,27 @@ def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"
     return "\n".join(lines) + "\n"
 
 
+_SANDBOX_AVAILABLE: bool | None = None
+
+
 def _sandbox_enabled() -> bool:
+    global _SANDBOX_AVAILABLE
     if os.environ.get("MCP_DISABLE_SANDBOX", "").strip() == "1":
         return False
-    return sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec")
+    if sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
+        return False
+    if _SANDBOX_AVAILABLE is None:
+        try:
+            probe = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
+                capture_output=True,
+                timeout=5,
+                shell=False,
+            )
+            _SANDBOX_AVAILABLE = probe.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _SANDBOX_AVAILABLE = False
+    return _SANDBOX_AVAILABLE
 
 
 class _ShellJob:
@@ -1402,6 +1417,11 @@ class _ShellJob:
         except (OSError, ValueError):
             pass
         finally:
+            try:
+                if self.proc.stdout is not None:
+                    self.proc.stdout.close()
+            except OSError:
+                pass
             rc = self.proc.wait()
             with self._lock:
                 self.exit_code = rc

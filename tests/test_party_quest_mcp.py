@@ -868,6 +868,54 @@ class ShellToolTests(unittest.TestCase):
         self.assertIn(".ssh", profile)
         self.assertIn(".env", profile)
 
+    def test_sandbox_exec_live_enforcement_on_macos(self) -> None:
+        if pqm.sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
+            self.skipTest("macOS sandbox-exec not available")
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if probe.returncode != 0:
+            # Inside an already-sandboxed host (e.g. Gemini desktop), macOS rejects nested sandbox_apply
+            with mock.patch.object(pqm, "_SANDBOX_AVAILABLE", None):
+                self.assertFalse(pqm._sandbox_enabled())
+            self.skipTest(f"Nested sandbox-exec not permitted in host sandbox: {probe.stderr.strip()}")
+
+        profile = pqm._build_sandbox_profile(self.root, "party-quest")
+        # Writing inside active repo root succeeds
+        ok_proc = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {pqm.shlex.quote(str(self.root / 'ok.txt'))}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        self.assertEqual((self.root / "ok.txt").read_text(encoding="utf-8").strip(), "hi")
+
+        # Writing outside active repo root / tmp / caches fails
+        outside = Path.home() / ".mcp_bridge_sandbox_should_not_exist"
+        bad_write = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"touch {pqm.shlex.quote(str(outside))}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(bad_write.returncode, 0)
+        self.assertFalse(outside.exists())
+
+        # Reading mcp-bridge/.env (if present) is denied
+        env_file = pqm.MCP_DIR / ".env"
+        if env_file.is_file():
+            bad_read = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-p", profile, "/bin/cat", str(env_file)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(bad_read.returncode, 0)
+
     def test_trimmed_tool_surface(self) -> None:
         for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests"):
             self.assertFalse(hasattr(pqm, removed), f"{removed} should be trimmed")
