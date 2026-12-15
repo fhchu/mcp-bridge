@@ -455,8 +455,8 @@ def _parse_rule_paths(text: str) -> list[str]:
 
 def _match_rule_glob(rel_posix: str, pattern: str) -> bool:
     """Match a repo-relative POSIX path against a rule glob supporting `**`, `*`, `?`."""
-    norm_path = rel_posix.lstrip("./")
-    norm_pat = pattern.lstrip("./")
+    norm_path = re.sub(r"^(?:\./)+", "", rel_posix).lstrip("/")
+    norm_pat = re.sub(r"^(?:\./)+", "", pattern).lstrip("/")
     regex_parts = ["^"]
     i = 0
     n = len(norm_pat)
@@ -605,7 +605,7 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
         "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
         "sandbox without outbound internet or `GH_TOKEN` and enforces `before-bash.py` plus the UI-shots gate "
-        "on commits; use `git_push`, `create_pr`, `view_prs`, and `stack_link` for pushes and GitHub operations.\n"
+        "on commits; use `git_push`, `create_pr`, `update_pr`, `view_prs`, and `stack_link` for pushes and GitHub operations.\n"
         "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
@@ -827,6 +827,44 @@ def _github_api_get(
         api_version=api_version,
         timeout=timeout,
     )
+
+
+def _github_graphql_request(
+    cwd: Path,
+    query: str,
+    variables: dict | None = None,
+    *,
+    timeout: int = 30,
+) -> tuple[bool, object]:
+    """Perform a GitHub GraphQL API request using Python OpenSSL."""
+    env, secrets = _mcp_env()
+    token = _github_token(env)
+    if not token:
+        return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
+    body: dict[str, object] = {"query": query}
+    if variables is not None:
+        body["variables"] = variables
+    data = json.dumps(body).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "party-quest-mcp",
+    }
+    req = urllib.request.Request("https://api.github.com/graphql", data=data, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            if isinstance(parsed, dict) and parsed.get("errors"):
+                err_txt = _scrub(json.dumps(parsed["errors"]), secrets)
+                return False, f"exit_code=1\nGitHub GraphQL error: {err_txt}"
+            return True, parsed
+    except urllib.error.HTTPError as err:
+        detail = _scrub(err.read().decode("utf-8", errors="replace").strip(), secrets)
+        return False, f"exit_code=1\nGitHub GraphQL HTTP {err.code}: {detail}"
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
+        return False, f"exit_code=1\nGitHub GraphQL request failed: {_scrub(str(err), secrets)}"
 
 
 def _open_pr_base_api(cwd: Path, branch: str) -> str | None:
@@ -1311,9 +1349,13 @@ def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
     try:
         data = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
-        return True, ""
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: ui-shots-on-stop.py returned invalid JSON (exit {proc.returncode}): {err}"
     if data.get("decision") == "continue":
         return False, _scrub(str(data.get("reason") or "Blocked by ui-shots-on-stop.py"), secrets)
+    if proc.returncode != 0:
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: ui-shots-on-stop.py exited {proc.returncode}: {err}"
     if _ui_shots_latch_bypassed(target_root, sid):
         return (
             True,
@@ -1570,24 +1612,24 @@ def _sandbox_enabled() -> bool:
     return _SANDBOX_AVAILABLE
 
 
-def _parse_shell_commands(command: str) -> list[list[str]]:
-    """Split a bash command string into argv-like segments across control operators and newlines."""
+def _parse_shell_commands(command: str, *, _depth: int = 0) -> list[list[str]]:
+    """Split a bash command string into argv-like segments across control operators, subshells, and newlines."""
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace_split = True
         lexer.whitespace = lexer.whitespace.replace("\n", "")
         tokens = list(lexer)
     except ValueError:
         tokens = [
             t
-            for seg in re.split(r"(?:&&|\|\||[;&|\n])", command)
+            for seg in re.split(r"(?:&&|\|\||[;&|()\n])", command)
             for t in (seg.split() + [";"])
         ]
 
     segments: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
-        if tok in {"&&", "||", ";", "|", "&"} or (tok and set(tok) <= {"\n"}):
+        if tok in {"&&", "||", ";", "|", "&", "(", ")"} or (tok and set(tok) <= {"\n"}):
             if cur:
                 segments.append(cur)
                 cur = []
@@ -1596,13 +1638,43 @@ def _parse_shell_commands(command: str) -> list[list[str]]:
     if cur:
         segments.append(cur)
 
+    shell_keywords = {"{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "nohup", "builtin"}
+    sudo_flags_with_arg = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"}
     cleaned: list[list[str]] = []
     for seg in segments:
+        while seg and seg[-1] == "}":
+            seg = seg[:-1]
         idx = 0
         while idx < len(seg):
             tok = seg[idx]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in shell_keywords:
                 idx += 1
+                continue
+            if tok == "time":
+                idx += 1
+                while idx < len(seg) and seg[idx] in {"-p", "--"}:
+                    was_end = seg[idx] == "--"
+                    idx += 1
+                    if was_end:
+                        break
+                continue
+            if tok == "exec":
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    flag = seg[idx]
+                    if flag == "--":
+                        idx += 1
+                        break
+                    idx += 2 if flag == "-a" else 1
+                continue
+            if tok == "sudo":
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    flag = seg[idx]
+                    if flag == "--":
+                        idx += 1
+                        break
+                    idx += 2 if flag in sudo_flags_with_arg else 1
                 continue
             if tok == "command":
                 idx += 1
@@ -1626,7 +1698,23 @@ def _parse_shell_commands(command: str) -> list[list[str]]:
                 continue
             break
         if idx < len(seg):
-            cleaned.append(seg[idx:])
+            rem = seg[idx:]
+            cleaned.append(rem)
+            if _depth < 4:
+                exe = Path(rem[0]).name
+                if exe in {"sh", "bash", "zsh", "dash"}:
+                    j = 1
+                    while j < len(rem):
+                        arg = rem[j]
+                        if arg == "--":
+                            break
+                        if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                            if j + 1 < len(rem):
+                                cleaned.extend(_parse_shell_commands(rem[j + 1], _depth=_depth + 1))
+                            break
+                        j += 1
+                elif exe == "eval" and len(rem) > 1:
+                    cleaned.extend(_parse_shell_commands(" ".join(rem[1:]), _depth=_depth + 1))
     return cleaned
 
 
@@ -1634,9 +1722,12 @@ def _shell_invokes_blocked_review(command: str) -> str | None:
     """Return a block message if the shell command invokes review.py or agy."""
     for seg in _parse_shell_commands(command):
         exe = Path(seg[0]).name
-        if exe == "agy" or any(
-            tok == "review.py" or tok.replace("\\", "/").endswith("/review.py") for tok in seg
-        ):
+        is_runner = exe.startswith("python") or exe in {"uv", "pypy", "pypy3"}
+        invokes_review_script = exe == "review.py" or (
+            is_runner
+            and any(tok == "review.py" or tok.replace("\\", "/").endswith("/review.py") for tok in seg[1:])
+        )
+        if exe == "agy" or invokes_review_script:
             return (
                 "Blocked: Do not invoke .agents/bin/review.py or agy in shell. "
                 "Use the MCP review workflow instead: call review(action='context', base=...), "
@@ -1646,24 +1737,30 @@ def _shell_invokes_blocked_review(command: str) -> str | None:
     return None
 
 
+def _git_subcommand_index(seg: list[str]) -> tuple[str, int] | None:
+    """If seg invokes git, return (subcommand, index_after_subcommand); otherwise None."""
+    if not seg or Path(seg[0]).name != "git":
+        return None
+    flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+    i = 1
+    while i < len(seg):
+        tok = seg[i]
+        if tok in flags_with_arg:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, i + 1
+    return None
+
+
 def _shell_invokes_git_commit(command: str) -> bool:
     """Return True if any command segment runs `git ... commit`."""
-    flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
     for seg in _parse_shell_commands(command):
-        if Path(seg[0]).name != "git":
-            continue
-        i = 1
-        while i < len(seg):
-            tok = seg[i]
-            if tok in flags_with_arg:
-                i += 2
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            if tok == "commit":
-                return True
-            break
+        sub = _git_subcommand_index(seg)
+        if sub is not None and sub[0] == "commit":
+            return True
     return False
 
 
@@ -1678,60 +1775,96 @@ def _shell_invokes_gh_pr_create(command: str) -> bool:
     return False
 
 
+def _shell_git_push_has_bulk_flag(command: str) -> str | None:
+    """Return the offending flag if any `git push` segment uses --all, --branches, or --mirror."""
+    for seg in _parse_shell_commands(command):
+        sub = _git_subcommand_index(seg)
+        if sub is None or sub[0] != "push":
+            continue
+        for arg in seg[sub[1] :]:
+            if arg == "--":
+                break
+            if arg in {"--all", "--branches", "--mirror"}:
+                return arg
+    return None
+
+
 def _shell_git_push_targets(command: str, root: Path) -> list[str] | None:
     """If any command segment runs `git ... push`, return target branch names (or None)."""
-    git_flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
     push_flags_with_arg = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
     targets: list[str] = []
     found_push = False
     for seg in _parse_shell_commands(command):
-        if Path(seg[0]).name != "git":
+        sub = _git_subcommand_index(seg)
+        if sub is None or sub[0] != "push":
             continue
-        i = 1
+        found_push = True
+        i = sub[1]
+        pos_args: list[str] = []
+        after_dd = False
+        has_repo_flag = False
         while i < len(seg):
-            tok = seg[i]
-            if tok in git_flags_with_arg:
+            arg = seg[i]
+            if not after_dd and arg == "--":
+                after_dd = True
+                i += 1
+                continue
+            if not after_dd and arg == "--repo":
+                has_repo_flag = True
                 i += 2
                 continue
-            if tok.startswith("-"):
+            if not after_dd and arg.startswith("--repo="):
+                has_repo_flag = True
                 i += 1
                 continue
-            if tok == "push":
-                found_push = True
+            if not after_dd and arg in push_flags_with_arg:
+                i += 2
+                continue
+            if not after_dd and arg.startswith("-"):
                 i += 1
-                pos_args: list[str] = []
-                after_dd = False
-                while i < len(seg):
-                    arg = seg[i]
-                    if not after_dd and arg == "--":
-                        after_dd = True
-                        i += 1
-                        continue
-                    if not after_dd and arg in push_flags_with_arg:
-                        i += 2
-                        continue
-                    if not after_dd and arg.startswith("-"):
-                        i += 1
-                        continue
-                    pos_args.append(arg)
-                    i += 1
-                # pos_args: [remote, refspec1, refspec2, ...]
-                refspecs = pos_args[1:] if len(pos_args) >= 2 else []
-                if not refspecs:
+                continue
+            pos_args.append(arg)
+            i += 1
+        refspecs = pos_args if has_repo_flag else (pos_args[1:] if len(pos_args) >= 2 else [])
+        if not refspecs:
+            try:
+                targets.append(_current_branch(root))
+            except ValueError:
+                targets.append("HEAD")
+        else:
+            for spec in refspecs:
+                dst = spec.split(":", 1)[1] if ":" in spec else spec
+                dst = dst.lstrip("+")
+                if dst.startswith("refs/heads/"):
+                    dst = dst[len("refs/heads/") :]
+                if dst == "HEAD":
                     try:
-                        targets.append(_current_branch(root))
+                        dst = _current_branch(root)
                     except ValueError:
-                        targets.append("HEAD")
-                else:
-                    for spec in refspecs:
-                        dst = spec.split(":", 1)[1] if ":" in spec else spec
-                        dst = dst.lstrip("+")
-                        if dst.startswith("refs/heads/"):
-                            dst = dst[len("refs/heads/") :]
-                        if dst:
-                            targets.append(dst)
-            break
+                        dst = "HEAD"
+                if dst:
+                    targets.append(dst)
     return targets if found_push else None
+
+
+def _snapshot_ui_files(root: Path) -> dict[str, tuple[int, int]]:
+    """Snapshot (mtime_ns, size) for files under game/client/ui/ to detect shell-based UI edits."""
+    ui_dir = root / "game/client/ui"
+    if not ui_dir.is_dir():
+        return {}
+    snap: dict[str, tuple[int, int]] = {}
+    try:
+        for dirpath, _, filenames in os.walk(ui_dir):
+            for fn in filenames:
+                fpath = Path(dirpath) / fn
+                try:
+                    st = fpath.stat()
+                    snap[str(fpath)] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+    except OSError:
+        return {}
+    return snap
 
 
 class _ShellJob:
@@ -1747,6 +1880,7 @@ class _ShellJob:
         worktree: str,
         proc: subprocess.Popen[str],
         secrets: dict[str, str],
+        ui_snapshot_before: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         self.job_id = job_id
         self.command = command
@@ -1756,6 +1890,7 @@ class _ShellJob:
         self.worktree = worktree
         self.proc = proc
         self.secrets = secrets
+        self._ui_snapshot_before = ui_snapshot_before
         self.started_at = time.time()
         self.finished_at: float | None = None
         self.exit_code: int | None = None
@@ -1793,6 +1928,17 @@ class _ShellJob:
             with self._lock:
                 self.exit_code = rc
                 self.finished_at = time.time()
+            if self.repo == "party-quest" and self._ui_snapshot_before is not None:
+                after = _snapshot_ui_files(self.root)
+                changed_ui = sorted(
+                    {p for p, meta in after.items() if self._ui_snapshot_before.get(p) != meta}
+                    | {p for p in self._ui_snapshot_before if p not in after}
+                )
+                for ui_path in changed_ui:
+                    if self.worktree.strip():
+                        _log_turn_event("edit", ui_path, root=self.root)
+                    else:
+                        _log_turn_event("edit", ui_path)
             if (
                 rc == 0
                 and self.repo == "party-quest"
@@ -1932,11 +2078,12 @@ def worktree(
 
     if action == "done":
         target = _validate_ref(branch, "branch name")
+        wt_path = (WORKTREES_DIR / target).resolve()
+        was_active = _active_repo_root() == wt_path
         out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=REPO_ROOT, timeout=120)
         if out.startswith("exit_code=0\n"):
-            wt_path = (WORKTREES_DIR / target).resolve()
             _reset_turn_id(root=wt_path)
-            if _active_repo_root() == wt_path:
+            if was_active:
                 _set_active_repo_root(REPO_ROOT)
                 _reset_turn_id(root=REPO_ROOT)
                 return f"{out}\nACTIVE_ROOT={REPO_ROOT}"
@@ -2100,15 +2247,24 @@ def shell(
                 return _prepend_context_for(ui_note, root, worktree)
             if ui_note:
                 pre_notes.append(ui_note)
+        bulk_push_flag = _shell_git_push_has_bulk_flag(cleaned)
+        if bulk_push_flag:
+            return _prepend_context_for(
+                f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch.", root, worktree
+            )
         push_targets = _shell_git_push_targets(cleaned, root)
+        all_push_resolved = False
         if push_targets is not None:
+            all_push_resolved = True
             for target_branch in push_targets:
                 if target_branch in {"main", "master", "HEAD"}:
                     return _prepend_context_for(
                         f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
                     )
                 pr_base = _open_pr_base_api(root, target_branch)
-                if pr_base:
+                if pr_base is None:
+                    all_push_resolved = False
+                elif pr_base:
                     cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
                     ok_pr_gate, pr_note = (
                         _run_before_bash_hook(cmd_str, root, root=root)
@@ -2119,16 +2275,42 @@ def shell(
                         return _prepend_context_for(pr_note, root, worktree)
                     if pr_note:
                         pre_notes.append(pr_note)
-        ok_hook, hook_note = (
-            _run_before_bash_hook(cleaned, run_cwd, root=root)
-            if worktree.strip()
-            else _run_before_bash_hook(cleaned, run_cwd)
+        # When git push open-PR status was already resolved via REST API, avoid
+        # sending raw `git push` to before-bash.py (which stalls on `gh pr view`
+        # under macOS Keychain TLS and would double-run the review gate).
+        hook_cmd: str | None = cleaned
+        if push_targets is not None and all_push_resolved:
+            non_push_segs = [
+                seg
+                for seg in _parse_shell_commands(cleaned)
+                if not ((sub := _git_subcommand_index(seg)) is not None and sub[0] == "push")
+            ]
+            hook_cmd = " ; ".join(shlex.join(seg) for seg in non_push_segs) if non_push_segs else None
+        if hook_cmd is not None:
+            ok_hook, hook_note = (
+                _run_before_bash_hook(hook_cmd, run_cwd, root=root)
+                if worktree.strip()
+                else _run_before_bash_hook(hook_cmd, run_cwd)
+            )
+            if not ok_hook:
+                return _prepend_context_for(hook_note, root, worktree)
+            if hook_note:
+                pre_notes.append(hook_note)
+    elif repo == "mcp-bridge" and _shell_invokes_git_commit(cleaned):
+        check = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
+            cwd=MCP_DIR,
+            capture_output=True,
+            text=True,
+            shell=False,
         )
-        if not ok_hook:
-            return _prepend_context_for(hook_note, root, worktree)
-        if hook_note:
-            pre_notes.append(hook_note)
+        if check.returncode != 0:
+            return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
+        ok_tests, test_err = _run_mcp_bridge_tests()
+        if not ok_tests:
+            return test_err
 
+    ui_snapshot_before = _snapshot_ui_files(root) if repo == "party-quest" else None
     _prune_shell_jobs()
     env, secrets = _shell_env()
     if _sandbox_enabled():
@@ -2153,7 +2335,17 @@ def shell(
         return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
     job_id = uuid.uuid4().hex[:10]
-    job = _ShellJob(job_id, cleaned, run_cwd, repo, root, worktree, proc, secrets)
+    job = _ShellJob(
+        job_id,
+        cleaned,
+        run_cwd,
+        repo,
+        root,
+        worktree,
+        proc,
+        secrets,
+        ui_snapshot_before=ui_snapshot_before,
+    )
     with _SHELL_JOBS_LOCK:
         _SHELL_JOBS[job_id] = job
 
@@ -2389,6 +2581,73 @@ def create_pr(
 
 
 @mcp.tool()
+def update_pr(
+    number: int,
+    title: str = "",
+    body: str | None = None,
+    base: str = "",
+    draft: bool | None = None,
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    worktree: str = "",
+) -> str:
+    """Update an existing GitHub PR's title, body, base branch, or draft status via the GitHub API."""
+    if number <= 0:
+        raise ValueError("number must be > 0")
+    root = _resolve_git_root(repo, worktree=worktree)
+    patch_payload: dict[str, object] = {}
+    if title.strip():
+        patch_payload["title"] = title
+    if body is not None:
+        patch_payload["body"] = body
+    if base.strip():
+        patch_payload["base"] = _validate_ref(base, "base branch")
+    if not patch_payload and draft is None:
+        raise ValueError("Provide at least one of title, body, base, or draft to update")
+
+    pr_dict: dict = {}
+    if patch_payload:
+        ok, data = _github_api_request(root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30)
+        if not ok:
+            out = str(data)
+            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        if isinstance(data, dict):
+            pr_dict = data
+
+    if draft is not None:
+        if not pr_dict:
+            ok_get, get_data = _github_api_get(root, f"pulls/{number}")
+            if not ok_get:
+                out = str(get_data)
+                return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+            if isinstance(get_data, dict):
+                pr_dict = get_data
+        current_draft = pr_dict.get("draft")
+        node_id = (pr_dict.get("node_id") or "").strip()
+        if current_draft is not draft:
+            if not node_id:
+                out = f"exit_code=1\nPR #{number} response missing node_id for draft status update."
+                return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+            if draft:
+                mutation = (
+                    "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+                    "{ pullRequest { isDraft url } } }"
+                )
+            else:
+                mutation = (
+                    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+                    "{ pullRequest { isDraft url } } }"
+                )
+            ok_gql, gql_data = _github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
+            if not ok_gql:
+                out = str(gql_data)
+                return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+
+    url = (pr_dict.get("html_url") or "").strip()
+    out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
+    return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+
+
+@mcp.tool()
 def view_prs(
     number: int = 0,
     state: Literal["open", "closed", "all"] = "open",
@@ -2540,6 +2799,10 @@ def review(
         if prev:
             cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
         ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
+        if not ctx_out.startswith("exit_code=0\n"):
+            return _prepend_context_for(
+                f"Refused: review-context.sh failed:\n{ctx_out}", active_root, worktree
+            )
         reviewer_md_path = active_root / ".agents/agents/reviewer.md"
         reviewer_md = (
             _strip_frontmatter_tools(
