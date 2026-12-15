@@ -1909,5 +1909,156 @@ class AuditFixesTests(unittest.TestCase):
             log_mock2.assert_called_once_with("edit", str(ui_file), root=root)
 
 
+class AuditPass3Tests(unittest.TestCase):
+    def test_shell_parser_backticks_and_heredocs(self):
+        self.assertIsNotNone(pqm._shell_invokes_blocked_review("echo `agy`"))
+        self.assertIsNotNone(pqm._shell_invokes_blocked_review('echo "it\'s" && echo `agy`'))
+        self.assertTrue(pqm._shell_invokes_git_commit("echo `git commit -m x`"))
+        targets = pqm._shell_parser_git_push_targets("echo `git push origin main`", Path("."), lambda _: "feat")
+        self.assertEqual(targets, ["main"])
+
+        heredoc_cmd = "cat <<'EOF'\nagy\ngit commit -m fake\nit's fine\nEOF\necho ok"
+        self.assertIsNone(pqm._shell_invokes_blocked_review(heredoc_cmd))
+        self.assertFalse(pqm._shell_invokes_git_commit(heredoc_cmd))
+
+    def test_shell_git_push_tracks_cd_subshell_and_git_c(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = (root / ".claude/worktrees/feat-x").resolve()
+            wt.mkdir(parents=True)
+            (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-x\n", encoding="utf-8")
+
+            def fake_branch(p: Path) -> str:
+                r = p.resolve()
+                if r == wt:
+                    return "feat-x"
+                if r == root:
+                    return "main"
+                raise ValueError(f"unexpected dir {r}")
+
+            self.assertEqual(pqm._shell_parser_git_push_targets("cd ../../.. && git push", wt, fake_branch), ["main"])
+            self.assertEqual(
+                pqm._shell_parser_git_push_targets("(cd ../../.. && echo ok) && git push", wt, fake_branch),
+                ["feat-x"],
+            )
+            self.assertEqual(
+                pqm._shell_parser_git_push_targets("git -C .claude/worktrees/feat-x push", root, fake_branch),
+                ["feat-x"],
+            )
+
+    def test_drop_stale_review_records_prunes_old_closed_pr_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            root = tmp_path / "repo"
+            reviewed = tmp_path / "reviewed"
+            (root / ".agents/hooks").mkdir(parents=True)
+            (root / ".agents/hooks/config.py").write_text(
+                f"REVIEWED_DIR = {str(reviewed)!r}\nREPORT_SUFFIX = '.md'\nHASH_SUFFIX = '.hash'\n",
+                encoding="utf-8",
+            )
+            reviewed.mkdir(parents=True)
+            old_sha = "a" * 40
+            new_sha = "b" * 40
+            for sha in (old_sha, new_sha):
+                (reviewed / sha).write_text("feat-x main\n", encoding="utf-8")
+                (reviewed / f"{sha}.md").write_text("report\n", encoding="utf-8")
+                (reviewed / f"{sha}.hash").write_text("deadbeef\n", encoding="utf-8")
+
+            # Set old_sha mtime before ClosedEvent, new_sha after
+            os.utime(reviewed / old_sha, (1_700_000_000, 1_700_000_000))
+            os.utime(reviewed / new_sha, (1_800_000_000, 1_800_000_000))
+
+            gql_resp = {
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "nodes": [
+                                {"timelineItems": {"nodes": [{"createdAt": "2025-01-01T00:00:00Z"}]}}
+                            ]
+                        }
+                    }
+                }
+            }
+            with (
+                mock.patch.object(pqm, "_github_repo_slug", return_value="owner/repo"),
+                mock.patch.object(pqm, "_github_graphql_request", return_value=(True, gql_resp)) as gql_mock,
+            ):
+                pqm._drop_stale_review_records(root, "feat-x")
+
+            gql_mock.assert_called_once()
+            self.assertFalse((reviewed / old_sha).exists())
+            self.assertFalse((reviewed / f"{old_sha}.md").exists())
+            self.assertFalse((reviewed / f"{old_sha}.hash").exists())
+            self.assertTrue((reviewed / new_sha).exists())
+            self.assertTrue((reviewed / f"{new_sha}.md").exists())
+
+    def test_worktree_use_runs_worktree_include_and_resolves_subdirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt_dir = root / ".claude/worktrees"
+            wt = (wt_dir / "feat-x").resolve()
+            sub = wt / "game"
+            (wt / ".agents/bin").mkdir(parents=True)
+            sub.mkdir(parents=True)
+            (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-x\n", encoding="utf-8")
+            (wt / ".agents/bin/worktree.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
+                mock.patch.object(pqm, "_set_active_repo_root"),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\n") as run_mock,
+            ):
+                out = pqm.worktree(action="use", branch="feat-x")
+                self.assertEqual(out, f"ACTIVE_ROOT={wt}")
+                run_mock.assert_called_once_with(["./.agents/bin/worktree.sh", "include"], cwd=wt, timeout=30)
+
+                self.assertEqual(pqm._resolve_party_quest_root(str(sub)), wt)
+                with self.assertRaises(ValueError):
+                    pqm._resolve_party_quest_root(str(wt_dir))
+
+    def test_update_pr_ready_checks_ui_shots_on_head_branch_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt_dir = root / ".claude/worktrees"
+            wt = (wt_dir / "feat-ui").resolve()
+            wt.mkdir(parents=True)
+            (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-ui\n", encoding="utf-8")
+            pr_obj = {
+                "number": 7,
+                "draft": True,
+                "node_id": "PR_123",
+                "html_url": "https://github.com/o/r/pull/7",
+                "head": {"ref": "feat-ui"},
+                "base": {"ref": "main"},
+            }
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **kw: s),
+                mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_obj)),
+                mock.patch.object(pqm, "_github_graphql_request", return_value=(True, {})),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")) as ui_mock,
+            ):
+                out = pqm.update_pr(number=7, draft=False)
+            self.assertIn("Updated PR #7", out)
+            ui_mock.assert_called_once_with(root=wt)
+
+    def test_prepend_context_for_uses_effective_root_on_cross_worktree_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = (root / ".claude/worktrees/feat-x").resolve()
+            wt.mkdir(parents=True)
+            with (
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "_load_matching_conditional_rules", return_value=""),
+                mock.patch.object(pqm, "_maybe_prepend_context", return_value="ok") as ctx_mock,
+            ):
+                pqm._prepend_context_for("body", wt, "", touched_path=wt / "README.md")
+            ctx_mock.assert_called_once_with("body", root=wt)
+
+
 if __name__ == "__main__":
     unittest.main()

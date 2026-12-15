@@ -5,6 +5,7 @@ import atexit
 import base64
 import concurrent.futures
 import contextlib
+import datetime
 import fcntl
 import functools
 import hashlib
@@ -602,7 +603,7 @@ def _prepend_context_for(
         cond = _load_matching_conditional_rules(touched_path, root)
         if cond:
             out = cond + out
-    if worktree.strip():
+    if worktree.strip() or root != _active_repo_root():
         return _maybe_prepend_context(out, root=root)
     return _maybe_prepend_context(out)
 
@@ -871,6 +872,78 @@ def _open_pr_base_api(cwd: Path, branch: str) -> str | None:
         if base_ref:
             return base_ref
     return "main"
+
+
+_LAST_PR_CLOSES_QUERY = """query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(headRefName: $branch, first: 100) {
+      nodes { timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
+        nodes { ... on ClosedEvent { createdAt } } } }
+    }
+  }
+}"""
+
+
+def _drop_stale_review_records(root: Path, branch: str) -> None:
+    """Prune review records for `branch` written before its last closed PR via GraphQL.
+
+    before-bash.py's own drop_stale_records() calls `gh api graphql`, which fails
+    silently in sandboxed MCP subprocesses due to macOS Keychain TLS errors.
+    """
+    if not branch or not (root / ".agents/hooks/config.py").is_file():
+        return
+    try:
+        cfg = _load_hooks_config(root)
+    except (RuntimeError, OSError):
+        return
+    reviewed_dir = Path(cfg.REVIEWED_DIR)
+    if not reviewed_dir.is_dir():
+        return
+    matching_shas: list[str] = []
+    for entry in reviewed_dir.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{40}", entry.name) or not entry.is_file():
+            continue
+        try:
+            parts = entry.read_text(encoding="utf-8", errors="replace").split()
+        except OSError:
+            continue
+        if parts and parts[0] == branch:
+            matching_shas.append(entry.name)
+    if not matching_shas:
+        return
+    slug = _github_repo_slug(root)
+    if not slug or "/" not in slug:
+        return
+    owner, name = slug.split("/", 1)
+    ok, data = _github_graphql_request(
+        root,
+        _LAST_PR_CLOSES_QUERY,
+        variables={"owner": owner, "name": name, "branch": branch},
+        timeout=15,
+    )
+    if not ok or not isinstance(data, dict):
+        return
+    try:
+        prs = data["data"]["repository"]["pullRequests"]["nodes"]
+        closed_ts = [
+            datetime.datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp()
+            for pr in prs
+            for event in pr["timelineItems"]["nodes"]
+            if isinstance(event, dict) and isinstance(event.get("createdAt"), str)
+        ]
+    except (KeyError, TypeError, ValueError):
+        return
+    if not closed_ts:
+        return
+    latest_close = max(closed_ts)
+    for sha in matching_shas:
+        base_path = reviewed_dir / sha
+        try:
+            if base_path.stat().st_mtime < latest_close:
+                for suffix in ("", cfg.REPORT_SUFFIX, cfg.HASH_SUFFIX):
+                    (reviewed_dir / (sha + suffix)).unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def _create_github_pr_api(
@@ -1237,10 +1310,14 @@ def _resolve_party_quest_root(worktree: str = "") -> Path:
     raw_path = Path(cleaned).expanduser()
     if raw_path.is_absolute():
         resolved = raw_path.resolve()
-        if resolved.is_dir() and (resolved == REPO_ROOT or resolved.is_relative_to(WORKTREES_DIR)):
+        if resolved == REPO_ROOT and resolved.is_dir():
             return resolved
+        if resolved.is_relative_to(WORKTREES_DIR) and resolved.is_dir():
+            owning = _owning_party_quest_root(resolved)
+            if owning is not None and owning != REPO_ROOT:
+                return owning
         raise ValueError(
-            f"Worktree path must be REPO_ROOT or an existing directory inside .claude/worktrees: {worktree}"
+            f"Worktree path must be REPO_ROOT or inside an existing worktree under .claude/worktrees: {worktree}"
         )
     if cleaned == "main":
         return REPO_ROOT
@@ -1751,6 +1828,11 @@ def worktree(
         if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
             raise ValueError(f"Worktree not found: {wt_path}")
         _set_active_repo_root(wt_path)
+        wt_script = wt_path / ".agents/bin/worktree.sh"
+        if wt_script.is_file():
+            inc_out = _run(["./.agents/bin/worktree.sh", "include"], cwd=wt_path, timeout=30)
+            if not inc_out.startswith("exit_code=0\n"):
+                return f"ACTIVE_ROOT={wt_path}\nWARNING: worktree.sh include failed:\n{inc_out}"
         return f"ACTIVE_ROOT={wt_path}"
 
     if action == "done":
@@ -1929,7 +2011,7 @@ def shell(
             return _prepend_context_for(
                 f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch.", root, worktree
             )
-        push_targets = _shell_git_push_targets(cleaned, root)
+        push_targets = _shell_git_push_targets(cleaned, run_cwd)
         all_push_resolved = False
         if push_targets is not None:
             all_push_resolved = True
@@ -1942,6 +2024,7 @@ def shell(
                 if pr_base is None:
                     all_push_resolved = False
                 elif pr_base:
+                    _drop_stale_review_records(root, target_branch)
                     cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
                     ok_pr_gate, pr_note = (
                         _run_before_bash_hook(cmd_str, root, root=root)
@@ -2270,6 +2353,7 @@ def git_push(
     pr_base = _open_pr_base_api(root, target_branch)
     hook_note = ""
     if pr_base:
+        _drop_stale_review_records(root, target_branch)
         cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
         ok_pr_gate, hook_note = (
             _run_before_bash_hook(cmd_str, root, root=root)
@@ -2307,6 +2391,7 @@ def create_pr(
     cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
     if draft:
         cmd.append("--draft")
+    _drop_stale_review_records(active_root, branch)
     ok_hook, hook_note = (
         _run_before_bash_hook(shlex.join(cmd), active_root, root=active_root)
         if worktree.strip()
@@ -2372,6 +2457,7 @@ def update_pr(
             if not head_ref or not effective_base:
                 out = f"Refused: PR #{number} response missing head/base ref for review gate."
                 return _prepend_context_for(out, root, worktree)
+            _drop_stale_review_records(root, head_ref)
             cmd_str = f"gh pr create --head {shlex.quote(head_ref)} --base {shlex.quote(effective_base)}"
             ok_hook, hook_note = (
                 _run_before_bash_hook(cmd_str, root, root=root)
@@ -2383,7 +2469,16 @@ def update_pr(
             if hook_note:
                 pre_notes.append(hook_note)
         if transitioning_ready:
-            ok_ui, ui_note = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+            ui_root = root
+            if not worktree.strip() and head_ref:
+                candidate_wt = (WORKTREES_DIR / head_ref).resolve()
+                if (
+                    candidate_wt.is_dir()
+                    and candidate_wt.is_relative_to(WORKTREES_DIR)
+                    and (candidate_wt / ".git").exists()
+                ):
+                    ui_root = candidate_wt
+            ok_ui, ui_note = _run_ui_shots_hook(root=ui_root) if (worktree.strip() or ui_root != root) else _run_ui_shots_hook()
             if not ok_ui:
                 return _prepend_context_for(ui_note, root, worktree)
             if ui_note:
