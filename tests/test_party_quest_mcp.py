@@ -1843,6 +1843,71 @@ class AuditFixesTests(unittest.TestCase):
                 pqm.stack_link(top_branch="refs/heads/feat-2")
             link_mock.assert_called_once_with(root, "feat-2")
 
+    def test_shell_ui_snapshot_ignores_clean_git_sync_but_logs_dirty_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_file = root / "game/client/ui/touch_joystick.gd"
+            ui_file.parent.mkdir(parents=True)
+            ui_file.write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+            ui_file.write_text("v2 from main\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-q", "-am", "main ui change"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "feat"], cwd=root, check=True)
+
+            # 1. Clean git rebase bringing in main's UI change must NOT log a UI edit.
+            snap_before = pqm._snapshot_ui_files(root)
+            proc = subprocess.Popen(
+                ["git", "rebase", "main"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            with mock.patch.object(pqm, "_log_turn_event") as log_mock:
+                job = pqm._ShellJob(
+                    job_id="j1",
+                    command="git rebase main",
+                    cwd=root,
+                    repo="party-quest",
+                    root=root,
+                    worktree="",
+                    proc=proc,
+                    secrets={},
+                    ui_snapshot_before=snap_before,
+                )
+                self.assertTrue(job.done_event.wait(timeout=10))
+            log_mock.assert_not_called()
+
+            # 2. A genuine working-tree edit via shell MUST still log a UI edit.
+            snap_before2 = pqm._snapshot_ui_files(root)
+            proc2 = subprocess.Popen(
+                ["/bin/sh", "-c", "echo 'local edit' >> game/client/ui/touch_joystick.gd"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            with mock.patch.object(pqm, "_log_turn_event") as log_mock2:
+                job2 = pqm._ShellJob(
+                    job_id="j2",
+                    command="echo 'local edit' >> game/client/ui/touch_joystick.gd",
+                    cwd=root,
+                    repo="party-quest",
+                    root=root,
+                    worktree="",
+                    proc=proc2,
+                    secrets={},
+                    ui_snapshot_before=snap_before2,
+                )
+                self.assertTrue(job2.done_event.wait(timeout=10))
+            log_mock2.assert_called_once_with("edit", str(ui_file), root=root)
+
 
 if __name__ == "__main__":
     unittest.main()

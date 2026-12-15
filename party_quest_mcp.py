@@ -1484,6 +1484,44 @@ def _snapshot_ui_files(root: Path) -> dict[str, tuple[int, int]]:
     return snap
 
 
+def _dirty_ui_files(root: Path) -> set[str] | None:
+    """Return paths under game/client/ui/ that are dirty in git status, or None if git fails.
+
+    Used to avoid logging clean git history operations (rebase, merge, checkout, pull, reset)
+    that update game/client/ui/ files on disk to match HEAD as shell-based UI edits.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "-z", "-uall", "--", "game/client/ui"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    dirty: set[str] = set()
+    entries = proc.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        rec = entries[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        status = rec[:2]
+        rel = rec[3:]
+        dirty.add(str(root / rel))
+        if status[0] in ("R", "C") or status[1] in ("R", "C"):
+            if i < len(entries):
+                old_rel = entries[i]
+                i += 1
+                if old_rel:
+                    dirty.add(str(root / old_rel))
+    return dirty
+
+
 class _ShellJob:
     """Background-capable shell command with non-blocking output capture."""
 
@@ -1552,6 +1590,10 @@ class _ShellJob:
                     {p for p, meta in after.items() if self._ui_snapshot_before.get(p) != meta}
                     | {p for p in self._ui_snapshot_before if p not in after}
                 )
+                if changed_ui:
+                    dirty_ui = _dirty_ui_files(self.root)
+                    if dirty_ui is not None:
+                        changed_ui = [p for p in changed_ui if p in dirty_ui]
                 for ui_path in changed_ui:
                     _log_turn_event("edit", ui_path, root=self.root)
             if (
