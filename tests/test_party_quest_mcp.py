@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -467,16 +469,35 @@ class ViewPrsTests(unittest.TestCase):
             "updated_at": "2026-12-12T12:00:00Z",
             "html_url": "https://example.com/pull/7",
         }
-        responses = [
-            (True, pr_obj),
-            (True, [{"filename": "relay/main.go", "status": "modified", "additions": 12, "deletions": 3}]),
-            (True, [{"user": {"login": "bob"}, "state": "APPROVED", "body": "LGTM", "submitted_at": "2026-12-12T11:00:00Z"}]),
-            (True, [{"user": {"login": "bob"}, "path": "relay/main.go", "line": 42, "body": "Nice catch", "created_at": "2026-12-12T10:30:00Z"}]),
-            (True, [{"user": {"login": "alice"}, "body": "Ready for review", "created_at": "2026-12-11T01:00:00Z"}]),
-            (True, {"check_runs": [{"name": "ci / tests", "status": "completed", "conclusion": "success", "output": {"title": "All 42 passed"}}]}),
-            (True, "diff --git a/relay/main.go b/relay/main.go\n+retry()\n"),
-        ]
-        with mock.patch.object(pqm, "_github_api_get", side_effect=responses) as api_mock:
+        def fake_get(_cwd, endpoint, *, params=None, accept="application/vnd.github+json", **_kwargs):
+            if endpoint == "pulls/7" and accept == "application/vnd.github.v3.diff":
+                return True, "diff --git a/relay/main.go b/relay/main.go\n+retry()\n"
+            table = {
+                "pulls/7": (True, pr_obj),
+                "pulls/7/files": (
+                    True,
+                    [{"filename": "relay/main.go", "status": "modified", "additions": 12, "deletions": 3}],
+                ),
+                "pulls/7/reviews": (
+                    True,
+                    [{"user": {"login": "bob"}, "state": "APPROVED", "body": "LGTM", "submitted_at": "2026-12-12T11:00:00Z"}],
+                ),
+                "pulls/7/comments": (
+                    True,
+                    [{"user": {"login": "bob"}, "path": "relay/main.go", "line": 42, "body": "Nice catch", "created_at": "2026-12-12T10:30:00Z"}],
+                ),
+                "issues/7/comments": (
+                    True,
+                    [{"user": {"login": "alice"}, "body": "Ready for review", "created_at": "2026-12-11T01:00:00Z"}],
+                ),
+                "commits/abcdef1234567890/check-runs": (
+                    True,
+                    {"check_runs": [{"name": "ci / tests", "status": "completed", "conclusion": "success", "output": {"title": "All 42 passed"}}]},
+                ),
+            }
+            return table[endpoint]
+
+        with mock.patch.object(pqm, "_github_api_get", side_effect=fake_get) as api_mock:
             out = pqm.view_prs(number=7, include_files=True, include_comments=True, include_diff=True)
         self.assertEqual(api_mock.call_count, 7)
         self.assertIn("PR #7: Fix relay reconnect", out)
@@ -1454,6 +1475,223 @@ class ParityFixesTests(unittest.TestCase):
                 out = pqm.worktree(action="use", branch="main")
             self.assertEqual(out, f"ACTIVE_ROOT={root}")
             set_root_mock.assert_called_once_with(root)
+
+
+class AuditFixesTests(unittest.TestCase):
+    def test_shell_parser_catches_backticks_env_s_and_bash_double_dash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            # Backtick command substitution
+            self.assertEqual(pqm._shell_git_push_targets("echo `git push origin main`", root), ["main"])
+            self.assertIsNotNone(pqm._shell_invokes_blocked_review("echo `agy review`"))
+            self.assertTrue(pqm._shell_invokes_git_commit("echo `git commit -m x`"))
+            # Single-quoted backticks should NOT be treated as command substitution
+            self.assertIsNone(pqm._shell_git_push_targets("echo '`git push origin main`'", root))
+
+            # env -S (separate and attached)
+            self.assertEqual(pqm._shell_git_push_targets('env -S "git push origin main"', root), ["main"])
+            self.assertIsNotNone(pqm._shell_invokes_blocked_review('env -S "agy run"'))
+            self.assertTrue(pqm._shell_invokes_git_commit('env -S"git commit -m x"'))
+
+            # bash/sh -c with -- or extra flags
+            self.assertEqual(pqm._shell_git_push_targets('bash -lc -- "git push origin main"', root), ["main"])
+            self.assertIsNotNone(pqm._shell_invokes_blocked_review('sh -c -x "agy run"'))
+            self.assertTrue(pqm._shell_invokes_git_commit('bash -o errexit -c -- "git commit -m ok"'))
+
+    def test_shell_git_commit_blocks_compound_non_git_commands_but_allows_git_add(self) -> None:
+        self.assertIsNotNone(
+            pqm._shell_git_commit_guard_error("sed -i '' 's/a/b/' game/client/ui/x.gd && git commit -m ui")
+        )
+        self.assertIsNone(pqm._shell_git_commit_guard_error("git add -A && git commit -m ok"))
+        self.assertIsNone(pqm._shell_git_commit_guard_error("git commit -m solo"))
+
+    def test_validate_ref_rejects_slashes_leading_dot_and_lock(self) -> None:
+        for bad in ("/tmp/evil", "feat/", "a//b", ".hidden", "feat.lock", "../escape", "-flag"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                pqm._validate_ref(bad, "branch name", disallow_main=True)
+        self.assertEqual(pqm._validate_ref("feat/sub-1_ok", "branch name", disallow_main=True), "feat/sub-1_ok")
+
+    def test_truncate_text_handles_small_max_chars(self) -> None:
+        s = "x" * 3000
+        out_1000 = pqm._truncate_text(s, 1000)
+        self.assertLessEqual(len(out_1000), 1000)
+        self.assertIn("...[truncated]...", out_1000)
+        self.assertEqual(len(pqm._truncate_text(s, 10)), 10)
+        self.assertEqual(pqm._truncate_text(s, 0), "")
+        self.assertEqual(pqm._truncate_text("short", 100), "short")
+
+    def test_staged_images_use_unique_hash_and_cleanup_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            img_dir = root / "staged_imgs"
+            a = root / "dir_a/contact_sheet.png"
+            b = root / "dir_b/contact_sheet.png"
+            a.parent.mkdir(parents=True)
+            b.parent.mkdir(parents=True)
+            a.write_bytes(b"\x89PNG\r\n\x1a\naaa")
+            b.write_bytes(b"\x89PNG\r\n\x1a\nbbb")
+
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_log_turn_event"),
+                mock.patch.object(pqm, "STAGED_IMAGES_DIR", img_dir),
+            ):
+                res_a = pqm.read_file("dir_a/contact_sheet.png")
+                res_b = pqm.read_file("dir_b/contact_sheet.png")
+
+            line_a = [ln for ln in res_a[0].text.splitlines() if ln.startswith("STAGED_IMAGE=")][0]
+            line_b = [ln for ln in res_b[0].text.splitlines() if ln.startswith("STAGED_IMAGE=")][0]
+            path_a = Path(line_a.split("=", 1)[1])
+            path_b = Path(line_b.split("=", 1)[1])
+            self.assertNotEqual(path_a, path_b)
+            self.assertEqual(path_a.read_bytes(), b"\x89PNG\r\n\x1a\naaa")
+            self.assertEqual(path_b.read_bytes(), b"\x89PNG\r\n\x1a\nbbb")
+
+            # Make path_a stale and verify cleanup removes only path_a
+            old_ts = time.time() - 7200
+            os.utime(path_a, (old_ts, old_ts))
+            removed = pqm._cleanup_stale_staged_images(img_dir, ttl_seconds=3600)
+            self.assertEqual(removed, 1)
+            self.assertFalse(path_a.exists())
+            self.assertTrue(path_b.exists())
+
+    def test_stage_paths_default_blocks_untracked_secret_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            fake_status = subprocess.CompletedProcess(
+                args=["git", "status", "--porcelain", "-uall", "-z"],
+                returncode=0,
+                stdout="?? .env.local\0",
+                stderr="",
+            )
+            with mock.patch.object(subprocess, "run", return_value=fake_status):
+                with self.assertRaises(ValueError) as ctx:
+                    pqm._stage_paths(root, "party-quest", None)
+            self.assertIn("refusing git add -A", str(ctx.exception))
+
+    def test_run_mcp_bridge_tests_strips_and_scrubs_secrets(self) -> None:
+        captured_env: dict[str, str] = {}
+
+        def fake_run(_cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return subprocess.CompletedProcess(
+                args=_cmd,
+                returncode=1,
+                stdout="leaked token ghp_supersecret123",
+                stderr="",
+            )
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_supersecret123"}, clear=False),
+            mock.patch.object(pqm, "_load_mcp_env", return_value={}),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            ok, err = pqm._run_mcp_bridge_tests()
+        self.assertFalse(ok)
+        self.assertNotIn("GH_TOKEN", captured_env)
+        self.assertNotIn("ghp_supersecret123", err)
+        self.assertIn("[REDACTED]", err)
+
+    def test_sandbox_profile_denies_repo_env_and_worktree_list_reports_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with mock.patch.object(pqm, "REPO_ROOT", root):
+                profile = pqm._build_sandbox_profile(root, "party-quest")
+            self.assertIn(f'(deny file-read* (literal "{root / ".env"}"))', profile)
+            self.assertIn(f'(deny file-read* (literal "{root / "build.env"}"))', profile)
+
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\n"),
+            ):
+                out = pqm.worktree(action="list")
+            self.assertIn("SANDBOX=disabled", out)
+
+    def test_shell_job_kill_keeps_job_if_not_done_and_cleanup_kills_active(self) -> None:
+        class _StubJob:
+            def __init__(self) -> None:
+                self.done_event = threading.Event()
+                self.killed = False
+                self.kill_calls = 0
+
+            def kill(self) -> None:
+                self.kill_calls += 1
+                self.killed = True
+                # Deliberately do NOT set done_event to simulate timeout
+
+        stub = _StubJob()
+        with pqm._SHELL_JOBS_LOCK:
+            pqm._SHELL_JOBS["stub_kill"] = stub
+        try:
+            with mock.patch.object(pqm, "_format_shell_result", return_value=("status=running\njob_id=stub_kill", False)):
+                out = pqm.shell_job("stub_kill", action="kill")
+            self.assertIn("status=running", out)
+            with pqm._SHELL_JOBS_LOCK:
+                self.assertIn("stub_kill", pqm._SHELL_JOBS)
+            pqm._cleanup_shell_jobs()
+            self.assertEqual(stub.kill_calls, 2)
+            with pqm._SHELL_JOBS_LOCK:
+                self.assertNotIn("stub_kill", pqm._SHELL_JOBS)
+        finally:
+            with pqm._SHELL_JOBS_LOCK:
+                pqm._SHELL_JOBS.pop("stub_kill", None)
+
+    def test_update_pr_reports_partial_mutation_when_graphql_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            pr_meta = {
+                "number": 9,
+                "draft": True,
+                "node_id": "PR_kwDO9",
+                "html_url": "https://example.com/pull/9",
+                "head": {"ref": "feat/x"},
+                "base": {"ref": "main"},
+            }
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_meta)),
+                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_github_api_request", return_value=(True, pr_meta)),
+                mock.patch.object(pqm, "_github_graphql_request", return_value=(False, "exit_code=1\nGraphQL boom")),
+            ):
+                out = pqm.update_pr(number=9, title="New Title", draft=False)
+            self.assertIn("was updated via REST PATCH, but the draft status toggle failed", out)
+            self.assertIn("GraphQL boom", out)
+
+    def test_github_repo_slug_handles_trailing_slash(self) -> None:
+        fake_proc = subprocess.CompletedProcess(
+            args=["git", "remote", "get-url", "origin"],
+            returncode=0,
+            stdout="https://github.com/owner/repo/\n",
+            stderr="",
+        )
+        with mock.patch.object(subprocess, "run", return_value=fake_proc):
+            self.assertEqual(pqm._github_repo_slug(Path(".")), "owner/repo")
+
+    def test_read_file_caps_oversized_single_line_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            f = root / "minified.js"
+            f.write_text("a" * 5000, encoding="utf-8")
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_log_turn_event"),
+                mock.patch.object(pqm, "MAX_READ_OUTPUT_CHARS", 500),
+            ):
+                out = pqm.read_file("minified.js")
+            self.assertLessEqual(len(out), 500)
+            self.assertIn("...[truncated]...", out)
 
 
 if __name__ == "__main__":

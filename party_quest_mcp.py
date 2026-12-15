@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Guardrailed local stdio MCP server for party-quest."""
 
+import atexit
 import base64
+import concurrent.futures
 import contextlib
 import fcntl
 import functools
@@ -29,6 +31,35 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp_types import ImageContent, TextContent
 
+from shell_parser import (
+    _extract_backtick_commands,
+    _extract_shell_c_script,
+    _git_subcommand_index,
+    _parse_shell_commands,
+    _shell_git_commit_guard_error,
+    _shell_git_push_guard_error,
+    _shell_git_push_has_bulk_flag,
+    _shell_git_push_targets as _shell_parser_git_push_targets,
+    _shell_invokes_blocked_review,
+    _shell_invokes_gh_pr_create,
+    _shell_invokes_git_commit,
+)
+from text_utils import (
+    _ANSI_RE,
+    MAX_PR_SECTION_CHARS,
+    _format_pr_detail,
+    _format_pr_list,
+    _match_rule_glob,
+    _parse_frontmatter,
+    _parse_rule_paths,
+    _rewrite_workflow_for_mcp,
+    _sbpl_escape,
+    _strip_ansi,
+    _strip_frontmatter_tools,
+    _truncate_text,
+    _validate_ref,
+)
+
 REPO_ROOT = Path(os.environ.get("REPO_ROOT", Path.home() / "Documents/party-quest")).resolve()
 MCP_DIR = Path(__file__).resolve().parent
 WORKTREES_DIR = (REPO_ROOT / ".claude/worktrees").resolve()
@@ -51,19 +82,14 @@ IMAGE_MIME_TYPES = {
 BINARY_IMAGE_SUFFIXES = set(IMAGE_MIME_TYPES)
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
 MAX_READ_BYTES = 2_000_000
+MAX_READ_OUTPUT_CHARS = 100_000
 MAX_IMAGE_BYTES = 10_000_000
 
 STATE_DIR_PREFIX = "party_quest_mcp_"
 STAGED_IMAGES_DIR = Path(tempfile.gettempdir()) / "party_quest_mcp_images"
+STAGED_IMAGE_TTL_SECONDS = 24 * 60 * 60
 PPID_STALE_TTL_SECONDS = 24 * 60 * 60
 NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
-
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
-
 
 SHELL_MAX_OUTPUT_CHARS = 30_000
 SHELL_MAX_WAIT_SECONDS = 60
@@ -95,6 +121,30 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644, dir_mode: int = 0o755) -> None:
+    """Write binary data atomically via a same-directory temp file + os.replace()."""
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_path.chmod(mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _pid_is_dead(pid: int) -> bool:
     if pid <= 0:
         return True
@@ -111,7 +161,7 @@ class SessionState:
     """Thread- and process-safe session state for active worktree and turn IDs."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._mem_active_root: Path | None = None
         self._mem_turn_ids: dict[str, str] = {}
         self._mem_context_digest: str | None = None
@@ -131,14 +181,16 @@ class SessionState:
     def active_worktree_file(self) -> Path:
         return self.state_dir() / "active_worktree"
 
+    def _turn_id_path_for_key(self, key: str) -> Path:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        return self.state_dir() / f"turn_id_{digest}"
+
     def _root_key(self, root: Path | None) -> str:
-        target = root.resolve() if root is not None else self.active_repo_root()
+        target = root.resolve() if root is not None else self._active_repo_root_unlocked()
         return str(target)
 
     def turn_id_file(self, root: Path | None = None) -> Path:
-        key = self._root_key(root)
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-        return self.state_dir() / f"turn_id_{digest}"
+        return self._turn_id_path_for_key(self._root_key(root))
 
     @contextlib.contextmanager
     def locked(self):
@@ -155,56 +207,6 @@ class SessionState:
                     yield
                 finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-    def active_repo_root(self) -> Path:
-        if self.use_in_memory():
-            with self._lock:
-                if self._mem_active_root and self._mem_active_root.is_dir():
-                    return self._mem_active_root
-                return REPO_ROOT
-        try:
-            wt_file = self.active_worktree_file()
-            if wt_file.is_file():
-                raw = wt_file.read_text(encoding="utf-8").strip()
-                if raw:
-                    saved = Path(raw).resolve()
-                    if saved.is_dir() and (saved == REPO_ROOT or saved.is_relative_to(WORKTREES_DIR)):
-                        return saved
-        except OSError:
-            pass
-        return REPO_ROOT
-
-    def set_active_repo_root(self, path: Path) -> None:
-        resolved = path.resolve()
-        if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
-            raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
-        with self.locked():
-            if self.use_in_memory():
-                self._mem_active_root = resolved
-                return
-            _atomic_write_text(self.active_worktree_file(), str(resolved))
-
-    def _get_turn_id_unlocked(self, root: Path | None = None) -> tuple[str, bool]:
-        key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
-        if self.use_in_memory():
-            existing = self._mem_turn_ids.get(key)
-            if existing:
-                return existing, False
-            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
-            self._mem_turn_ids[key] = new_id
-            return new_id, True
-        try:
-            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-            tid_file = self.state_dir() / f"turn_id_{digest}"
-            if tid_file.is_file():
-                saved = tid_file.read_text(encoding="utf-8").strip()
-                if saved:
-                    return saved, False
-            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
-            _atomic_write_text(tid_file, new_id)
-            return new_id, True
-        except OSError:
-            return "mcp-fallback", True
 
     def _active_repo_root_unlocked(self) -> Path:
         if self.use_in_memory():
@@ -223,18 +225,52 @@ class SessionState:
             pass
         return REPO_ROOT
 
+    def active_repo_root(self) -> Path:
+        with self._lock:
+            return self._active_repo_root_unlocked()
+
+    def set_active_repo_root(self, path: Path) -> None:
+        resolved = path.resolve()
+        if resolved != REPO_ROOT and not resolved.is_relative_to(WORKTREES_DIR):
+            raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
+        with self.locked():
+            if self.use_in_memory():
+                self._mem_active_root = resolved
+                return
+            _atomic_write_text(self.active_worktree_file(), str(resolved))
+
+    def _get_turn_id_unlocked(self, root: Path | None = None) -> tuple[str, bool]:
+        key = self._root_key(root)
+        if self.use_in_memory():
+            existing = self._mem_turn_ids.get(key)
+            if existing:
+                return existing, False
+            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
+            self._mem_turn_ids[key] = new_id
+            return new_id, True
+        try:
+            tid_file = self._turn_id_path_for_key(key)
+            if tid_file.is_file():
+                saved = tid_file.read_text(encoding="utf-8").strip()
+                if saved:
+                    return saved, False
+            new_id = f"mcp-{uuid.uuid4().hex[:12]}"
+            _atomic_write_text(tid_file, new_id)
+            return new_id, True
+        except OSError:
+            return "mcp-fallback", True
+
     def get_turn_id(self, root: Path | None = None) -> tuple[str, bool]:
         with self.locked():
             return self._get_turn_id_unlocked(root=root)
 
     def peek_turn_id(self, root: Path | None = None) -> str | None:
         with self.locked():
-            key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
+            key = self._root_key(root)
             if self.use_in_memory():
                 return self._mem_turn_ids.get(key)
             try:
-                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-                tid_file = self.state_dir() / f"turn_id_{digest}"
+                tid_file = self._turn_id_path_for_key(key)
                 if tid_file.is_file():
                     saved = tid_file.read_text(encoding="utf-8").strip()
                     return saved or None
@@ -244,13 +280,12 @@ class SessionState:
 
     def reset_turn_id(self, root: Path | None = None) -> None:
         with self.locked():
-            key = str(root.resolve()) if root is not None else str(self._active_repo_root_unlocked())
+            key = self._root_key(root)
             if self.use_in_memory():
                 self._mem_turn_ids.pop(key, None)
                 return
             try:
-                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-                (self.state_dir() / f"turn_id_{digest}").unlink(missing_ok=True)
+                self._turn_id_path_for_key(key).unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -407,77 +442,31 @@ def _cleanup_stale_state_dirs(
     return removed
 
 
-def _parse_frontmatter(text: str) -> dict[str, str]:
-    m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
-    if not m:
-        return {}
-    meta: dict[str, str] = {}
-    for line in m.group(1).splitlines():
-        km = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.+?)\s*$", line)
-        if km:
-            val = km.group(2).strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                val = val[1:-1]
-            meta[km.group(1)] = val
-    return meta
-
-
-def _parse_rule_paths(text: str) -> list[str]:
-    """Extract YAML `paths:` glob patterns from rule frontmatter."""
-    m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
-    if not m:
-        return []
-    paths: list[str] = []
-    in_paths = False
-    for line in m.group(1).splitlines():
-        if not in_paths:
-            pm = re.match(r"^\s*paths\s*:\s*(.*)\s*$", line)
-            if not pm:
+def _cleanup_stale_staged_images(
+    images_dir: Path | None = None,
+    *,
+    ttl_seconds: float = STAGED_IMAGE_TTL_SECONDS,
+) -> int:
+    """Remove stale staged image files from STAGED_IMAGES_DIR."""
+    target_dir = images_dir if images_dir is not None else STAGED_IMAGES_DIR
+    if not target_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_file() or entry.is_symlink():
                 continue
-            inline = pm.group(1).strip()
-            if inline.startswith("[") and inline.endswith("]"):
-                for item in inline[1:-1].split(","):
-                    cleaned = item.strip().strip("\"'")
-                    if cleaned:
-                        paths.append(cleaned)
-                break
-            in_paths = True
+            if (now - entry.stat().st_mtime) >= ttl_seconds:
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
             continue
-        item_match = re.match(r"^\s*-\s+(.+?)\s*$", line)
-        if item_match:
-            cleaned = item_match.group(1).strip().strip("\"'")
-            if cleaned:
-                paths.append(cleaned)
-        elif line.strip() and not line.lstrip().startswith("#"):
-            break
-    return paths
-
-
-def _match_rule_glob(rel_posix: str, pattern: str) -> bool:
-    """Match a repo-relative POSIX path against a rule glob supporting `**`, `*`, `?`."""
-    norm_path = re.sub(r"^(?:\./)+", "", rel_posix).lstrip("/")
-    norm_pat = re.sub(r"^(?:\./)+", "", pattern).lstrip("/")
-    regex_parts = ["^"]
-    i = 0
-    n = len(norm_pat)
-    while i < n:
-        if norm_pat[i : i + 3] == "**/":
-            regex_parts.append("(?:.*/)?")
-            i += 3
-        elif norm_pat[i : i + 2] == "**":
-            regex_parts.append(".*")
-            i += 2
-        elif norm_pat[i] == "*":
-            regex_parts.append("[^/]*")
-            i += 1
-        elif norm_pat[i] == "?":
-            regex_parts.append("[^/]")
-            i += 1
-        else:
-            regex_parts.append(re.escape(norm_pat[i]))
-            i += 1
-    regex_parts.append("$")
-    return re.match("".join(regex_parts), norm_path) is not None
+    return removed
 
 
 def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
@@ -512,40 +501,6 @@ def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
         + "\n\n".join(matched_sections)
         + "\n</party_quest_conditional_rules>\n\n"
     )
-
-
-def _rewrite_workflow_for_mcp(text: str) -> str:
-    """Replace Antigravity-specific review.py bullet in workflow.md with MCP review guidance."""
-    replacement = (
-        "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or touching "
-        "`.agents/`, `.claude/`, `.github/`, or `scripts/`), call `review(action='context', base=...)`, "
-        "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) with the full "
-        "context inlined, fix blocking findings, and record its report via "
-        "`review(action='record', report=..., base=...)` before opening or updating the PR. "
-        "Do NOT run `.agents/bin/review.py` or `agy`."
-    )
-
-    def _replace_bullet(match: re.Match[str]) -> str:
-        block = match.group(0)
-        return replacement if ".agents/bin/review.py" in block else block
-
-    return re.sub(
-        r"^- [^\n]*(?:\n  [^\n]*)*$",
-        _replace_bullet,
-        text,
-        flags=re.MULTILINE,
-    )
-
-
-def _strip_frontmatter_tools(text: str) -> str:
-    """Remove the `tools:` line from leading YAML frontmatter (subagents have no MCP/filesystem tools)."""
-    match = re.match(r"^(---\s*\n)(.*?)(\n---(?:\s*\n|$))", text, flags=re.DOTALL)
-    if not match:
-        return text
-    fm_lines = [
-        line for line in match.group(2).splitlines() if not re.match(r"^\s*tools\s*:", line)
-    ]
-    return match.group(1) + "\n".join(fm_lines) + match.group(3) + text[match.end() :]
 
 
 def _load_always_on_context(root: Path | None = None) -> str:
@@ -754,7 +709,7 @@ def _github_repo_slug(cwd: Path) -> str | None:
     if proc.returncode != 0:
         return None
     url = proc.stdout.strip()
-    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", url)
     return m.group(1) if m else None
 
 
@@ -1014,130 +969,6 @@ def _link_pr_stack_api(cwd: Path, top_branch: str) -> str:
     return f"exit_code=0\nLinked {label} with PRs {nums_str} (bottom to top)."
 
 
-def _truncate_text(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    head = max_chars // 2 - 1_000
-    tail = max_chars - head
-    return text[:head] + "\n...[truncated]...\n" + text[-tail:]
-
-
-def _format_pr_list(prs: list[dict], state: str) -> str:
-    if not prs:
-        return f"exit_code=0\nNo {state} pull requests found."
-    lines = ["exit_code=0"]
-    for pr in prs:
-        num = pr.get("number", "?")
-        pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
-        draft_tag = " [draft]" if pr.get("draft") else ""
-        title = pr.get("title", "")
-        head_ref = (pr.get("head") or {}).get("ref", "?")
-        base_ref = (pr.get("base") or {}).get("ref", "?")
-        author = (pr.get("user") or {}).get("login", "?")
-        updated = pr.get("updated_at", "")
-        url = pr.get("html_url", "")
-        lines.append(
-            f"#{num} ({pr_state}{draft_tag}) {title}\n"
-            f"  {head_ref} -> {base_ref} | by @{author} | updated {updated}\n"
-            f"  {url}"
-        )
-    return "\n".join(lines)
-
-
-def _format_pr_detail(
-    pr: dict,
-    *,
-    files: list[dict] | None = None,
-    reviews: list[dict] | None = None,
-    review_comments: list[dict] | None = None,
-    issue_comments: list[dict] | None = None,
-    check_runs: list[dict] | None = None,
-    diff: str | None = None,
-) -> str:
-    num = pr.get("number", "?")
-    pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
-    draft_tag = " [draft]" if pr.get("draft") else ""
-    head_ref = (pr.get("head") or {}).get("ref", "?")
-    head_sha = ((pr.get("head") or {}).get("sha") or "")[:12]
-    base_ref = (pr.get("base") or {}).get("ref", "?")
-    author = (pr.get("user") or {}).get("login", "?")
-    labels = ", ".join(lbl.get("name", "") for lbl in (pr.get("labels") or []) if lbl.get("name"))
-    parts = [
-        f"exit_code=0\n"
-        f"PR #{num}: {pr.get('title', '')}\n"
-        f"State: {pr_state}{draft_tag}\n"
-        f"Branches: {head_ref} ({head_sha}) -> {base_ref}\n"
-        f"Author: @{author}\n"
-        f"URL: {pr.get('html_url', '')}\n"
-        f"Created: {pr.get('created_at', '')} | Updated: {pr.get('updated_at', '')}\n"
-        f"Stats: +{pr.get('additions', 0)} / -{pr.get('deletions', 0)} across {pr.get('changed_files', 0)} file(s)"
-    ]
-    if labels:
-        parts[0] += f"\nLabels: {labels}"
-    if pr.get("mergeable_state"):
-        parts[0] += f"\nMergeable state: {pr.get('mergeable_state')}"
-    body = (pr.get("body") or "").strip()
-    parts.append(f"== Description ==\n{body or '(empty)'}")
-
-    if files is not None:
-        if files:
-            file_lines = [
-                f"- {f.get('filename', '?')} ({f.get('status', '?')}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})"
-                for f in files
-            ]
-            parts.append("== Changed Files ==\n" + "\n".join(file_lines))
-        else:
-            parts.append("== Changed Files ==\n(none)")
-
-    if reviews is not None or review_comments is not None or issue_comments is not None:
-        comment_blocks: list[str] = []
-        for rev in reviews or []:
-            r_user = (rev.get("user") or {}).get("login", "?")
-            r_state = rev.get("state", "?")
-            r_body = (rev.get("body") or "").strip()
-            r_time = rev.get("submitted_at", "")
-            if r_body or r_state != "COMMENTED":
-                line = f"[Review: {r_state}] @{r_user} ({r_time})"
-                if r_body:
-                    line += f"\n{r_body}"
-                comment_blocks.append(line)
-        for rc in review_comments or []:
-            c_user = (rc.get("user") or {}).get("login", "?")
-            c_path = rc.get("path", "?")
-            c_line = rc.get("line") or rc.get("original_line") or "?"
-            c_time = rc.get("created_at", "")
-            c_body = (rc.get("body") or "").strip()
-            comment_blocks.append(f"[Inline {c_path}:{c_line}] @{c_user} ({c_time})\n{c_body}")
-        for ic in issue_comments or []:
-            c_user = (ic.get("user") or {}).get("login", "?")
-            c_time = ic.get("created_at", "")
-            c_body = (ic.get("body") or "").strip()
-            comment_blocks.append(f"[Comment] @{c_user} ({c_time})\n{c_body}")
-        parts.append("== Reviews & Comments ==\n" + ("\n\n".join(comment_blocks) if comment_blocks else "(none)"))
-
-    if check_runs is not None:
-        if check_runs:
-            chk_lines: list[str] = []
-            for cr in check_runs:
-                if not isinstance(cr, dict):
-                    continue
-                c_name = cr.get("name", "?")
-                c_status = cr.get("status", "?")
-                c_concl = cr.get("conclusion") or ""
-                c_state = f"{c_status}/{c_concl}" if c_concl else c_status
-                c_title = ((cr.get("output") or {}).get("title") or "").strip()
-                suffix = f" — {c_title}" if c_title else ""
-                chk_lines.append(f"- {c_name}: {c_state}{suffix}")
-            parts.append("== CI Checks ==\n" + ("\n".join(chk_lines) if chk_lines else "(none)"))
-        else:
-            parts.append("== CI Checks ==\n(none)")
-
-    if diff is not None:
-        parts.append(f"== Diff ==\n{_truncate_text(diff.strip(), 25_000)}")
-
-    return "\n\n".join(parts)
-
-
 def _run(
     cmd: list[str],
     cwd: Path | None = None,
@@ -1170,16 +1001,13 @@ def _run(
         except OSError:
             proc.kill()
         stdout, stderr = proc.communicate()
-        partial = _scrub(((stdout or "") + ("\n" + stderr if stderr else "")).strip(), secrets)
+        partial = _scrub(_strip_ansi(((stdout or "") + ("\n" + stderr if stderr else "")).strip()), secrets)
         msg = f"exit_code=124\nCommand timed out after {timeout}s: {' '.join(cmd)}"
         if partial:
             msg += f"\n{partial[-4000:]}"
         return _scrub(msg, secrets)
     out = _scrub(_strip_ansi(((stdout or "") + ("\n" + stderr if stderr else "")).strip()), secrets)
-    if len(out) > max_chars:
-        head = max_chars // 2 - 1_000
-        tail = max_chars - head
-        out = out[:head] + "\n...[truncated]...\n" + out[-tail:]
+    out = _truncate_text(out, max_chars)
     return f"exit_code={proc.returncode}\n{out}"
 
 
@@ -1379,20 +1207,6 @@ def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
     return True, ""
 
 
-def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False) -> str:
-    cleaned = value.strip()
-    if (
-        not cleaned
-        or cleaned.startswith("-")
-        or not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned)
-        or ".." in cleaned
-    ):
-        raise ValueError(f"Invalid {label}: {value}")
-    if disallow_main and cleaned in {"main", "master", "HEAD"}:
-        raise ValueError(f"Invalid {label}: {value}")
-    return cleaned
-
-
 def _current_branch(cwd: Path) -> str:
     try:
         return subprocess.check_output(
@@ -1535,21 +1349,18 @@ def _shell_env() -> tuple[dict[str, str], dict[str, str]]:
     return env, secrets
 
 
-def _sbpl_escape(path_str: str) -> str:
-    return path_str.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"]) -> str:
     """Build a macOS Seatbelt (sandbox-exec) profile for `shell`.
 
     Allows normal tool execution while blocking:
     - Outbound non-localhost network access (prevents data exfiltration)
     - File writes outside the active repo/worktree, git metadata, /tmp, /dev, and tool caches
-    - File reads of sensitive credential directories and mcp-bridge/.env
+    - File reads of sensitive credential directories, mcp-bridge/.env, and repo .env/build.env files
     """
     home = Path.home().resolve()
+    resolved_root = root.resolve()
     write_paths: list[Path] = [
-        root.resolve(),
+        resolved_root,
         Path("/dev"),
         Path("/tmp"),
         Path("/private/tmp"),
@@ -1560,7 +1371,7 @@ def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"
         home / ".cache",
         home / ".local/state/party-quest",
     ]
-    if repo == "party-quest" and root.resolve() != REPO_ROOT:
+    if repo == "party-quest" and resolved_root != REPO_ROOT:
         write_paths.append((REPO_ROOT / ".git").resolve())
 
     # Deduplicate while preserving order
@@ -1580,10 +1391,21 @@ def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"
         home / ".config/gh",
         home / "Library/Keychains",
     ]
-    deny_read_literals = [
+    deny_read_literals_raw = [
         home / ".netrc",
         (MCP_DIR / ".env").resolve(),
+        (resolved_root / ".env").resolve(),
+        (resolved_root / "build.env").resolve(),
+        (REPO_ROOT / ".env").resolve(),
+        (REPO_ROOT / "build.env").resolve(),
     ]
+    deny_seen: set[str] = set()
+    deny_read_literals: list[str] = []
+    for dl in deny_read_literals_raw:
+        s = str(dl)
+        if s not in deny_seen:
+            deny_seen.add(s)
+            deny_read_literals.append(s)
 
     lines = [
         "(version 1)",
@@ -1597,8 +1419,8 @@ def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"
     for dp in deny_read_subpaths:
         lines.append(f'(deny file-read* (subpath "{_sbpl_escape(str(dp))}"))')
     for dl in deny_read_literals:
-        lines.append(f'(deny file-read* (literal "{_sbpl_escape(str(dl))}"))')
-        lines.append(f'(deny file-write* (literal "{_sbpl_escape(str(dl))}"))')
+        lines.append(f'(deny file-read* (literal "{_sbpl_escape(dl)}"))')
+        lines.append(f'(deny file-write* (literal "{_sbpl_escape(dl)}"))')
     return "\n".join(lines) + "\n"
 
 
@@ -1625,271 +1447,9 @@ def _sandbox_enabled() -> bool:
     return _SANDBOX_AVAILABLE
 
 
-def _parse_shell_commands(command: str, *, _depth: int = 0) -> list[list[str]]:
-    """Split a bash command string into argv-like segments across control operators, subshells, and newlines."""
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
-        lexer.whitespace_split = True
-        lexer.whitespace = lexer.whitespace.replace("\n", "")
-        tokens = list(lexer)
-    except ValueError:
-        tokens = [
-            t
-            for seg in re.split(r"(?:&&|\|\||[;&|()\n])", command)
-            for t in (seg.split() + [";"])
-        ]
-
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok and set(tok) <= set(";&|()\n"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-
-    shell_keywords = {"{", "}", "!", "if", "then", "elif", "else", "do", "while", "until", "nohup", "builtin"}
-    sudo_flags_with_arg = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"}
-    cleaned: list[list[str]] = []
-    for seg in segments:
-        while seg and seg[-1] == "}":
-            seg = seg[:-1]
-        idx = 0
-        while idx < len(seg):
-            tok = seg[idx]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in shell_keywords:
-                idx += 1
-                continue
-            if tok == "time":
-                idx += 1
-                while idx < len(seg) and seg[idx] in {"-p", "--"}:
-                    was_end = seg[idx] == "--"
-                    idx += 1
-                    if was_end:
-                        break
-                continue
-            if tok == "exec":
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    flag = seg[idx]
-                    if flag == "--":
-                        idx += 1
-                        break
-                    idx += 2 if flag == "-a" else 1
-                continue
-            if tok == "sudo":
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    flag = seg[idx]
-                    if flag == "--":
-                        idx += 1
-                        break
-                    idx += 2 if flag in sudo_flags_with_arg else 1
-                continue
-            if tok == "command":
-                idx += 1
-                while idx < len(seg) and seg[idx] in {"-p", "-v", "-V", "--"}:
-                    was_end = seg[idx] == "--"
-                    idx += 1
-                    if was_end:
-                        break
-                continue
-            if tok == "env":
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    flag = seg[idx]
-                    if flag == "--":
-                        idx += 1
-                        break
-                    if flag in {"-u", "-C", "-S"}:
-                        idx += 2
-                    else:
-                        idx += 1
-                continue
-            break
-        if idx < len(seg):
-            rem = seg[idx:]
-            cleaned.append(rem)
-            if _depth < 4:
-                exe = Path(rem[0]).name
-                if exe in {"sh", "bash", "zsh", "dash"}:
-                    j = 1
-                    while j < len(rem):
-                        arg = rem[j]
-                        if arg == "--":
-                            break
-                        if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                            if j + 1 < len(rem):
-                                cleaned.extend(_parse_shell_commands(rem[j + 1], _depth=_depth + 1))
-                            break
-                        j += 1
-                elif exe == "eval" and len(rem) > 1:
-                    cleaned.extend(_parse_shell_commands(" ".join(rem[1:]), _depth=_depth + 1))
-    return cleaned
-
-
-def _shell_invokes_blocked_review(command: str) -> str | None:
-    """Return a block message if the shell command invokes review.py or agy."""
-    for seg in _parse_shell_commands(command):
-        exe = Path(seg[0]).name
-        is_runner = exe.startswith("python") or exe in {"uv", "pypy", "pypy3"}
-        invokes_review_script = exe == "review.py" or (
-            is_runner
-            and any(tok == "review.py" or tok.replace("\\", "/").endswith("/review.py") for tok in seg[1:])
-        )
-        if exe == "agy" or invokes_review_script:
-            return (
-                "Blocked: Do not invoke .agents/bin/review.py or agy in shell. "
-                "Use the MCP review workflow instead: call review(action='context', base=...), "
-                "delegate to an independent invoke_subagent (role 'Code Reviewer') with the full "
-                "context inlined, and record its report via review(action='record', report=..., base=...)."
-            )
-    return None
-
-
-def _git_subcommand_index(seg: list[str]) -> tuple[str, int] | None:
-    """If seg invokes git, return (subcommand, index_after_subcommand); otherwise None."""
-    if not seg or Path(seg[0]).name != "git":
-        return None
-    flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
-    i = 1
-    while i < len(seg):
-        tok = seg[i]
-        if tok in flags_with_arg:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        return tok, i + 1
-    return None
-
-
-def _shell_invokes_git_commit(command: str) -> bool:
-    """Return True if any command segment runs `git ... commit`."""
-    for seg in _parse_shell_commands(command):
-        sub = _git_subcommand_index(seg)
-        if sub is not None and sub[0] == "commit":
-            return True
-    return False
-
-
-def _shell_invokes_gh_pr_create(command: str) -> bool:
-    """Return True if any command segment runs `gh pr create`."""
-    for seg in _parse_shell_commands(command):
-        if Path(seg[0]).name != "gh":
-            continue
-        non_flags = [tok for tok in seg[1:] if not tok.startswith("-")]
-        if len(non_flags) >= 2 and non_flags[0] == "pr" and non_flags[1] == "create":
-            return True
-    return False
-
-
-def _shell_git_push_has_bulk_flag(command: str) -> str | None:
-    """Return the offending flag if any `git push` segment uses --all, --branches, or --mirror."""
-    for seg in _parse_shell_commands(command):
-        sub = _git_subcommand_index(seg)
-        if sub is None or sub[0] != "push":
-            continue
-        for arg in seg[sub[1] :]:
-            if arg == "--":
-                break
-            if arg in {"--all", "--branches", "--mirror"}:
-                return arg
-    return None
-
-
-def _shell_git_push_guard_error(command: str) -> str | None:
-    """Block compound commands, repo-retargeting flags, and --no-verify on `git push` in shell."""
-    segs = _parse_shell_commands(command)
-    push_segs = [(seg, sub) for seg in segs if (sub := _git_subcommand_index(seg)) is not None and sub[0] == "push"]
-    if not push_segs:
-        return None
-    if len(segs) > 1:
-        return (
-            "Refused: git push cannot be combined with other commands in shell. "
-            "Run git push as a standalone command or use git_push."
-        )
-    for seg, sub in push_segs:
-        pre_sub = seg[1 : sub[1] - 1]
-        for tok in pre_sub:
-            if (
-                tok in {"-C", "--git-dir", "--work-tree"}
-                or tok.startswith("-C")
-                or tok.startswith("--git-dir=")
-                or tok.startswith("--work-tree=")
-            ):
-                return (
-                    "Refused: git push with -C/--git-dir/--work-tree is blocked in shell. "
-                    "Use the worktree parameter or git_push."
-                )
-        for arg in seg[sub[1] :]:
-            if arg == "--":
-                break
-            if arg == "--no-verify":
-                return "Refused: git push --no-verify is blocked in shell."
-    return None
-
-
 def _shell_git_push_targets(command: str, root: Path) -> list[str] | None:
     """If any command segment runs `git ... push`, return target branch names (or None)."""
-    push_flags_with_arg = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
-    targets: list[str] = []
-    found_push = False
-    for seg in _parse_shell_commands(command):
-        sub = _git_subcommand_index(seg)
-        if sub is None or sub[0] != "push":
-            continue
-        found_push = True
-        i = sub[1]
-        pos_args: list[str] = []
-        after_dd = False
-        has_repo_flag = False
-        while i < len(seg):
-            arg = seg[i]
-            if not after_dd and arg == "--":
-                after_dd = True
-                i += 1
-                continue
-            if not after_dd and arg == "--repo":
-                has_repo_flag = True
-                i += 2
-                continue
-            if not after_dd and arg.startswith("--repo="):
-                has_repo_flag = True
-                i += 1
-                continue
-            if not after_dd and arg in push_flags_with_arg:
-                i += 2
-                continue
-            if not after_dd and arg.startswith("-"):
-                i += 1
-                continue
-            pos_args.append(arg)
-            i += 1
-        refspecs = pos_args if has_repo_flag else (pos_args[1:] if len(pos_args) >= 2 else [])
-        if not refspecs:
-            try:
-                targets.append(_current_branch(root))
-            except ValueError:
-                targets.append("HEAD")
-        else:
-            for spec in refspecs:
-                dst = spec.split(":", 1)[1] if ":" in spec else spec
-                dst = dst.lstrip("+")
-                if dst.startswith("refs/heads/"):
-                    dst = dst[len("refs/heads/") :]
-                if dst == "HEAD":
-                    try:
-                        dst = _current_branch(root)
-                    except ValueError:
-                        dst = "HEAD"
-                if dst:
-                    targets.append(dst)
-    return targets if found_push else None
+    return _shell_parser_git_push_targets(command, root, _current_branch)
 
 
 def _snapshot_ui_files(root: Path) -> dict[str, tuple[int, int]]:
@@ -1973,6 +1533,7 @@ class _ShellJob:
             with self._lock:
                 self.exit_code = rc
                 self.finished_at = time.time()
+            changed_ui: list[str] = []
             if self.repo == "party-quest" and self._ui_snapshot_before is not None:
                 after = _snapshot_ui_files(self.root)
                 changed_ui = sorted(
@@ -1990,7 +1551,8 @@ class _ShellJob:
                 self._ui_logged = True
                 _log_turn_event("shell", self.command, root=self.root)
             if rc == 0 and self.repo == "party-quest" and _shell_invokes_git_commit(self.command):
-                _reset_turn_id(root=self.root)
+                if not changed_ui:
+                    _reset_turn_id(root=self.root)
             self.done_event.set()
 
     def output(self) -> str:
@@ -2013,6 +1575,22 @@ class _ShellJob:
 
 _SHELL_JOBS: dict[str, _ShellJob] = {}
 _SHELL_JOBS_LOCK = threading.Lock()
+
+
+def _cleanup_shell_jobs() -> None:
+    """Kill any still-running background shell jobs when the MCP server shuts down."""
+    with _SHELL_JOBS_LOCK:
+        jobs = list(_SHELL_JOBS.values())
+        _SHELL_JOBS.clear()
+    for job in jobs:
+        if not job.done_event.is_set():
+            try:
+                job.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_cleanup_shell_jobs)
 
 
 def _prune_shell_jobs() -> None:
@@ -2081,11 +1659,13 @@ def worktree(
     """Manage party-quest git worktrees and roots: list, new, use, or done."""
     if action == "list":
         state_desc = "in-memory" if _use_in_memory_state() else str(_state_dir())
+        sandbox_desc = "enabled" if _sandbox_enabled() else "disabled"
         lines = [
             f"ACTIVE_ROOT={_active_repo_root()}",
             f"REPO_ROOT={REPO_ROOT}",
             f"MCP_FILE={Path(__file__).resolve()}",
             f"STATE_DIR={state_desc}",
+            f"SANDBOX={sandbox_desc}",
             f"PID={os.getpid()}",
             *(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS),
             _run(["git", "worktree", "list"], cwd=REPO_ROOT),
@@ -2154,10 +1734,9 @@ def read_file(
         encoded = base64.b64encode(raw_bytes).decode("ascii")
         staged_note = ""
         try:
-            STAGED_IMAGES_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-            staged_path = STAGED_IMAGES_DIR / p.name
-            staged_path.write_bytes(raw_bytes)
-            staged_path.chmod(0o644)
+            path_hash = hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:10]
+            staged_path = STAGED_IMAGES_DIR / f"{path_hash}_{p.name}"
+            _atomic_write_bytes(staged_path, raw_bytes, mode=0o644, dir_mode=0o755)
             staged_note = f"\nSTAGED_IMAGE={staged_path}"
         except OSError:
             pass
@@ -2196,6 +1775,7 @@ def read_file(
         end = min(total, max(start, end_line))
         numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
         out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
+        out = _truncate_text(out, MAX_READ_OUTPUT_CHARS)
     return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
 
 
@@ -2301,6 +1881,9 @@ def shell(
         push_guard_err = _shell_git_push_guard_error(cleaned)
         if push_guard_err:
             return _prepend_context_for(push_guard_err, root, worktree)
+        commit_guard_err = _shell_git_commit_guard_error(cleaned)
+        if commit_guard_err:
+            return _prepend_context_for(commit_guard_err, root, worktree)
         push_targets = _shell_git_push_targets(cleaned, root)
         all_push_resolved = False
         if push_targets is not None:
@@ -2346,15 +1929,9 @@ def shell(
             if hook_note:
                 pre_notes.append(hook_note)
     elif repo == "mcp-bridge" and _shell_invokes_git_commit(cleaned):
-        check = subprocess.run(
-            [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
-            cwd=MCP_DIR,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-        if check.returncode != 0:
-            return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
+        ok_compile, compile_err = _py_compile_mcp_bridge()
+        if not ok_compile:
+            return compile_err
         ok_tests, test_err = _run_mcp_bridge_tests()
         if not ok_tests:
             return test_err
@@ -2424,9 +2001,10 @@ def shell_job(
         raise ValueError(f"Unknown or expired shell job_id: {job_id}")
     if action == "kill":
         job.kill()
-        res, _ = _format_shell_result(job)
-        with _SHELL_JOBS_LOCK:
-            _SHELL_JOBS.pop(jid, None)
+        res, done = _format_shell_result(job)
+        if done:
+            with _SHELL_JOBS_LOCK:
+                _SHELL_JOBS.pop(jid, None)
         return res
     if action == "poll":
         wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
@@ -2446,6 +2024,33 @@ def _stage_paths(
     paths: list[str] | None,
 ) -> str:
     if not paths:
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain", "-uall", "-z"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            if st.returncode == 0 and st.stdout:
+                tokens = st.stdout.split("\0")
+                i = 0
+                while i < len(tokens):
+                    entry = tokens[i]
+                    i += 1
+                    if len(entry) < 4:
+                        continue
+                    code = entry[:2]
+                    rel_str = entry[3:]
+                    if code[0] in {"R", "C"} and i < len(tokens):
+                        # Next NUL-delimited entry is the original path of a rename/copy
+                        i += 1
+                    rel_path = Path(rel_str)
+                    reason = _check_blocked_path(rel_path, rel_path.suffix, for_write=True)
+                    if reason:
+                        raise ValueError(f"{reason} (refusing git add -A): {rel_str}")
+        except OSError:
+            pass
         return _run(["git", "add", "-A"], cwd=root)
     rels: list[str] = []
     for raw_path in paths:
@@ -2466,10 +2071,36 @@ def _stage_paths(
     return _run(["git", "add", "--", *rels], cwd=root)
 
 
+def _py_compile_mcp_bridge() -> tuple[bool, str]:
+    """Compile all top-level Python files in MCP_DIR using a temporary pycache directory."""
+    py_files = sorted(str(p) for p in MCP_DIR.glob("*.py") if p.is_file())
+    if not py_files:
+        return True, ""
+    env, secrets = _shell_env()
+    with tempfile.TemporaryDirectory(prefix="mcp_pyc_") as tmp_pycache:
+        env["PYTHONPYCACHEPREFIX"] = tmp_pycache
+        try:
+            check = subprocess.run(
+                [sys.executable, "-m", "py_compile", *py_files],
+                cwd=MCP_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+        except OSError as err:
+            return False, _scrub(f"Refused: failed to run py_compile: {err}", secrets)
+    if check.returncode != 0:
+        out = _scrub(f"{check.stdout}{check.stderr}".strip(), secrets)
+        return False, f"Refused: py_compile failed:\n{out}"
+    return True, ""
+
+
 def _run_mcp_bridge_tests() -> tuple[bool, str]:
     tests_dir = MCP_DIR / "tests"
     if not tests_dir.is_dir():
         return True, ""
+    env, secrets = _shell_env()
     has_pytest = importlib.util.find_spec("pytest") is not None
     cmd = (
         [sys.executable, "-m", "pytest", "-q"]
@@ -2480,6 +2111,7 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
         proc = subprocess.run(
             cmd,
             cwd=MCP_DIR,
+            env=env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -2488,9 +2120,9 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, "Refused: mcp-bridge tests timed out after 120s"
     except OSError as err:
-        return False, f"Refused: failed to run mcp-bridge tests: {err}"
+        return False, _scrub(f"Refused: failed to run mcp-bridge tests: {err}", secrets)
     if proc.returncode != 0:
-        out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
         return False, f"Refused: mcp-bridge tests failed:\n{out}"
     return True, ""
 
@@ -2505,15 +2137,9 @@ def git_commit(
     """Run repo checks/hooks, then stage (all or specified paths) and commit in party-quest or mcp-bridge."""
     root = _resolve_git_root(repo, worktree=worktree)
     if repo == "mcp-bridge":
-        check = subprocess.run(
-            [sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
-            cwd=MCP_DIR,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-        if check.returncode != 0:
-            return f"Refused: py_compile failed:\n{check.stdout}{check.stderr}".strip()
+        ok_compile, compile_err = _py_compile_mcp_bridge()
+        if not ok_compile:
+            return compile_err
         ok_tests, test_err = _run_mcp_bridge_tests()
         if not ok_tests:
             return test_err
@@ -2695,11 +2321,13 @@ def update_pr(
             if hook_note:
                 pre_notes.append(hook_note)
 
+    rest_patched = False
     if patch_payload:
         ok, data = _github_api_request(root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30)
         if not ok:
             out = str(data)
             return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        rest_patched = True
         if isinstance(data, dict):
             pr_dict = data
 
@@ -2715,7 +2343,13 @@ def update_pr(
         node_id = (pr_dict.get("node_id") or "").strip()
         if current_draft is not draft:
             if not node_id:
-                out = f"exit_code=1\nPR #{number} response missing node_id for draft status update."
+                prefix = (
+                    "Note: PR metadata (title/body/base) was updated via REST PATCH, "
+                    "but the draft status toggle failed.\n"
+                    if rest_patched
+                    else ""
+                )
+                out = f"{prefix}exit_code=1\nPR #{number} response missing node_id for draft status update."
                 return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
             if draft:
                 mutation = (
@@ -2729,7 +2363,13 @@ def update_pr(
                 )
             ok_gql, gql_data = _github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
             if not ok_gql:
-                out = str(gql_data)
+                prefix = (
+                    "Note: PR metadata (title/body/base) was updated via REST PATCH, "
+                    "but the draft status toggle failed.\n"
+                    if rest_patched
+                    else ""
+                )
+                out = f"{prefix}{gql_data}"
                 return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
     url = (pr_dict.get("html_url") or "").strip()
@@ -2788,9 +2428,35 @@ def view_prs(
         return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
     pr_dict = pr_data if isinstance(pr_data, dict) else {}
 
+    full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
+    fetch_specs: list[tuple[str, tuple, dict]] = []
+    if include_files:
+        fetch_specs.append(("files", (root, f"pulls/{number}/files"), {"params": {"per_page": 100}}))
+    if include_comments:
+        fetch_specs.append(("reviews", (root, f"pulls/{number}/reviews"), {"params": {"per_page": 100}}))
+        fetch_specs.append(("review_comments", (root, f"pulls/{number}/comments"), {"params": {"per_page": 100}}))
+        fetch_specs.append(("issue_comments", (root, f"issues/{number}/comments"), {"params": {"per_page": 100}}))
+    if full_head_sha:
+        fetch_specs.append(("check_runs", (root, f"commits/{full_head_sha}/check-runs"), {"params": {"per_page": 100}}))
+    if include_diff:
+        fetch_specs.append(("diff", (root, f"pulls/{number}"), {"accept": "application/vnd.github.v3.diff", "timeout": 30}))
+
+    fetched: dict[str, tuple[bool, object]] = {}
+    if len(fetch_specs) == 1:
+        key, args, kwargs = fetch_specs[0]
+        fetched[key] = _github_api_get(*args, **kwargs)
+    elif fetch_specs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_specs)) as pool:
+            futs = {
+                key: pool.submit(_github_api_get, *args, **kwargs)
+                for key, args, kwargs in fetch_specs
+            }
+            for key, fut in futs.items():
+                fetched[key] = fut.result()
+
     files: list[dict] | None = None
     if include_files:
-        ok_f, f_data = _github_api_get(root, f"pulls/{number}/files", params={"per_page": 100})
+        ok_f, f_data = fetched["files"]
         if not ok_f:
             out = str(f_data)
             return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
@@ -2800,38 +2466,24 @@ def view_prs(
     review_comments: list[dict] | None = None
     issue_comments: list[dict] | None = None
     if include_comments:
-        ok_r, r_data = _github_api_get(root, f"pulls/{number}/reviews", params={"per_page": 100})
-        if not ok_r:
-            out = str(r_data)
-            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
-        reviews = r_data if isinstance(r_data, list) else []
-
-        ok_rc, rc_data = _github_api_get(root, f"pulls/{number}/comments", params={"per_page": 100})
-        if not ok_rc:
-            out = str(rc_data)
-            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
-        review_comments = rc_data if isinstance(rc_data, list) else []
-
-        ok_ic, ic_data = _github_api_get(root, f"issues/{number}/comments", params={"per_page": 100})
-        if not ok_ic:
-            out = str(ic_data)
-            return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
-        issue_comments = ic_data if isinstance(ic_data, list) else []
+        for req_key in ("reviews", "review_comments", "issue_comments"):
+            ok_c, c_data = fetched[req_key]
+            if not ok_c:
+                out = str(c_data)
+                return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
+        reviews = fetched["reviews"][1] if isinstance(fetched["reviews"][1], list) else []
+        review_comments = fetched["review_comments"][1] if isinstance(fetched["review_comments"][1], list) else []
+        issue_comments = fetched["issue_comments"][1] if isinstance(fetched["issue_comments"][1], list) else []
 
     check_runs: list[dict] | None = None
-    full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
     if full_head_sha:
-        ok_chk, chk_data = _github_api_get(
-            root, f"commits/{full_head_sha}/check-runs", params={"per_page": 100}
-        )
+        ok_chk, chk_data = fetched["check_runs"]
         if ok_chk and isinstance(chk_data, dict) and isinstance(chk_data.get("check_runs"), list):
             check_runs = chk_data["check_runs"]
 
     diff: str | None = None
     if include_diff:
-        ok_d, d_data = _github_api_get(
-            root, f"pulls/{number}", accept="application/vnd.github.v3.diff", timeout=30
-        )
+        ok_d, d_data = fetched["diff"]
         if not ok_d:
             out = str(d_data)
             return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
@@ -2995,4 +2647,5 @@ def review(
 
 if __name__ == "__main__":
     _cleanup_stale_state_dirs()
+    _cleanup_stale_staged_images()
     mcp.run(transport="stdio")
