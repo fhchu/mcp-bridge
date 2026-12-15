@@ -234,9 +234,16 @@ class GitAndSubprocessTests(unittest.TestCase):
         run_mock.assert_not_called()
 
     def test_git_commit_aborts_when_git_add_fails(self) -> None:
+        clean_status = subprocess.CompletedProcess(
+            args=["git", "status", "--porcelain", "-uall", "-z"],
+            returncode=0,
+            stdout=" M README.md\0",
+            stderr="",
+        )
         with (
             mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
             mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(subprocess, "run", return_value=clean_status),
             mock.patch.object(pqm, "_run", return_value="exit_code=128\nfatal: index.lock") as run_mock,
         ):
             out = pqm.git_commit("msg", repo="party-quest")
@@ -1692,6 +1699,55 @@ class AuditFixesTests(unittest.TestCase):
                 out = pqm.read_file("minified.js")
             self.assertLessEqual(len(out), 500)
             self.assertIn("...[truncated]...", out)
+
+    def test_backtick_extraction_handles_double_quoted_apostrophe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cmd = 'echo "don\'t" && echo `git push origin main`'
+            self.assertEqual(pqm._shell_git_push_targets(cmd, root), ["main"])
+            cmd_in_double = 'echo "`git push origin main`"'
+            self.assertEqual(pqm._shell_git_push_targets(cmd_in_double, root), ["main"])
+            cmd_in_single = "echo '`git push origin main`'"
+            self.assertIsNone(pqm._shell_git_push_targets(cmd_in_single, root))
+
+    def test_shell_git_commit_blocks_repo_retargeting_flags(self) -> None:
+        for bad in (
+            "git -C /other/wt commit -m bypass",
+            "git -C/other/wt commit -m bypass",
+            "git --git-dir=/other/.git commit -m bypass",
+            "git --work-tree=/other commit -m bypass",
+        ):
+            err = pqm._shell_git_commit_guard_error(bad)
+            self.assertIsNotNone(err, msg=f"expected block for {bad!r}")
+            self.assertIn("-C/--git-dir/--work-tree is blocked", err)
+
+    def test_stage_paths_fails_closed_on_git_status_error_and_allows_deletions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            failed_status = subprocess.CompletedProcess(
+                args=["git", "status", "--porcelain", "-uall", "-z"],
+                returncode=128,
+                stdout="",
+                stderr="fatal: not a git repository",
+            )
+            with mock.patch.object(subprocess, "run", return_value=failed_status):
+                with self.assertRaises(ValueError) as ctx:
+                    pqm._stage_paths(root, "party-quest", None)
+            self.assertIn("git status failed before git add -A", str(ctx.exception))
+
+            deleted_secret = subprocess.CompletedProcess(
+                args=["git", "status", "--porcelain", "-uall", "-z"],
+                returncode=0,
+                stdout=" D .env.local\0",
+                stderr="",
+            )
+            with (
+                mock.patch.object(subprocess, "run", return_value=deleted_secret),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\n") as run_mock,
+            ):
+                out = pqm._stage_paths(root, "party-quest", None)
+            self.assertEqual(out, "exit_code=0\n")
+            run_mock.assert_called_once_with(["git", "add", "-A"], cwd=root)
 
 
 if __name__ == "__main__":

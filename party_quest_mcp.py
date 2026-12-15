@@ -2032,25 +2032,30 @@ def _stage_paths(
                 text=True,
                 shell=False,
             )
-            if st.returncode == 0 and st.stdout:
-                tokens = st.stdout.split("\0")
-                i = 0
-                while i < len(tokens):
-                    entry = tokens[i]
+        except OSError as err:
+            raise ValueError(f"Failed to inspect working tree before git add -A: {err}") from err
+        if st.returncode != 0:
+            err_detail = (st.stderr or st.stdout or "").strip()
+            raise ValueError(f"git status failed before git add -A (exit {st.returncode}): {err_detail}")
+        if st.stdout:
+            tokens = st.stdout.split("\0")
+            i = 0
+            while i < len(tokens):
+                entry = tokens[i]
+                i += 1
+                if len(entry) < 4:
+                    continue
+                code = entry[:2]
+                rel_str = entry[3:]
+                if code[0] in {"R", "C"} and i < len(tokens):
+                    # Next NUL-delimited entry is the original path of a rename/copy
                     i += 1
-                    if len(entry) < 4:
-                        continue
-                    code = entry[:2]
-                    rel_str = entry[3:]
-                    if code[0] in {"R", "C"} and i < len(tokens):
-                        # Next NUL-delimited entry is the original path of a rename/copy
-                        i += 1
-                    rel_path = Path(rel_str)
-                    reason = _check_blocked_path(rel_path, rel_path.suffix, for_write=True)
-                    if reason:
-                        raise ValueError(f"{reason} (refusing git add -A): {rel_str}")
-        except OSError:
-            pass
+                if code in {" D", "D "}:
+                    continue
+                rel_path = Path(rel_str)
+                reason = _check_blocked_path(rel_path, rel_path.suffix, for_write=True)
+                if reason:
+                    raise ValueError(f"{reason} (refusing git add -A): {rel_str}")
         return _run(["git", "add", "-A"], cwd=root)
     rels: list[str] = []
     for raw_path in paths:

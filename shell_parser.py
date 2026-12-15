@@ -10,6 +10,7 @@ def _extract_backtick_commands(command: str) -> list[str]:
     """Extract command substrings inside unescaped backticks (outside single quotes)."""
     extracted: list[str] = []
     in_single = False
+    in_double = False
     in_backtick = False
     buf: list[str] = []
     i = 0
@@ -28,7 +29,11 @@ def _extract_backtick_commands(command: str) -> list[str]:
                 buf.append(nxt if nxt in ("`", "\\", "$") else ch + nxt)
             i += 2
             continue
-        if not in_backtick and ch == "'":
+        if not in_backtick and ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_backtick and not in_double and ch == "'":
             in_single = True
             i += 1
             continue
@@ -247,18 +252,34 @@ _SAFE_WITH_COMMIT_GIT_SUBCOMMANDS = frozenset({"add", "commit", "status", "diff"
 
 
 def _shell_git_commit_guard_error(command: str) -> str | None:
-    """Refuse combining `git commit` with arbitrary non-git commands in shell.
+    """Refuse repo-retargeting flags or combining `git commit` with non-git commands in shell.
 
     Prevents editing UI files (e.g. `sed ... game/client/ui/... && git commit`)
-    and committing them in one command after ui-shots-on-stop.py already ran.
+    or committing in another worktree (`git -C ... commit`) after ui-shots-on-stop.py ran.
     Allows standard git staging flows such as `git add ... && git commit ...`.
     """
     segs = _parse_shell_commands(command)
-    has_commit = any(
-        (sub := _git_subcommand_index(seg)) is not None and sub[0] == "commit"
+    commit_segs = [
+        (seg, sub)
         for seg in segs
-    )
-    if not has_commit or len(segs) <= 1:
+        if (sub := _git_subcommand_index(seg)) is not None and sub[0] == "commit"
+    ]
+    if not commit_segs:
+        return None
+    for seg, sub in commit_segs:
+        pre_sub = seg[1 : sub[1] - 1]
+        for tok in pre_sub:
+            if (
+                tok in {"-C", "--git-dir", "--work-tree"}
+                or tok.startswith("-C")
+                or tok.startswith("--git-dir=")
+                or tok.startswith("--work-tree=")
+            ):
+                return (
+                    "Refused: git commit with -C/--git-dir/--work-tree is blocked in shell. "
+                    "Use the worktree parameter or git_commit."
+                )
+    if len(segs) <= 1:
         return None
     for seg in segs:
         sub = _git_subcommand_index(seg)

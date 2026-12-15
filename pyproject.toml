@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "party-quest-mcp-bridge"
 version = "0.1.0"
@@ -12,6 +16,9 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+
+[tool.setuptools]
+py-modules = ["party_quest_mcp", "shell_parser", "text_utils"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
