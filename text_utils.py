@@ -50,7 +50,8 @@ def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False
         or ".." in cleaned
     ):
         raise ValueError(f"Invalid {label}: {value}")
-    if disallow_main and cleaned in {"main", "master", "HEAD"}:
+    normalized = cleaned[len("refs/heads/") :] if cleaned.startswith("refs/heads/") else cleaned
+    if disallow_main and normalized in {"main", "master", "HEAD"}:
         raise ValueError(f"Invalid {label}: {value}")
     return cleaned
 

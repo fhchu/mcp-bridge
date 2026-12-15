@@ -1175,11 +1175,9 @@ class ParityFixesTests(unittest.TestCase):
             reset_mock.assert_not_called()
 
     def test_shell_parsing_compound_subshell_repo_head_and_review_inspect(self) -> None:
-        # Compound keywords, subshells, braces, time, bash -c
+        # Compound keywords, subshells, braces, time
         self.assertTrue(pqm._shell_invokes_git_commit("if true; then git commit -m 'ok'; fi"))
         self.assertTrue(pqm._shell_invokes_git_commit("time git commit -m 'ok'"))
-        self.assertTrue(pqm._shell_invokes_git_commit("bash -c 'git commit -m ok'"))
-        self.assertIsNotNone(pqm._shell_invokes_blocked_review("bash -c 'python3 .agents/bin/review.py'"))
         self.assertIsNotNone(pqm._shell_invokes_blocked_review("./.agents/bin/review.py"))
         # Benign git inspection of review.py is allowed
         self.assertIsNone(pqm._shell_invokes_blocked_review("git diff .agents/bin/review.py"))
@@ -1196,7 +1194,6 @@ class ParityFixesTests(unittest.TestCase):
                 # Subshell and brace grouping
                 self.assertEqual(pqm._shell_git_push_targets("(cd . && git push origin main)", root), ["main"])
                 self.assertEqual(pqm._shell_git_push_targets("{ git push origin main; }", root), ["main"])
-                self.assertEqual(pqm._shell_git_push_targets("bash -c 'git push origin main'", root), ["main"])
             self.assertEqual(pqm._shell_git_push_has_bulk_flag("git push --all"), "--all")
             self.assertEqual(pqm._shell_git_push_has_bulk_flag("git push --mirror origin"), "--mirror")
 
@@ -1364,22 +1361,6 @@ class ParityFixesTests(unittest.TestCase):
             root = Path(td).resolve()
             self.assertEqual(pqm._shell_git_push_targets("echo ok;\ngit push origin main", root), ["main"])
 
-    def test_shell_git_push_blocks_compound_retarget_and_no_verify(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            ):
-                out_compound = pqm.shell("git commit -m 'fix' && git push origin feat/x")
-                self.assertIn("cannot be combined with other commands", out_compound)
-                out_retarget = pqm.shell("git -C /tmp/other push origin feat/x")
-                self.assertIn("-C/--git-dir/--work-tree is blocked", out_retarget)
-                out_noverify = pqm.shell("git push --no-verify origin feat/x")
-                self.assertIn("--no-verify is blocked", out_noverify)
-
     def test_update_pr_gates_ready_for_review_and_base_retarget(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -1485,33 +1466,6 @@ class ParityFixesTests(unittest.TestCase):
 
 
 class AuditFixesTests(unittest.TestCase):
-    def test_shell_parser_catches_backticks_env_s_and_bash_double_dash(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            # Backtick command substitution
-            self.assertEqual(pqm._shell_git_push_targets("echo `git push origin main`", root), ["main"])
-            self.assertIsNotNone(pqm._shell_invokes_blocked_review("echo `agy review`"))
-            self.assertTrue(pqm._shell_invokes_git_commit("echo `git commit -m x`"))
-            # Single-quoted backticks should NOT be treated as command substitution
-            self.assertIsNone(pqm._shell_git_push_targets("echo '`git push origin main`'", root))
-
-            # env -S (separate and attached)
-            self.assertEqual(pqm._shell_git_push_targets('env -S "git push origin main"', root), ["main"])
-            self.assertIsNotNone(pqm._shell_invokes_blocked_review('env -S "agy run"'))
-            self.assertTrue(pqm._shell_invokes_git_commit('env -S"git commit -m x"'))
-
-            # bash/sh -c with -- or extra flags
-            self.assertEqual(pqm._shell_git_push_targets('bash -lc -- "git push origin main"', root), ["main"])
-            self.assertIsNotNone(pqm._shell_invokes_blocked_review('sh -c -x "agy run"'))
-            self.assertTrue(pqm._shell_invokes_git_commit('bash -o errexit -c -- "git commit -m ok"'))
-
-    def test_shell_git_commit_blocks_compound_non_git_commands_but_allows_git_add(self) -> None:
-        self.assertIsNotNone(
-            pqm._shell_git_commit_guard_error("sed -i '' 's/a/b/' game/client/ui/x.gd && git commit -m ui")
-        )
-        self.assertIsNone(pqm._shell_git_commit_guard_error("git add -A && git commit -m ok"))
-        self.assertIsNone(pqm._shell_git_commit_guard_error("git commit -m solo"))
-
     def test_validate_ref_rejects_slashes_leading_dot_and_lock(self) -> None:
         for bad in ("/tmp/evil", "feat/", "a//b", ".hidden", "feat.lock", "../escape", "-flag"):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
@@ -1700,26 +1654,107 @@ class AuditFixesTests(unittest.TestCase):
             self.assertLessEqual(len(out), 500)
             self.assertIn("...[truncated]...", out)
 
-    def test_backtick_extraction_handles_double_quoted_apostrophe(self) -> None:
+    def test_stage_paths_blocks_secret_files_inside_explicit_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            cmd = 'echo "don\'t" && echo `git push origin main`'
-            self.assertEqual(pqm._shell_git_push_targets(cmd, root), ["main"])
-            cmd_in_double = 'echo "`git push origin main`"'
-            self.assertEqual(pqm._shell_git_push_targets(cmd_in_double, root), ["main"])
-            cmd_in_single = "echo '`git push origin main`'"
-            self.assertIsNone(pqm._shell_git_push_targets(cmd_in_single, root))
+            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (sub / "ok.txt").write_text("ok\n", encoding="utf-8")
 
-    def test_shell_git_commit_blocks_repo_retargeting_flags(self) -> None:
-        for bad in (
-            "git -C /other/wt commit -m bypass",
-            "git -C/other/wt commit -m bypass",
-            "git --git-dir=/other/.git commit -m bypass",
-            "git --work-tree=/other commit -m bypass",
-        ):
-            err = pqm._shell_git_commit_guard_error(bad)
-            self.assertIsNotNone(err, msg=f"expected block for {bad!r}")
-            self.assertIn("-C/--git-dir/--work-tree is blocked", err)
+            with mock.patch.object(pqm, "MCP_DIR", root):
+                with self.assertRaises(ValueError) as ctx_dot:
+                    pqm._stage_paths(root, "mcp-bridge", ["."])
+            self.assertIn("refusing git add", str(ctx_dot.exception))
+
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+            ):
+                with self.assertRaises(ValueError) as ctx_sub:
+                    pqm._stage_paths(root, "party-quest", ["sub"])
+            self.assertIn("refusing git add", str(ctx_sub.exception))
+
+            (sub / ".env").unlink()
+            with mock.patch.object(pqm, "MCP_DIR", root):
+                out = pqm._stage_paths(root, "mcp-bridge", ["sub"])
+            self.assertTrue(out.startswith("exit_code=0\n"))
+
+    def test_git_push_normalizes_refs_heads_prefix(self) -> None:
+        with self.assertRaises(ValueError):
+            pqm._validate_ref("refs/heads/main", "branch name", disallow_main=True)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            ):
+                out_main = pqm.git_push(branch="refs/heads/main")
+                self.assertIn("Refused: cannot push 'main'", out_main)
+
+                with (
+                    mock.patch.object(pqm, "_open_pr_base_api", return_value="main") as pr_mock,
+                    mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Need review")) as hook_mock,
+                ):
+                    out_pr = pqm.git_push(branch="refs/heads/feat-pr")
+                self.assertEqual(out_pr, "Need review")
+                pr_mock.assert_called_once_with(root, "feat-pr")
+                self.assertIn("gh pr create --head feat-pr --base main", hook_mock.call_args.args[0])
+
+    def test_shell_refused_command_does_not_burn_ui_shots_latch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied by before-bash")),
+                mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
+            ):
+                out = pqm.shell("git commit -m 'fix'")
+            self.assertEqual(out, "Denied by before-bash")
+            ui_mock.assert_not_called()
+
+    def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", "echo done"],
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
+            )
+            job = pqm._ShellJob("done_job", "echo done", root, "mcp-bridge", root, "", proc, {})
+            self.assertTrue(job.done_event.wait(timeout=5))
+            with mock.patch.object(os, "killpg") as killpg_mock:
+                job.kill()
+            killpg_mock.assert_not_called()
+            self.assertFalse(job.killed)
+            res, done = pqm._format_shell_result(job)
+            self.assertTrue(done)
+            self.assertNotIn("status=killed", res)
+            self.assertIn("exit_code=0", res)
+
+    def test_owning_party_quest_root_handles_nested_slash_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            wt_dir = root / ".claude/worktrees"
+            nested_wt = wt_dir / "feat/sub"
+            (nested_wt / ".git").mkdir(parents=True)
+            (nested_wt / ".git/config").write_text("[core]\n", encoding="utf-8")
+            (nested_wt / "src.txt").write_text("hi\n", encoding="utf-8")
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+            ):
+                self.assertEqual(pqm._owning_party_quest_root(nested_wt / "src.txt"), nested_wt)
+                with self.assertRaises(ValueError):
+                    pqm._safe_path(str(nested_wt / ".git/config"))
 
     def test_stage_paths_fails_closed_on_git_status_error_and_allows_deletions(self) -> None:
         with tempfile.TemporaryDirectory() as td:

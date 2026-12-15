@@ -57,5 +57,6 @@ Tests use `unittest.TestCase` and run under either `pytest` or stdlib `unittest`
 
 ## Notes
 
+- **Always commit and push**: Whenever editing `mcp-bridge`, always commit (`git_commit(repo="mcp-bridge", ...)`) and push (`git_push(repo="mcp-bridge")`) once tests pass.
 - **UI gallery screenshots**: `read_file` returns standard MCP `ImageContent` for PNG/JPEG/WebP/GIF files, stages a readable copy under `/tmp/party_quest_mcp_images/` (`STAGED_IMAGE=...`), and logs the read event for `ui-shots-on-stop.py`. Because Gemini desktop strips MCP `ImageContent` blocks, the agent can copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` and inspect it natively via `client:view_file` (in addition to linking the contact sheet for the owner).
 

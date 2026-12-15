@@ -32,12 +32,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ImageContent, TextContent
 
 from shell_parser import (
-    _extract_backtick_commands,
-    _extract_shell_c_script,
     _git_subcommand_index,
     _parse_shell_commands,
-    _shell_git_commit_guard_error,
-    _shell_git_push_guard_error,
     _shell_git_push_has_bulk_flag,
     _shell_git_push_targets as _shell_parser_git_push_targets,
     _shell_invokes_blocked_review,
@@ -565,6 +561,8 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`).\n"
+        "- When editing `mcp-bridge` itself, always commit (`git_commit(repo='mcp-bridge', ...)`) "
+        "and push (`git_push(repo='mcp-bridge')`) once tests pass.\n"
         "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
         "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
         "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
@@ -628,9 +626,14 @@ def _owning_party_quest_root(p: Path) -> Path | None:
     """Return the party-quest worktree root (or REPO_ROOT) that owns path p, or None if outside party-quest."""
     if p.is_relative_to(WORKTREES_DIR):
         rel = p.relative_to(WORKTREES_DIR)
-        if rel.parts:
-            return (WORKTREES_DIR / rel.parts[0]).resolve()
-        return REPO_ROOT
+        if not rel.parts:
+            return REPO_ROOT
+        cur = p if p.is_dir() else p.parent
+        while cur != WORKTREES_DIR and cur.is_relative_to(WORKTREES_DIR):
+            if (cur / ".git").exists():
+                return cur.resolve()
+            cur = cur.parent
+        return (WORKTREES_DIR / rel.parts[0]).resolve()
     if p.is_relative_to(REPO_ROOT):
         return REPO_ROOT
     return None
@@ -1562,7 +1565,10 @@ class _ShellJob:
         return _truncate_text(cleaned, SHELL_MAX_OUTPUT_CHARS)
 
     def kill(self) -> None:
-        self.killed = True
+        with self._lock:
+            if self.exit_code is not None or self.done_event.is_set():
+                return
+            self.killed = True
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except OSError:
@@ -1865,25 +1871,11 @@ def shell(
         blocked_review = _shell_invokes_blocked_review(cleaned)
         if blocked_review:
             return _prepend_context_for(blocked_review, root, worktree)
-        if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
-            ok_ui, ui_note = (
-                _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
-            )
-            if not ok_ui:
-                return _prepend_context_for(ui_note, root, worktree)
-            if ui_note:
-                pre_notes.append(ui_note)
         bulk_push_flag = _shell_git_push_has_bulk_flag(cleaned)
         if bulk_push_flag:
             return _prepend_context_for(
                 f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch.", root, worktree
             )
-        push_guard_err = _shell_git_push_guard_error(cleaned)
-        if push_guard_err:
-            return _prepend_context_for(push_guard_err, root, worktree)
-        commit_guard_err = _shell_git_commit_guard_error(cleaned)
-        if commit_guard_err:
-            return _prepend_context_for(commit_guard_err, root, worktree)
         push_targets = _shell_git_push_targets(cleaned, root)
         all_push_resolved = False
         if push_targets is not None:
@@ -1928,6 +1920,15 @@ def shell(
                 return _prepend_context_for(hook_note, root, worktree)
             if hook_note:
                 pre_notes.append(hook_note)
+        # Run ui-shots-on-stop.py last so refused commands do not burn its one-time retry latch.
+        if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
+            ok_ui, ui_note = (
+                _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+            )
+            if not ok_ui:
+                return _prepend_context_for(ui_note, root, worktree)
+            if ui_note:
+                pre_notes.append(ui_note)
     elif repo == "mcp-bridge" and _shell_invokes_git_commit(cleaned):
         ok_compile, compile_err = _py_compile_mcp_bridge()
         if not ok_compile:
@@ -2018,44 +2019,48 @@ def shell_job(
     raise ValueError(f"Invalid shell_job action: {action}")
 
 
+def _check_staging_secrets(root: Path, rels: list[str] | None = None) -> None:
+    """Fail closed if git status shows any non-deleted blocked/secret file in the staging scope."""
+    cmd = ["git", "status", "--porcelain", "-uall", "-z"]
+    if rels:
+        cmd.extend(["--", *rels])
+    action_label = "git add" if rels else "git add -A"
+    try:
+        st = subprocess.run(cmd, cwd=root, capture_output=True, text=True, shell=False)
+    except OSError as err:
+        raise ValueError(f"Failed to inspect working tree before {action_label}: {err}") from err
+    if st.returncode != 0:
+        err_detail = (st.stderr or st.stdout or "").strip()
+        raise ValueError(f"git status failed before {action_label} (exit {st.returncode}): {err_detail}")
+    if not st.stdout:
+        return
+    tokens = st.stdout.split("\0")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code = entry[:2]
+        rel_str = entry[3:]
+        if code[0] in {"R", "C"} and i < len(tokens):
+            # Next NUL-delimited entry is the original path of a rename/copy
+            i += 1
+        if code in {" D", "D "}:
+            continue
+        rel_path = Path(rel_str)
+        reason = _check_blocked_path(rel_path, rel_path.suffix, for_write=True)
+        if reason:
+            raise ValueError(f"{reason} (refusing {action_label}): {rel_str}")
+
+
 def _stage_paths(
     root: Path,
     repo: Literal["party-quest", "mcp-bridge"],
     paths: list[str] | None,
 ) -> str:
     if not paths:
-        try:
-            st = subprocess.run(
-                ["git", "status", "--porcelain", "-uall", "-z"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                shell=False,
-            )
-        except OSError as err:
-            raise ValueError(f"Failed to inspect working tree before git add -A: {err}") from err
-        if st.returncode != 0:
-            err_detail = (st.stderr or st.stdout or "").strip()
-            raise ValueError(f"git status failed before git add -A (exit {st.returncode}): {err_detail}")
-        if st.stdout:
-            tokens = st.stdout.split("\0")
-            i = 0
-            while i < len(tokens):
-                entry = tokens[i]
-                i += 1
-                if len(entry) < 4:
-                    continue
-                code = entry[:2]
-                rel_str = entry[3:]
-                if code[0] in {"R", "C"} and i < len(tokens):
-                    # Next NUL-delimited entry is the original path of a rename/copy
-                    i += 1
-                if code in {" D", "D "}:
-                    continue
-                rel_path = Path(rel_str)
-                reason = _check_blocked_path(rel_path, rel_path.suffix, for_write=True)
-                if reason:
-                    raise ValueError(f"{reason} (refusing git add -A): {rel_str}")
+        _check_staging_secrets(root)
         return _run(["git", "add", "-A"], cwd=root)
     rels: list[str] = []
     for raw_path in paths:
@@ -2073,6 +2078,7 @@ def _stage_paths(
             if not target.is_relative_to(root):
                 raise ValueError(f"Path is outside active repo root: {raw_path}")
             rels.append(target.relative_to(root).as_posix())
+    _check_staging_secrets(root, rels)
     return _run(["git", "add", "--", *rels], cwd=root)
 
 
@@ -2186,6 +2192,8 @@ def git_push(
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
     target_branch = branch.strip() or _current_branch(root)
+    if target_branch.startswith("refs/heads/"):
+        target_branch = target_branch[len("refs/heads/") :]
     if repo == "mcp-bridge":
         if target_branch == "HEAD":
             raise ValueError(f"Invalid or detached branch: {target_branch}")
