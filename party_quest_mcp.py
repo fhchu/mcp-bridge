@@ -669,6 +669,18 @@ def _check_blocked_path(rel: Path, suffix: str, *, for_write: bool = False) -> s
     return None
 
 
+def _owning_party_quest_root(p: Path) -> Path | None:
+    """Return the party-quest worktree root (or REPO_ROOT) that owns path p, or None if outside party-quest."""
+    if p.is_relative_to(WORKTREES_DIR):
+        rel = p.relative_to(WORKTREES_DIR)
+        if rel.parts:
+            return (WORKTREES_DIR / rel.parts[0]).resolve()
+        return REPO_ROOT
+    if p.is_relative_to(REPO_ROOT):
+        return REPO_ROOT
+    return None
+
+
 def _safe_path(rel_path: str, for_write: bool = False, root: Path | None = None) -> Path:
     active_root = root if root is not None else _active_repo_root()
     allowed_roots = list(dict.fromkeys([active_root, REPO_ROOT, *EXTRA_ROOTS]))
@@ -677,11 +689,12 @@ def _safe_path(rel_path: str, for_write: bool = False, root: Path | None = None)
     matched_root = next((r for r in allowed_roots if p.is_relative_to(r)), None)
     if matched_root is None:
         raise ValueError("Path escapes ALLOWED_ROOTS")
-    rel = p.relative_to(matched_root)
+    owning_pq = _owning_party_quest_root(p)
+    rel = p.relative_to(owning_pq) if owning_pq is not None else p.relative_to(matched_root)
     reason = _check_blocked_path(rel, p.suffix, for_write=for_write)
     if reason:
         raise ValueError(reason)
-    if for_write and p in allowed_roots:
+    if for_write and (p in allowed_roots or (owning_pq is not None and p == owning_pq)):
         raise ValueError("Cannot overwrite a root directory")
     return p
 
@@ -1629,7 +1642,7 @@ def _parse_shell_commands(command: str, *, _depth: int = 0) -> list[list[str]]:
     segments: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
-        if tok in {"&&", "||", ";", "|", "&", "(", ")"} or (tok and set(tok) <= {"\n"}):
+        if tok and set(tok) <= set(";&|()\n"):
             if cur:
                 segments.append(cur)
                 cur = []
@@ -1789,6 +1802,38 @@ def _shell_git_push_has_bulk_flag(command: str) -> str | None:
     return None
 
 
+def _shell_git_push_guard_error(command: str) -> str | None:
+    """Block compound commands, repo-retargeting flags, and --no-verify on `git push` in shell."""
+    segs = _parse_shell_commands(command)
+    push_segs = [(seg, sub) for seg in segs if (sub := _git_subcommand_index(seg)) is not None and sub[0] == "push"]
+    if not push_segs:
+        return None
+    if len(segs) > 1:
+        return (
+            "Refused: git push cannot be combined with other commands in shell. "
+            "Run git push as a standalone command or use git_push."
+        )
+    for seg, sub in push_segs:
+        pre_sub = seg[1 : sub[1] - 1]
+        for tok in pre_sub:
+            if (
+                tok in {"-C", "--git-dir", "--work-tree"}
+                or tok.startswith("-C")
+                or tok.startswith("--git-dir=")
+                or tok.startswith("--work-tree=")
+            ):
+                return (
+                    "Refused: git push with -C/--git-dir/--work-tree is blocked in shell. "
+                    "Use the worktree parameter or git_push."
+                )
+        for arg in seg[sub[1] :]:
+            if arg == "--":
+                break
+            if arg == "--no-verify":
+                return "Refused: git push --no-verify is blocked in shell."
+    return None
+
+
 def _shell_git_push_targets(command: str, root: Path) -> list[str] | None:
     """If any command segment runs `git ... push`, return target branch names (or None)."""
     push_flags_with_arg = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
@@ -1935,10 +1980,7 @@ class _ShellJob:
                     | {p for p in self._ui_snapshot_before if p not in after}
                 )
                 for ui_path in changed_ui:
-                    if self.worktree.strip():
-                        _log_turn_event("edit", ui_path, root=self.root)
-                    else:
-                        _log_turn_event("edit", ui_path)
+                    _log_turn_event("edit", ui_path, root=self.root)
             if (
                 rc == 0
                 and self.repo == "party-quest"
@@ -1946,10 +1988,7 @@ class _ShellJob:
                 and _is_ui_turn_event("shell", self.command)
             ):
                 self._ui_logged = True
-                if self.worktree.strip():
-                    _log_turn_event("shell", self.command, root=self.root)
-                else:
-                    _log_turn_event("shell", self.command)
+                _log_turn_event("shell", self.command, root=self.root)
             if rc == 0 and self.repo == "party-quest" and _shell_invokes_git_commit(self.command):
                 _reset_turn_id(root=self.root)
             self.done_event.set()
@@ -2007,12 +2046,13 @@ def _resolve_shell_cwd(root: Path, cwd: str) -> Path:
     return target
 
 
-def _format_shell_result(job: _ShellJob) -> str:
+def _format_shell_result(job: _ShellJob) -> tuple[str, bool]:
+    done = job.done_event.is_set()
     out = job.output()
-    if job.done_event.is_set():
+    if done:
         status_prefix = "status=killed\n" if job.killed else ""
         code = job.exit_code if job.exit_code is not None else -1
-        return f"{status_prefix}exit_code={code}\n{out}".rstrip()
+        return f"{status_prefix}exit_code={code}\n{out}".rstrip(), True
     elapsed = int(time.time() - job.started_at)
     parts = [
         "status=running",
@@ -2025,7 +2065,7 @@ def _format_shell_result(job: _ShellJob) -> str:
         f"Still running. Call shell_job(job_id='{job.job_id}', action='poll') to wait for more output "
         f"or shell_job(job_id='{job.job_id}', action='kill') to stop it."
     )
-    return "\n".join(parts)
+    return "\n".join(parts), False
 
 
 mcp = MCPServer("party-quest-local")
@@ -2066,7 +2106,7 @@ def worktree(
         return out
 
     if action == "use":
-        if not branch.strip():
+        if not branch.strip() or branch.strip() == "main":
             _set_active_repo_root(REPO_ROOT)
             return f"ACTIVE_ROOT={REPO_ROOT}"
         target = _validate_ref(branch, "branch name")
@@ -2101,7 +2141,9 @@ def read_file(
     p = _safe_path(path, root=active_root)
     if not p.is_file():
         raise ValueError(f"File not found: {path}")
-    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
+    owning_root = _owning_party_quest_root(p)
+    in_party_quest = owning_root is not None
+    effective_root = owning_root if owning_root is not None else active_root
     suffix = p.suffix.lower()
     if suffix in BINARY_IMAGE_SUFFIXES:
         size = p.stat().st_size
@@ -2124,13 +2166,13 @@ def read_file(
         # (which strips ImageContent), the agent can copy STAGED_IMAGE into $GEMINI_WORKSPACE_DIR
         # and inspect it with client:view_file, and still link the contact sheet for the owner.
         if in_party_quest:
-            if worktree.strip():
-                _log_turn_event("read", str(p), root=active_root)
+            if worktree.strip() or effective_root != active_root:
+                _log_turn_event("read", str(p), root=effective_root)
             else:
                 _log_turn_event("read", str(p))
         header = f"# {path} (image, {size} bytes, {mime}){staged_note}"
         if in_party_quest:
-            header = _prepend_context_for(header, active_root, worktree, touched_path=p)
+            header = _prepend_context_for(header, effective_root, worktree, touched_path=p)
         return [
             TextContent(type="text", text=header),
             ImageContent(type="image", data=encoded, mime_type=mime),
@@ -2139,8 +2181,8 @@ def read_file(
     if size > MAX_READ_BYTES:
         raise ValueError(f"File exceeds {MAX_READ_BYTES} byte limit ({size} bytes): {path}")
     if in_party_quest:
-        if worktree.strip():
-            _log_turn_event("read", str(p), root=active_root)
+        if worktree.strip() or effective_root != active_root:
+            _log_turn_event("read", str(p), root=effective_root)
         else:
             _log_turn_event("read", str(p))
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2154,7 +2196,7 @@ def read_file(
         end = min(total, max(start, end_line))
         numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
         out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
-    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
+    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
@@ -2164,17 +2206,19 @@ def write_file(path: str, content: str, worktree: str = "") -> str:
     p = _safe_path(path, for_write=True, root=active_root)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
-    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
+    owning_root = _owning_party_quest_root(p)
+    in_party_quest = owning_root is not None
+    effective_root = owning_root if owning_root is not None else active_root
     if in_party_quest:
-        if worktree.strip():
-            _log_turn_event("edit", str(p), root=active_root)
+        if worktree.strip() or effective_root != active_root:
+            _log_turn_event("edit", str(p), root=effective_root)
         else:
             _log_turn_event("edit", str(p))
     byte_count = len(content.encode("utf-8"))
-    diag_root = active_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
+    diag_root = effective_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
     diag = _run_edit_diagnostics(p, diag_root)
     out = f"Wrote {byte_count} bytes to {path}{diag}"
-    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
+    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
@@ -2198,17 +2242,19 @@ def edit_file(
         )
     updated = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
     p.write_text(updated, encoding="utf-8")
-    in_party_quest = p.is_relative_to(active_root) or p.is_relative_to(REPO_ROOT)
+    owning_root = _owning_party_quest_root(p)
+    in_party_quest = owning_root is not None
+    effective_root = owning_root if owning_root is not None else active_root
     if in_party_quest:
-        if worktree.strip():
-            _log_turn_event("edit", str(p), root=active_root)
+        if worktree.strip() or effective_root != active_root:
+            _log_turn_event("edit", str(p), root=effective_root)
         else:
             _log_turn_event("edit", str(p))
     replaced = count if replace_all else 1
-    diag_root = active_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
+    diag_root = effective_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
     diag = _run_edit_diagnostics(p, diag_root)
     out = f"Updated {path} ({replaced} replacement(s)){diag}"
-    return _prepend_context_for(out, active_root, worktree, touched_path=p) if in_party_quest else out
+    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
 
 
 @mcp.tool()
@@ -2252,6 +2298,9 @@ def shell(
             return _prepend_context_for(
                 f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch.", root, worktree
             )
+        push_guard_err = _shell_git_push_guard_error(cleaned)
+        if push_guard_err:
+            return _prepend_context_for(push_guard_err, root, worktree)
         push_targets = _shell_git_push_targets(cleaned, root)
         all_push_resolved = False
         if push_targets is not None:
@@ -2352,10 +2401,10 @@ def shell(
     if not background and wait > 0:
         job.done_event.wait(timeout=wait)
 
-    res = _format_shell_result(job)
+    res, done = _format_shell_result(job)
     if pre_notes:
         res = "\n".join(pre_notes + [res]).strip()
-    if job.done_event.is_set():
+    if done:
         with _SHELL_JOBS_LOCK:
             _SHELL_JOBS.pop(job_id, None)
     return _prepend_context_for(res, root, worktree) if repo == "party-quest" else res
@@ -2375,7 +2424,7 @@ def shell_job(
         raise ValueError(f"Unknown or expired shell job_id: {job_id}")
     if action == "kill":
         job.kill()
-        res = _format_shell_result(job)
+        res, _ = _format_shell_result(job)
         with _SHELL_JOBS_LOCK:
             _SHELL_JOBS.pop(jid, None)
         return res
@@ -2383,8 +2432,8 @@ def shell_job(
         wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
         if wait > 0 and not job.done_event.is_set():
             job.done_event.wait(timeout=wait)
-        res = _format_shell_result(job)
-        if job.done_event.is_set():
+        res, done = _format_shell_result(job)
+        if done:
             with _SHELL_JOBS_LOCK:
                 _SHELL_JOBS.pop(jid, None)
         return res
@@ -2605,6 +2654,47 @@ def update_pr(
         raise ValueError("Provide at least one of title, body, base, or draft to update")
 
     pr_dict: dict = {}
+    pre_notes: list[str] = []
+    needs_pr_gate_check = repo == "party-quest" and (draft is False or "base" in patch_payload)
+    if needs_pr_gate_check:
+        ok_get, get_data = _github_api_get(root, f"pulls/{number}")
+        if not ok_get:
+            out = str(get_data)
+            return _prepend_context_for(out, root, worktree)
+        if isinstance(get_data, dict):
+            pr_dict = get_data
+        current_draft = bool(pr_dict.get("draft"))
+        head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
+        current_base = ((pr_dict.get("base") or {}).get("ref") or "").strip()
+        effective_base = str(patch_payload.get("base") or current_base)
+        transitioning_ready = draft is False and current_draft
+        effective_draft = current_draft if draft is None else draft
+        retargeting_non_draft = (
+            "base" in patch_payload
+            and str(patch_payload["base"]) != current_base
+            and not effective_draft
+        )
+        if transitioning_ready:
+            ok_ui, ui_note = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+            if not ok_ui:
+                return _prepend_context_for(ui_note, root, worktree)
+            if ui_note:
+                pre_notes.append(ui_note)
+        if transitioning_ready or retargeting_non_draft:
+            if not head_ref or not effective_base:
+                out = f"Refused: PR #{number} response missing head/base ref for review gate."
+                return _prepend_context_for(out, root, worktree)
+            cmd_str = f"gh pr create --head {shlex.quote(head_ref)} --base {shlex.quote(effective_base)}"
+            ok_hook, hook_note = (
+                _run_before_bash_hook(cmd_str, root, root=root)
+                if worktree.strip()
+                else _run_before_bash_hook(cmd_str, root)
+            )
+            if not ok_hook:
+                return _prepend_context_for(hook_note, root, worktree)
+            if hook_note:
+                pre_notes.append(hook_note)
+
     if patch_payload:
         ok, data = _github_api_request(root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30)
         if not ok:
@@ -2644,6 +2734,8 @@ def update_pr(
 
     url = (pr_dict.get("html_url") or "").strip()
     out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
+    if pre_notes:
+        out = "\n".join(pre_notes + [out]).strip()
     return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
 

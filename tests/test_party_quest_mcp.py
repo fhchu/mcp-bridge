@@ -889,7 +889,7 @@ class ShellToolTests(unittest.TestCase):
         with mock.patch.object(pqm, "_log_turn_event") as log_mock:
             out = pqm.shell("true # ui-gallery.sh")
         self.assertIn("exit_code=0", out)
-        log_mock.assert_called_once_with("shell", "true # ui-gallery.sh")
+        log_mock.assert_called_once_with("shell", "true # ui-gallery.sh", root=self.root)
 
     def test_shell_background_poll_and_kill(self) -> None:
         started = pqm.shell("sleep 0.2 && echo done_bg", background=True)
@@ -1223,7 +1223,7 @@ class ParityFixesTests(unittest.TestCase):
             ):
                 out = pqm.shell("echo '# edit' >> game/client/ui/hud.gd")
             self.assertIn("exit_code=0", out)
-            log_mock.assert_called_once_with("edit", str(hud))
+            log_mock.assert_called_once_with("edit", str(hud), root=root)
 
             # Fail-closed on non-zero exit / invalid JSON from ui-shots-on-stop.py
             hooks_dir = root / ".agents/hooks"
@@ -1262,20 +1262,29 @@ class ParityFixesTests(unittest.TestCase):
     def test_update_pr_rest_and_graphql_draft_toggle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
+            pr_meta = {
+                "node_id": "PR_node123",
+                "draft": True,
+                "head": {"ref": "feat/x"},
+                "base": {"ref": "dev"},
+                "html_url": "https://github.com/o/r/pull/42",
+            }
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(
-                    pqm,
-                    "_github_api_request",
-                    return_value=(True, {"node_id": "PR_node123", "draft": True, "html_url": "https://github.com/o/r/pull/42"}),
-                ) as api_mock,
+                mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_meta)),
+                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")) as ui_mock,
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
+                mock.patch.object(pqm, "_github_api_request", return_value=(True, pr_meta)) as api_mock,
                 mock.patch.object(pqm, "_github_graphql_request", return_value=(True, {"data": {}})) as gql_mock,
             ):
                 out = pqm.update_pr(number=42, title="New title", base="main", draft=False)
             self.assertIn("exit_code=0", out)
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://github.com/o/r/pull/42", out)
+            ui_mock.assert_called_once()
+            hook_mock.assert_called_once()
+            self.assertIn("gh pr create --head feat/x --base main", hook_mock.call_args.args[0])
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
@@ -1315,6 +1324,136 @@ class ParityFixesTests(unittest.TestCase):
                 out = pqm.review(action="context", base="origin/nonexistent")
             self.assertTrue(out.startswith("Refused: review-context.sh failed:"))
             self.assertNotIn("INSTRUCTIONS:", out)
+
+    def test_merged_punctuation_tokens_split_shell_commands(self) -> None:
+        self.assertTrue(pqm._shell_invokes_git_commit("(cd game && ./run-tests.sh)\ngit commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_git_commit("./scripts/check.sh &&\ngit commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_git_commit("echo ok;\ngit commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_git_commit("(echo ok); git commit -m 'fix'"))
+        self.assertTrue(pqm._shell_invokes_git_commit("((1)); git commit -m 'fix'"))
+        self.assertIsNotNone(pqm._shell_invokes_blocked_review("echo ok;\npython3 .agents/bin/review.py"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            self.assertEqual(pqm._shell_git_push_targets("echo ok;\ngit push origin main", root), ["main"])
+
+    def test_shell_git_push_blocks_compound_retarget_and_no_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
+            ):
+                out_compound = pqm.shell("git commit -m 'fix' && git push origin feat/x")
+                self.assertIn("cannot be combined with other commands", out_compound)
+                out_retarget = pqm.shell("git -C /tmp/other push origin feat/x")
+                self.assertIn("-C/--git-dir/--work-tree is blocked", out_retarget)
+                out_noverify = pqm.shell("git push --no-verify origin feat/x")
+                self.assertIn("--no-verify is blocked", out_noverify)
+
+    def test_update_pr_gates_ready_for_review_and_base_retarget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            draft_pr = {
+                "node_id": "PR_1",
+                "draft": True,
+                "head": {"ref": "feat/ui"},
+                "base": {"ref": "main"},
+                "html_url": "https://github.com/o/r/pull/7",
+            }
+            # Marking draft ready is refused when UI shots gate fails
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_github_api_get", return_value=(True, draft_pr)),
+                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "UI shots needed")),
+                mock.patch.object(pqm, "_github_graphql_request") as gql_mock,
+            ):
+                out_ui = pqm.update_pr(number=7, draft=False)
+            self.assertEqual(out_ui, "UI shots needed")
+            gql_mock.assert_not_called()
+
+            # Retargeting base on a non-draft PR runs review gate against the new base
+            open_pr = {**draft_pr, "draft": False}
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_github_api_get", return_value=(True, open_pr)),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Review new base")) as hook_mock,
+                mock.patch.object(pqm, "_github_api_request") as patch_mock,
+            ):
+                out_base = pqm.update_pr(number=7, base="feat/parent")
+            self.assertEqual(out_base, "Review new base")
+            self.assertIn("gh pr create --head feat/ui --base feat/parent", hook_mock.call_args.args[0])
+            patch_mock.assert_not_called()
+
+    def test_cross_worktree_paths_route_to_owning_worktree_and_block_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve() / "repo"
+            wt = repo / ".claude/worktrees/feat-a"
+            (wt / ".git").mkdir(parents=True)
+            (wt / ".git/HEAD").write_text("ref: refs/heads/feat-a\n", encoding="utf-8")
+            (wt / ".agents/hooks").mkdir(parents=True)
+            (wt / ".agents/hooks/before-bash.py").write_text("# hook\n", encoding="utf-8")
+            ui_file = wt / "game/client/ui/panel.gd"
+            ui_file.parent.mkdir(parents=True)
+            ui_file.write_text("extends Control\n", encoding="utf-8")
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", repo),
+                mock.patch.object(pqm, "WORKTREES_DIR", repo / ".claude/worktrees"),
+                mock.patch.object(pqm, "_active_repo_root", return_value=repo),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_run_edit_diagnostics", return_value="") as diag_mock,
+                mock.patch.object(pqm, "_log_turn_event") as log_mock,
+            ):
+                with self.assertRaisesRegex(ValueError, "Access blocked for .git"):
+                    pqm._safe_path(".claude/worktrees/feat-a/.git/HEAD", root=repo)
+                with self.assertRaisesRegex(ValueError, "Cannot overwrite a root directory"):
+                    pqm._safe_path(".claude/worktrees/feat-a", for_write=True, root=repo)
+                pqm.edit_file(".claude/worktrees/feat-a/game/client/ui/panel.gd", "Control", "Panel")
+            log_mock.assert_called_once_with("edit", str(ui_file), root=wt)
+            diag_mock.assert_called_once_with(ui_file, wt)
+
+    def test_shell_job_poll_does_not_drop_job_on_completion_race(self) -> None:
+        fake_job = types.SimpleNamespace(
+            job_id="race123",
+            done_event=pqm.threading.Event(),
+            killed=False,
+            exit_code=None,
+            started_at=pqm.time.time(),
+            output=lambda: "partial",
+        )
+        with pqm._SHELL_JOBS_LOCK:
+            pqm._SHELL_JOBS["race123"] = fake_job
+        try:
+            def flip_done_after_format(job):
+                res = ("status=running\njob_id=race123", False)
+                job.done_event.set()
+                return res
+
+            with mock.patch.object(pqm, "_format_shell_result", side_effect=flip_done_after_format):
+                out = pqm.shell_job("race123", action="poll", wait_seconds=0)
+            self.assertIn("status=running", out)
+            with pqm._SHELL_JOBS_LOCK:
+                self.assertIn("race123", pqm._SHELL_JOBS)
+        finally:
+            with pqm._SHELL_JOBS_LOCK:
+                pqm._SHELL_JOBS.pop("race123", None)
+
+    def test_worktree_use_accepts_main(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "repo"
+            root.mkdir()
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_set_active_repo_root") as set_root_mock,
+            ):
+                out = pqm.worktree(action="use", branch="main")
+            self.assertEqual(out, f"ACTIVE_ROOT={root}")
+            set_root_mock.assert_called_once_with(root)
 
 
 if __name__ == "__main__":
