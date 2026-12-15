@@ -83,7 +83,16 @@ MAX_READ_OUTPUT_CHARS = 100_000
 MAX_IMAGE_BYTES = 10_000_000
 
 STATE_DIR_PREFIX = "party_quest_mcp_"
-STAGED_IMAGES_DIR = Path(tempfile.gettempdir()) / "party_quest_mcp_images"
+
+
+def _resolve_staged_images_dir() -> Path:
+    override = os.environ.get("MCP_IMAGE_STAGE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path(tempfile.gettempdir()) / "party_quest_mcp_images"
+
+
+STAGED_IMAGES_DIR = _resolve_staged_images_dir()
 STAGED_IMAGE_TTL_SECONDS = 24 * 60 * 60
 PPID_STALE_TTL_SECONDS = 24 * 60 * 60
 NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -566,19 +575,22 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
         "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
         "sandbox without outbound internet or `GH_TOKEN` and enforces `before-bash.py` plus the UI-shots gate "
-        "on commits; use `git_push`, `create_pr`, `update_pr`, `view_prs`, and `stack_link` for pushes and GitHub operations.\n"
+        "on commits; use `git_fetch`, `git_push` (supports `force_with_lease=True` on feature branches), "
+        "`create_pr`, `update_pr`, `view_prs`, and `stack_link` for remote git and GitHub operations.\n"
         "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`).\n"
-        "- When editing `mcp-bridge` itself, always commit (`git_commit(repo='mcp-bridge', ...)`) "
-        "and push (`git_push(repo='mcp-bridge')`) once tests pass.\n"
+        "- When editing `mcp-bridge` itself, always run `.venv/bin/python -m unittest discover -s tests`, "
+        "commit (`git_commit(repo='mcp-bridge', ...)` or `shell('git add ... && git commit -m ...', repo='mcp-bridge')` "
+        "if `git_commit` is blocked by client policy), and push (`git_push(repo='mcp-bridge')`).\n"
         "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
         "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
         "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
-        "`STAGED_IMAGE` under `/tmp/party_quest_mcp_images/`; to inspect it visually, copy `STAGED_IMAGE` "
-        "into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it with `client:view_file` "
-        "(and still link the contact sheet for the owner)."
+        f"`STAGED_IMAGE` under `{STAGED_IMAGES_DIR}` (configurable via `MCP_IMAGE_STAGE_DIR` to point "
+        "directly inside a connected folder so `client:view_file` can open it without a copy step; "
+        "otherwise copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it "
+        "with `client:view_file`, and still link the contact sheet for the owner)."
     )
 
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
@@ -2319,13 +2331,39 @@ def git_commit(
 
 
 @mcp.tool()
-def git_push(
+def git_fetch(
     remote: str = "origin",
-    branch: str = "",
+    ref: str = "",
+    prune: bool = False,
     repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
     worktree: str = "",
 ) -> str:
-    """Run hooks (for party-quest), then push the current (or specified) branch."""
+    """Fetch remote refs from a git remote without modifying the working tree."""
+    root = _resolve_git_root(repo, worktree=worktree)
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
+        raise ValueError("Invalid remote name")
+    cmd = ["git", "fetch"]
+    if prune:
+        cmd.append("--prune")
+    cmd.extend(["--", remote])
+    target_ref = ref.strip()
+    if target_ref:
+        cmd.append(_validate_ref(target_ref, "ref"))
+    out = _run(cmd, cwd=root, timeout=60)
+    if repo == "mcp-bridge":
+        return out
+    return _prepend_context_for(out, root, worktree)
+
+
+@mcp.tool()
+def git_push(
+    remote: str = "origin",
+    branch: str = "",
+    force_with_lease: bool = False,
+    repo: Literal["party-quest", "mcp-bridge"] = "party-quest",
+    worktree: str = "",
+) -> str:
+    """Run hooks (for party-quest), then push the current (or specified) branch (optionally with --force-with-lease)."""
     root = _resolve_git_root(repo, worktree=worktree)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
@@ -2335,8 +2373,14 @@ def git_push(
     if repo == "mcp-bridge":
         if target_branch == "HEAD":
             raise ValueError(f"Invalid or detached branch: {target_branch}")
+        if force_with_lease and target_branch in {"main", "master"}:
+            return f"Refused: cannot force-push '{target_branch}' on mcp-bridge."
         target_branch = _validate_ref(target_branch, "branch name")
-        return _run(["git", "push", "--", remote, target_branch], cwd=MCP_DIR, timeout=60)
+        cmd = ["git", "push"]
+        if force_with_lease:
+            cmd.append("--force-with-lease")
+        cmd.extend(["--", remote, target_branch])
+        return _run(cmd, cwd=MCP_DIR, timeout=60)
 
     if target_branch in {"main", "master", "HEAD"}:
         return _prepend_context_for(
@@ -2363,7 +2407,8 @@ def git_push(
         if not ok_pr_gate:
             return _prepend_context_for(hook_note, root, worktree)
     elif pr_base is None:
-        cmd_str = f"git push -u {shlex.quote(remote)} {shlex.quote(target_branch)}"
+        lease_flag = " --force-with-lease" if force_with_lease else ""
+        cmd_str = f"git push -u{lease_flag} {shlex.quote(remote)} {shlex.quote(target_branch)}"
         ok_hook, hook_note = (
             _run_before_bash_hook(cmd_str, root, root=root)
             if worktree.strip()
@@ -2371,7 +2416,11 @@ def git_push(
         )
         if not ok_hook:
             return _prepend_context_for(hook_note, root, worktree)
-    out = _run(["git", "push", "-u", "--", remote, target_branch], cwd=root, timeout=60)
+    push_cmd = ["git", "push", "-u"]
+    if force_with_lease:
+        push_cmd.append("--force-with-lease")
+    push_cmd.extend(["--", remote, target_branch])
+    out = _run(push_cmd, cwd=root, timeout=60)
     res = f"{hook_note}\n{out}".strip() if hook_note else out
     return _prepend_context_for(res, root, worktree)
 

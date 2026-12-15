@@ -2060,5 +2060,85 @@ class AuditPass3Tests(unittest.TestCase):
             ctx_mock.assert_called_once_with("body", root=wt)
 
 
+class SandboxErgonomicsTests(unittest.TestCase):
+    def test_git_push_force_with_lease_and_protections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Feature branch on party-quest with force_with_lease=True passes --force-with-lease
+            # and still runs the open-PR review gate.
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
+                mock.patch.object(pqm, "_open_pr_base_api", return_value="main"),
+                mock.patch.object(pqm, "_drop_stale_review_records"),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\nforced") as run_mock,
+                mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
+            ):
+                out = pqm.git_push(force_with_lease=True)
+            self.assertIn("exit_code=0", out)
+            hook_mock.assert_called_once()
+            run_mock.assert_called_once_with(
+                ["git", "push", "-u", "--force-with-lease", "--", "origin", "feat-branch"],
+                cwd=root,
+                timeout=60,
+            )
+
+            # mcp-bridge refuses force_with_lease on main, allows on feature branch.
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_current_branch", return_value="main"),
+                mock.patch.object(pqm, "_run") as run_mock2,
+            ):
+                res = pqm.git_push(repo="mcp-bridge", force_with_lease=True)
+            self.assertIn("Refused: cannot force-push 'main'", res)
+            run_mock2.assert_not_called()
+
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_current_branch", return_value="feat-mcp"),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\nok") as run_mock3,
+            ):
+                res2 = pqm.git_push(repo="mcp-bridge", force_with_lease=True)
+            self.assertIn("exit_code=0", res2)
+            run_mock3.assert_called_once_with(
+                ["git", "push", "--force-with-lease", "--", "origin", "feat-mcp"],
+                cwd=pqm.MCP_DIR,
+                timeout=60,
+            )
+
+    def test_git_fetch_command_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\nfetched") as run_mock,
+                mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
+            ):
+                out = pqm.git_fetch(remote="origin", ref="main", prune=True)
+            self.assertIn("fetched", out)
+            run_mock.assert_called_once_with(
+                ["git", "fetch", "--prune", "--", "origin", "main"],
+                cwd=root,
+                timeout=60,
+            )
+
+            with mock.patch.object(pqm, "_resolve_git_root", return_value=root):
+                with self.assertRaises(ValueError):
+                    pqm.git_fetch(remote="-bad")
+                with self.assertRaises(ValueError):
+                    pqm.git_fetch(ref="--upload-pack=evil")
+
+    def test_resolve_staged_images_dir_respects_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": tmp}):
+                self.assertEqual(pqm._resolve_staged_images_dir(), Path(tmp).resolve())
+            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": ""}):
+                self.assertEqual(
+                    pqm._resolve_staged_images_dir(),
+                    Path(tempfile.gettempdir()) / "party_quest_mcp_images",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
