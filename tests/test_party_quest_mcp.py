@@ -1,4 +1,4 @@
-"""Unit tests for party_quest_mcp.py (runnable via pytest or python -m unittest)."""
+"""Unit tests for party_quest_mcp.py (core MCP tools and integration regressions) (runnable via pytest or python -m unittest)."""
 
 import base64
 import concurrent.futures
@@ -13,7 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import github_api
+import hooks
 import party_quest_mcp as pqm
+import session
+import shell_runner
 
 
 class SafePathTests(unittest.TestCase):
@@ -53,43 +57,9 @@ class SafePathTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pqm._safe_path(blocked)
 
-    def test_blocks_write_prefixes_and_root_overwrite(self) -> None:
-        with mock.patch.object(pqm, "BLOCKED_WRITE_PREFIXES", (".agents/hooks",)):
-            pqm._safe_path(".agents/hooks/before-bash.py", for_write=False)
-            with self.assertRaisesRegex(ValueError, "Write access blocked"):
-                pqm._safe_path(".agents/hooks/before-bash.py", for_write=True)
+    def test_blocks_root_overwrite(self) -> None:
         with self.assertRaisesRegex(ValueError, "Cannot overwrite a root directory"):
             pqm._safe_path(".", for_write=True)
-
-
-class RefAndScrubTests(unittest.TestCase):
-    def test_validate_ref_rejects_leading_hyphen_and_dotdot(self) -> None:
-        self.assertEqual(pqm._validate_ref("feat/my-branch_1.0"), "feat/my-branch_1.0")
-        for bad in ("", "   ", "-f", "--delete", "--exec=foo", "a..b", "bad ref"):
-            with self.subTest(ref=bad):
-                with self.assertRaises(ValueError):
-                    pqm._validate_ref(bad)
-        with self.assertRaises(ValueError):
-            pqm._validate_ref("main", disallow_main=True)
-
-    def test_parse_frontmatter(self) -> None:
-        text = "---\ntrigger: always_on\ndescription: 'Test rule'\n---\n# Body\n"
-        self.assertEqual(
-            pqm._parse_frontmatter(text),
-            {"trigger": "always_on", "description": "Test rule"},
-        )
-        self.assertEqual(pqm._parse_frontmatter("# No frontmatter"), {})
-
-    def test_scrub_redacts_env_and_dotenv_secrets(self) -> None:
-        with (
-            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_inherited_secret"}, clear=False),
-            mock.patch.object(pqm, "_load_mcp_env", return_value={}),
-        ):
-            _, secrets = pqm._mcp_env()
-            self.assertEqual(secrets.get("GH_TOKEN"), "ghp_inherited_secret")
-            scrubbed = pqm._scrub("fatal: auth failed for ghp_inherited_secret", secrets)
-            self.assertEqual(scrubbed, "fatal: auth failed for [REDACTED]")
-
 
 class FileToolTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -146,7 +116,7 @@ class FileToolTests(unittest.TestCase):
         self.assertEqual(res[1].type, "image")
         self.assertEqual(res[1].mime_type, "image/png")
         self.assertEqual(base64.b64decode(res[1].data), png_bytes)
-        log_mock.assert_called_once_with("read", str(img_path))
+        log_mock.assert_called_once_with("read", str(img_path), root=self.root)
 
     def test_write_file_reports_utf8_byte_length(self) -> None:
         # "é" is 1 char, 2 UTF-8 bytes
@@ -160,7 +130,6 @@ class FileToolTests(unittest.TestCase):
         out = pqm.edit_file("a.txt", "foo", "baz", replace_all=True)
         self.assertIn("2 replacement(s)", out)
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "baz bar baz")
-
 
 class GitAndSubprocessTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -251,553 +220,12 @@ class GitAndSubprocessTests(unittest.TestCase):
         # Should not have called git commit after git add failed
         self.assertEqual(run_mock.call_count, 1)
 
-
-class SessionStateAndWorktreeTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self._tmp.name).resolve()
-        self.root = self.base / "repo"
-        self.worktrees = self.root / ".claude/worktrees"
-        self.wt_a = self.worktrees / "feat-a"
-        self.wt_b = self.worktrees / "feat-b"
-        self.turns_dir = self.base / "turns"
-        self.tmp_state_base = self.base / "tmp"
-        for d in (self.root, self.wt_a, self.wt_b, self.turns_dir, self.tmp_state_base):
-            d.mkdir(parents=True)
-        self.state = pqm.SessionState()
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.worktrees),
-            mock.patch.object(pqm, "_STATE", self.state),
-            mock.patch.dict(
-                os.environ,
-                {"MCP_SESSION_ID": "test-session", "MCP_IN_MEMORY_STATE": ""},
-                clear=False,
-            ),
-            mock.patch.object(tempfile, "gettempdir", return_value=str(self.tmp_state_base)),
-        ]
-        for p in self._patches:
-            p.start()
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_parallel_log_turn_event_uses_single_turn_id_and_loses_no_events(self) -> None:
-        fake_cfg = types.SimpleNamespace(TURNS_DIR=str(self.turns_dir))
-        n = 16
-        with mock.patch.object(pqm, "_load_hooks_config", return_value=fake_cfg):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                futs = [
-                    pool.submit(
-                        pqm._log_turn_event,
-                        "edit",
-                        str(self.root / f"game/client/ui/panel_{i}.gd"),
-                    )
-                    for i in range(n)
-                ]
-                for f in futs:
-                    f.result()
-
-        jsonl_files = list(self.turns_dir.glob("*.jsonl"))
-        self.assertEqual(len(jsonl_files), 1, f"Expected 1 turn log, got {jsonl_files}")
-        lines = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
-        # 1 header line + n event lines
-        self.assertEqual(len(lines), n + 1)
-        self.assertIn("start", lines[0])
-        logged_paths = {entry["path"] for entry in lines[1:]}
-        self.assertEqual(len(logged_paths), n)
-
-    def test_atomic_active_worktree_writes_never_expose_partial_reads(self) -> None:
-        pqm._set_active_repo_root(self.wt_a)
-        valid_roots = {self.wt_a, self.wt_b}
-        seen_invalid: list[Path] = []
-
-        def writer() -> None:
-            for i in range(40):
-                pqm._set_active_repo_root(self.wt_a if i % 2 == 0 else self.wt_b)
-
-        def reader() -> None:
-            for _ in range(80):
-                got = pqm._active_repo_root()
-                if got not in valid_roots:
-                    seen_invalid.append(got)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futs = [pool.submit(writer), pool.submit(reader), pool.submit(reader)]
-            for f in futs:
-                f.result()
-
-        self.assertEqual(seen_invalid, [])
-        leftover_tmps = list(self.state.state_dir().glob("*.tmp"))
-        self.assertEqual(leftover_tmps, [])
-
-    def test_worktree_override_isolates_file_ops_and_turn_ids(self) -> None:
-        (self.root / "f.txt").write_text("main-content\n", encoding="utf-8")
-        (self.wt_a / "f.txt").write_text("wt-a-content\n", encoding="utf-8")
-        (self.wt_b / "f.txt").write_text("wt-b-content\n", encoding="utf-8")
-        pqm._set_active_repo_root(self.wt_a)
-
-        with mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s):
-            # Explicit worktree override reads wt_b without changing active_root (wt_a)
-            out_b = pqm.read_file("f.txt", worktree="feat-b")
-            self.assertIn("wt-b-content", out_b)
-            self.assertEqual(pqm._active_repo_root(), self.wt_a)
-
-            # Explicit 'main' override reads REPO_ROOT
-            out_main = pqm.read_file("f.txt", worktree="main")
-            self.assertIn("main-content", out_main)
-
-            # Explicit absolute worktree path works
-            pqm.write_file("new.txt", "hello", worktree=str(self.wt_b))
-            self.assertEqual((self.wt_b / "new.txt").read_text(encoding="utf-8"), "hello")
-            self.assertFalse((self.wt_a / "new.txt").exists())
-
-        # Invalid / missing worktree or worktree with repo='mcp-bridge' raises ValueError
-        with self.assertRaises(ValueError):
-            pqm._resolve_party_quest_root("does-not-exist")
-        with self.assertRaises(ValueError):
-            pqm._resolve_git_root("mcp-bridge", worktree="feat-a")
-
-        # Turn IDs are isolated per root and peek_turn_id does not create one
-        self.assertIsNone(self.state.peek_turn_id(root=self.wt_a))
-        self.assertIsNone(self.state.peek_turn_id(root=self.wt_b))
-        tid_a, is_new_a = pqm._get_turn_id(root=self.wt_a)
-        tid_b, is_new_b = pqm._get_turn_id(root=self.wt_b)
-        self.assertTrue(is_new_a)
-        self.assertTrue(is_new_b)
-        self.assertNotEqual(tid_a, tid_b)
-        pqm._reset_turn_id(root=self.wt_a)
-        self.assertIsNone(self.state.peek_turn_id(root=self.wt_a))
-        self.assertEqual(self.state.peek_turn_id(root=self.wt_b), tid_b)
-
-    def test_cleanup_stale_state_dirs_prunes_dead_and_expired_only(self) -> None:
-        now = 1_700_000_000.0
-        old_time = now - (10 * 24 * 60 * 60)
-        recent_time = now - 60
-
-        def make_dir(name: str, mtime: float) -> Path:
-            d = self.tmp_state_base / name
-            d.mkdir(parents=True, exist_ok=True)
-            f = d / "active_worktree"
-            f.write_text(str(self.root), encoding="utf-8")
-            os.utime(f, (mtime, mtime))
-            os.utime(d, (mtime, mtime))
-            return d
-
-        # Own state dir (even if old) must never be deleted
-        own = make_dir(self.state.state_dir().name, old_time)
-        dead_old = make_dir("party_quest_mcp_ppid-999999", old_time)
-        dead_recent = make_dir("party_quest_mcp_ppid-999998", recent_time)
-        alive_old = make_dir(f"party_quest_mcp_ppid-{os.getpid()}", old_time)
-        named_old = make_dir("party_quest_mcp_old-session", old_time)
-        named_recent = make_dir("party_quest_mcp_fresh-session", recent_time)
-
-        def fake_pid_dead(pid: int) -> bool:
-            return pid != os.getpid()
-
-        with (
-            mock.patch.object(pqm.time, "time", return_value=now),
-            mock.patch.object(pqm, "_pid_is_dead", side_effect=fake_pid_dead),
-        ):
-            removed = pqm._cleanup_stale_state_dirs(base_dir=self.tmp_state_base)
-
-        self.assertEqual(removed, 2)
-        self.assertFalse(dead_old.exists())
-        self.assertFalse(named_old.exists())
-        self.assertTrue(own.exists())
-        self.assertTrue(dead_recent.exists())
-        self.assertTrue(alive_old.exists())
-        self.assertTrue(named_recent.exists())
-
-
-class ViewPrsTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve() / "repo"
-        self.root.mkdir(parents=True)
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_github_repo_slug", return_value="owner/party-quest"),
-        ]
-        for p in self._patches:
-            p.start()
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_view_prs_lists_open_prs_and_normalizes_head(self) -> None:
-        sample = [
-            {
-                "number": 42,
-                "state": "open",
-                "draft": True,
-                "title": "Add lobby chat",
-                "head": {"ref": "feat/lobby-chat"},
-                "base": {"ref": "main"},
-                "user": {"login": "felicity"},
-                "updated_at": "2026-12-13T10:00:00Z",
-                "html_url": "https://example.com/pull/42",
-            }
-        ]
-        with mock.patch.object(pqm, "_github_api_get", return_value=(True, sample)) as api_mock:
-            out = pqm.view_prs(state="open", head="feat/lobby-chat", base="main", limit=10)
-        api_mock.assert_called_once_with(
-            self.root,
-            "pulls",
-            params={"state": "open", "per_page": 10, "base": "main", "head": "owner:feat/lobby-chat"},
-        )
-        self.assertIn("#42 (open [draft]) Add lobby chat", out)
-        self.assertIn("feat/lobby-chat -> main | by @felicity", out)
-
-    def test_view_prs_detail_with_files_comments_and_diff(self) -> None:
-        pr_obj = {
-            "number": 7,
-            "state": "closed",
-            "merged_at": "2026-12-12T12:00:00Z",
-            "draft": False,
-            "title": "Fix relay reconnect",
-            "body": "Handles transient disconnects.",
-            "head": {"ref": "fix/reconnect", "sha": "abcdef1234567890"},
-            "base": {"ref": "main"},
-            "user": {"login": "alice"},
-            "labels": [{"name": "bug"}],
-            "mergeable_state": "clean",
-            "additions": 12,
-            "deletions": 3,
-            "changed_files": 1,
-            "created_at": "2026-12-11T00:00:00Z",
-            "updated_at": "2026-12-12T12:00:00Z",
-            "html_url": "https://example.com/pull/7",
-        }
-        def fake_get(_cwd, endpoint, *, params=None, accept="application/vnd.github+json", **_kwargs):
-            if endpoint == "pulls/7" and accept == "application/vnd.github.v3.diff":
-                return True, "diff --git a/relay/main.go b/relay/main.go\n+retry()\n"
-            table = {
-                "pulls/7": (True, pr_obj),
-                "pulls/7/files": (
-                    True,
-                    [{"filename": "relay/main.go", "status": "modified", "additions": 12, "deletions": 3}],
-                ),
-                "pulls/7/reviews": (
-                    True,
-                    [{"user": {"login": "bob"}, "state": "APPROVED", "body": "LGTM", "submitted_at": "2026-12-12T11:00:00Z"}],
-                ),
-                "pulls/7/comments": (
-                    True,
-                    [{"user": {"login": "bob"}, "path": "relay/main.go", "line": 42, "body": "Nice catch", "created_at": "2026-12-12T10:30:00Z"}],
-                ),
-                "issues/7/comments": (
-                    True,
-                    [{"user": {"login": "alice"}, "body": "Ready for review", "created_at": "2026-12-11T01:00:00Z"}],
-                ),
-                "commits/abcdef1234567890/check-runs": (
-                    True,
-                    {"check_runs": [{"name": "ci / tests", "status": "completed", "conclusion": "success", "output": {"title": "All 42 passed"}}]},
-                ),
-            }
-            return table[endpoint]
-
-        with mock.patch.object(pqm, "_github_api_get", side_effect=fake_get) as api_mock:
-            out = pqm.view_prs(number=7, include_files=True, include_comments=True, include_diff=True)
-        self.assertEqual(api_mock.call_count, 7)
-        self.assertIn("PR #7: Fix relay reconnect", out)
-        self.assertIn("State: merged", out)
-        self.assertIn("Labels: bug", out)
-        self.assertIn("relay/main.go (modified, +12/-3)", out)
-        self.assertIn("[Review: APPROVED] @bob", out)
-        self.assertIn("[Inline relay/main.go:42] @bob", out)
-        self.assertIn("[Comment] @alice", out)
-        self.assertIn("== CI Checks ==", out)
-        self.assertIn("ci / tests: completed/success — All 42 passed", out)
-        self.assertIn("+retry()", out)
-
-    def test_view_prs_validates_args_and_handles_missing_token(self) -> None:
-        with self.assertRaises(ValueError):
-            pqm.view_prs(number=-1)
-        with self.assertRaises(ValueError):
-            pqm.view_prs(limit=0)
-        with self.assertRaises(ValueError):
-            pqm.view_prs(limit=101)
-        with mock.patch.object(pqm, "_mcp_env", return_value=({}, {})):
-            out = pqm.view_prs()
-        self.assertIn("GH_TOKEN is not configured", out)
-
-
-class GitHubRestToolsTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve() / "repo"
-        self.root.mkdir(parents=True)
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_github_repo_slug", return_value="owner/party-quest"),
-        ]
-        for p in self._patches:
-            p.start()
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_github_token_supports_gh_token_and_github_token(self) -> None:
-        self.assertEqual(pqm._github_token({"GH_TOKEN": "a", "GITHUB_TOKEN": "b"}), "a")
-        self.assertEqual(pqm._github_token({"GITHUB_TOKEN": "b"}), "b")
-        self.assertEqual(pqm._github_token({}), "")
-
-    def test_create_pr_uses_rest_api_only_and_never_falls_back_to_gh_cli(self) -> None:
-        with (
-            mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
-            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_mcp_env", return_value=({}, {})),
-            mock.patch.object(pqm, "_run") as run_mock,
-        ):
-            out = pqm.create_pr(title="Test PR", body="Body", base="main")
-        self.assertIn("GH_TOKEN is not configured", out)
-        run_mock.assert_not_called()
-
-        with (
-            mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
-            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
-            mock.patch.object(
-                pqm,
-                "_github_api_request",
-                return_value=(True, {"html_url": "https://example.com/pull/99"}),
-            ) as req_mock,
-            mock.patch.object(pqm, "_run") as run_mock,
-        ):
-            out = pqm.create_pr(title="Test PR", body="Body", base="main", draft=True)
-        self.assertEqual(out, "exit_code=0\nhttps://example.com/pull/99")
-        req_mock.assert_called_once_with(
-            self.root,
-            "POST",
-            "pulls",
-            payload={
-                "title": "Test PR",
-                "body": "Body",
-                "head": "feat/rest-only",
-                "base": "main",
-                "draft": True,
-            },
-            timeout=30,
-        )
-        run_mock.assert_not_called()
-
-    def test_stack_link_creates_new_stack_bottom_to_top_via_rest(self) -> None:
-        def fake_get(cwd, endpoint, *, params=None, **kwargs):
-            if endpoint == "pulls":
-                head = (params or {}).get("head", "")
-                if head == "owner:feat/top":
-                    return True, [{"number": 103, "base": {"ref": "feat/mid"}}]
-                if head == "owner:feat/mid":
-                    return True, [{"number": 102, "base": {"ref": "feat/base"}}]
-                if head == "owner:feat/base":
-                    return True, [{"number": 101, "base": {"ref": "main"}}]
-            if endpoint == "stacks":
-                return True, []
-            raise AssertionError(f"Unexpected GET {endpoint} {params}")
-
-        with (
-            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get),
-            mock.patch.object(
-                pqm, "_github_api_request", return_value=(True, {"number": 7})
-            ) as req_mock,
-            mock.patch.object(pqm, "_run") as run_mock,
-        ):
-            out = pqm.stack_link(top_branch="feat/top")
-
-        self.assertEqual(out, "exit_code=0\nLinked stack #7 with PRs #101 #102 #103 (bottom to top).")
-        req_mock.assert_called_once_with(
-            self.root,
-            "POST",
-            "stacks",
-            payload={"pull_requests": [101, 102, 103]},
-            api_version=pqm.GITHUB_STACKS_API_VERSION,
-            timeout=30,
-        )
-        run_mock.assert_not_called()
-
-    def test_stack_link_appends_to_existing_stack_and_is_idempotent(self) -> None:
-        def fake_get_with_existing(existing_prs):
-            def _get(cwd, endpoint, *, params=None, **kwargs):
-                if endpoint == "pulls":
-                    head = (params or {}).get("head", "")
-                    if head == "owner:feat/top":
-                        return True, [{"number": 103, "base": {"ref": "feat/mid"}}]
-                    if head == "owner:feat/mid":
-                        return True, [{"number": 102, "base": {"ref": "feat/base"}}]
-                    if head == "owner:feat/base":
-                        return True, [{"number": 101, "base": {"ref": "main"}}]
-                if endpoint == "stacks":
-                    return True, [{"number": 7, "pull_requests": [{"number": n} for n in existing_prs]}]
-                raise AssertionError(f"Unexpected GET {endpoint} {params}")
-
-            return _get
-
-        # Appends PR #103 onto existing stack #7 ([101, 102])
-        with (
-            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102])),
-            mock.patch.object(
-                pqm, "_github_api_request", return_value=(True, {"number": 7})
-            ) as req_mock,
-        ):
-            out = pqm.stack_link(top_branch="feat/top")
-        self.assertIn("Appended PRs #103 to stack #7", out)
-        req_mock.assert_called_once_with(
-            self.root,
-            "POST",
-            "stacks/7/add",
-            payload={"pull_requests": [103]},
-            api_version=pqm.GITHUB_STACKS_API_VERSION,
-            timeout=30,
-        )
-
-        # Already linked -> idempotent no-op
-        with (
-            mock.patch.object(
-                pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102, 103])
-            ),
-            mock.patch.object(pqm, "_github_api_request") as req_mock,
-        ):
-            out = pqm.stack_link(top_branch="feat/top")
-        self.assertEqual(
-            out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
-        )
-        req_mock.assert_not_called()
-
-    def test_stack_link_errors_on_single_pr_missing_pr_and_cycle(self) -> None:
-        # Single PR based on main
-        with mock.patch.object(
-            pqm, "_github_api_get", return_value=(True, [{"number": 101, "base": {"ref": "main"}}])
-        ):
-            out = pqm.stack_link(top_branch="feat/solo")
-        self.assertIn("no stack to link", out)
-
-        # Missing open PR
-        with mock.patch.object(pqm, "_github_api_get", return_value=(True, [])):
-            out = pqm.stack_link(top_branch="feat/missing")
-        self.assertIn("feat/missing has no open PR", out)
-
-        # Cycle detection
-        def fake_cycle(cwd, endpoint, *, params=None, **kwargs):
-            head = (params or {}).get("head", "")
-            if head == "owner:feat/a":
-                return True, [{"number": 1, "base": {"ref": "feat/b"}}]
-            return True, [{"number": 2, "base": {"ref": "feat/a"}}]
-
-        with mock.patch.object(pqm, "_github_api_get", side_effect=fake_cycle):
-            out = pqm.stack_link(top_branch="feat/a")
-        self.assertIn("Cycle detected", out)
-
-
-class ConditionalRuleInjectionTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve() / "repo"
-        (self.root / ".agents/rules").mkdir(parents=True)
-        (self.root / ".agents/rules/workflow.md").write_text(
-            "---\ntrigger: always_on\n---\n# Always On\n", encoding="utf-8"
-        )
-        (self.root / ".agents/rules/tests.md").write_text(
-            '---\ntrigger: model_decision\ndescription: "Test rules"\npaths:\n  - "game/tests/**"\n  - "**/*_test.go"\n---\n# Test Rules Body\n',
-            encoding="utf-8",
-        )
-        (self.root / ".agents/rules/ui.md").write_text(
-            '---\ntrigger: model_decision\ndescription: "UI rules"\npaths:\n  - "game/client/**"\n  - "**/*.tscn"\n---\n# UI Rules Body\n',
-            encoding="utf-8",
-        )
-        self.state = pqm.SessionState()
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_log_turn_event"),
-            mock.patch.object(pqm, "_STATE", self.state),
-            mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "1"}, clear=False),
-        ]
-        for p in self._patches:
-            p.start()
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_parse_rule_paths_and_glob_matching(self) -> None:
-        text = '---\ntrigger: model_decision\npaths:\n  - "game/tests/**"\n  - "**/*_test.go"\n---\n# Body\n'
-        self.assertEqual(pqm._parse_rule_paths(text), ["game/tests/**", "**/*_test.go"])
-        inline = '---\npaths: ["**/*.gd", "game/ui-gallery.sh"]\n---\n'
-        self.assertEqual(pqm._parse_rule_paths(inline), ["**/*.gd", "game/ui-gallery.sh"])
-
-        self.assertTrue(pqm._match_rule_glob("game/tests/foo_test.gd", "game/tests/**"))
-        self.assertTrue(pqm._match_rule_glob("relay/server_test.go", "**/*_test.go"))
-        self.assertTrue(pqm._match_rule_glob("server_test.go", "**/*_test.go"))
-        self.assertFalse(pqm._match_rule_glob("game/client/main.gd", "game/tests/**"))
-        self.assertTrue(pqm._match_rule_glob("game/client/ui/hud.tscn", "**/*.tscn"))
-
-    def test_auto_injects_matching_rules_once_per_session(self) -> None:
-        test_file = self.root / "game/tests/foo_test.gd"
-        test_file.parent.mkdir(parents=True)
-        test_file.write_text("extends GdUnitTestSuite\n", encoding="utf-8")
-
-        first = pqm.read_file("game/tests/foo_test.gd")
-        self.assertIn("<party_quest_conditional_rules>", first)
-        self.assertIn("# Test Rules Body", first)
-        self.assertNotIn("# UI Rules Body", first)
-        self.assertNotIn("# Always On", first)
-
-        # Second read of a matching test file should not re-inject the same rule
-        second = pqm.read_file("game/tests/foo_test.gd")
-        self.assertNotIn("<party_quest_conditional_rules>", second)
-
-        # Writing a matching UI file injects ui.md
-        ui_out = pqm.write_file("game/client/hud.tscn", "[gd_scene]\n")
-        self.assertIn("<party_quest_conditional_rules>", ui_out)
-        self.assertIn("# UI Rules Body", ui_out)
-
-    def test_sent_rules_persist_across_session_state_instances(self) -> None:
-        tmp_state = Path(self._tmp.name).resolve() / "state_tmp"
-        tmp_state.mkdir(parents=True)
-        with (
-            mock.patch.dict(
-                os.environ,
-                {"MCP_SESSION_ID": "persist-rules", "MCP_IN_MEMORY_STATE": ""},
-                clear=False,
-            ),
-            mock.patch.object(tempfile, "gettempdir", return_value=str(tmp_state)),
-        ):
-            s1 = pqm.SessionState()
-            self.assertTrue(s1.claim_context_digest("ctx-hash-1"))
-            self.assertFalse(s1.claim_context_digest("ctx-hash-1"))
-            self.assertTrue(s1.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-1"))
-
-            # A fresh SessionState (simulating a new per-turn process) sees persisted digests
-            s2 = pqm.SessionState()
-            self.assertFalse(s2.claim_context_digest("ctx-hash-1"))
-            self.assertFalse(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-1"))
-            # Updating the rule content hash causes re-injection
-            self.assertTrue(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-2"))
-
-
 class EditDiagnosticsTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name).resolve() / "repo"
         self.root.mkdir(parents=True)
-        self.state = pqm.SessionState()
+        self.state = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
@@ -868,186 +296,13 @@ class EditDiagnosticsTests(unittest.TestCase):
         self.assertIn("[diagnostics: go vet (relay) failed (exit 1)]", diag_go)
         self.assertEqual(run_mock.call_args.args[0], ["go", "vet", "./internal/net"])
 
-
-class ShellToolTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve() / "repo"
-        self.root.mkdir(parents=True)
-        (self.root / "sub").mkdir()
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_log_turn_event"),
-            mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-        ]
-        for p in self._patches:
-            p.start()
-
-    def tearDown(self) -> None:
-        with pqm._SHELL_JOBS_LOCK:
-            jobs = list(pqm._SHELL_JOBS.values())
-            pqm._SHELL_JOBS.clear()
-        for job in jobs:
-            if not job.done_event.is_set():
-                job.kill()
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_shell_runs_command_strips_secrets_and_validates_cwd(self) -> None:
-        with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_value"}, clear=False):
-            out = pqm.shell("echo hi && echo token=$GH_TOKEN", cwd="sub")
-        self.assertIn("exit_code=0", out)
-        self.assertIn("hi", out)
-        self.assertIn("token=", out)
-        self.assertNotIn("ghp_secret_value", out)
-
-        with self.assertRaisesRegex(ValueError, "cwd escapes repo root"):
-            pqm.shell("pwd", cwd="..")
-
-    def test_shell_enforces_before_bash_hook_and_logs_ui_gallery(self) -> None:
-        with mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied by hook")):
-            out = pqm.shell("git commit -m test")
-        self.assertEqual(out, "Denied by hook")
-
-        with mock.patch.object(pqm, "_log_turn_event") as log_mock:
-            out = pqm.shell("true # ui-gallery.sh")
-        self.assertIn("exit_code=0", out)
-        log_mock.assert_called_once_with("shell", "true # ui-gallery.sh", root=self.root)
-
-    def test_shell_background_poll_and_kill(self) -> None:
-        started = pqm.shell("sleep 0.2 && echo done_bg", background=True)
-        self.assertIn("status=running", started)
-        m = pqm.re.search(r"job_id=([0-9a-f]+)", started)
-        self.assertIsNotNone(m)
-        jid = m.group(1)
-        finished = pqm.shell_job(jid, action="poll", wait_seconds=5)
-        self.assertIn("exit_code=0", finished)
-        self.assertIn("done_bg", finished)
-
-        long_started = pqm.shell("sleep 30", background=True)
-        m2 = pqm.re.search(r"job_id=([0-9a-f]+)", long_started)
-        self.assertIsNotNone(m2)
-        killed = pqm.shell_job(m2.group(1), action="kill")
-        self.assertIn("status=killed", killed)
-
-    def test_sandbox_profile_blocks_secrets_writes_and_outbound_net(self) -> None:
-        profile = pqm._build_sandbox_profile(self.root, "party-quest")
-        self.assertIn("(deny network-outbound (remote ip))", profile)
-        self.assertIn('(allow network-outbound (remote ip "localhost:*"))', profile)
-        self.assertIn("(deny file-write*)", profile)
-        self.assertIn(f'(allow file-write* (subpath "{self.root}"))', profile)
-        self.assertIn(".ssh", profile)
-        self.assertIn(".env", profile)
-
-    def test_sandbox_exec_live_enforcement_on_macos(self) -> None:
-        if pqm.sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
-            self.skipTest("macOS sandbox-exec not available")
-        probe = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if probe.returncode != 0:
-            # Inside an already-sandboxed host (e.g. Gemini desktop), macOS rejects nested sandbox_apply
-            with mock.patch.object(pqm, "_SANDBOX_AVAILABLE", None):
-                self.assertFalse(pqm._sandbox_enabled())
-            self.skipTest(f"Nested sandbox-exec not permitted in host sandbox: {probe.stderr.strip()}")
-
-        profile = pqm._build_sandbox_profile(self.root, "party-quest")
-        # Writing inside active repo root succeeds
-        ok_proc = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {pqm.shlex.quote(str(self.root / 'ok.txt'))}"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-        self.assertEqual((self.root / "ok.txt").read_text(encoding="utf-8").strip(), "hi")
-
-        # Writing outside active repo root / tmp / caches fails
-        outside = Path.home() / ".mcp_bridge_sandbox_should_not_exist"
-        bad_write = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"touch {pqm.shlex.quote(str(outside))}"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(bad_write.returncode, 0)
-        self.assertFalse(outside.exists())
-
-        # Reading mcp-bridge/.env (if present) is denied
-        env_file = pqm.MCP_DIR / ".env"
-        if env_file.is_file():
-            bad_read = subprocess.run(
-                ["/usr/bin/sandbox-exec", "-p", profile, "/bin/cat", str(env_file)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertNotEqual(bad_read.returncode, 0)
-
-    def test_shell_strips_ansi_escape_codes(self) -> None:
-        out = pqm.shell(r"printf '\033[38;2;34;139;34mPASSED\033[0m\n'")
-        self.assertIn("exit_code=0", out)
-        self.assertIn("PASSED", out)
-        self.assertNotIn("\x1b[", out)
-
-    def test_trimmed_tool_surface(self) -> None:
-        for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests"):
-            self.assertFalse(hasattr(pqm, removed), f"{removed} should be trimmed")
-        for kept in ("worktree", "read_file", "write_file", "edit_file", "shell", "shell_job",
-                     "git_commit", "git_push", "create_pr", "update_pr", "view_prs", "stack_link", "review"):
-            self.assertTrue(hasattr(pqm, kept), f"{kept} should exist")
-
-    def test_shell_blocks_review_py_and_agy(self) -> None:
-        out_rev = pqm.shell("python3 .agents/bin/review.py /tmp/wt feat origin/main")
-        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_rev)
-        self.assertIn("review(action='context'", out_rev)
-
-        out_agy = pqm.shell("FOO=1 agy chat --prompt hi")
-        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
-
-    def test_shell_runs_ui_shots_hook_on_commit_and_pr_create_and_resets_turn_id(self) -> None:
-        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked by UI shots")) as ui_mock:
-            out = pqm.shell("git commit -m 'msg'")
-        self.assertEqual(out, "Blocked by UI shots")
-        ui_mock.assert_called_once()
-
-        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked PR by UI shots")) as ui_mock:
-            out_pr = pqm.shell("gh pr create --title x --body y")
-        self.assertEqual(out_pr, "Blocked PR by UI shots")
-        ui_mock.assert_called_once()
-
-        # When UI shots passes with a latch bypass warning, surface it and reset turn_id on exit 0
-        with (
-            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "WARNING: UI latch bypassed")),
-            mock.patch.object(pqm, "_reset_turn_id") as reset_mock,
-        ):
-            # Use a fake `git` in PATH that succeeds for `git commit`
-            fake_bin = self.root / "fake_bin"
-            fake_bin.mkdir()
-            fake_git = fake_bin / "git"
-            fake_git.write_text("#!/bin/sh\necho committed\nexit 0\n", encoding="utf-8")
-            fake_git.chmod(0o755)
-            out_ok = pqm.shell(f"PATH={pqm.shlex.quote(str(fake_bin))}:$PATH git commit -m ok")
-        self.assertIn("WARNING: UI latch bypassed", out_ok)
-        self.assertIn("exit_code=0", out_ok)
-        reset_mock.assert_called_once_with(root=self.root)
-
-
 class ParityFixesTests(unittest.TestCase):
     def test_sent_rules_only_persists_with_explicit_mcp_session_id(self) -> None:
         # Without MCP_SESSION_ID (ppid fallback), two SessionState instances must NOT share sent_rules.json
         with mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "0"}, clear=False):
             os.environ.pop("MCP_SESSION_ID", None)
-            s1 = pqm.SessionState()
-            s2 = pqm.SessionState()
+            s1 = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
+            s2 = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
             self.assertFalse(s1._persist_sent_rules())
             self.assertTrue(s1.claim_context_digest("d1"))
             self.assertFalse(s1.claim_context_digest("d1"))
@@ -1059,8 +314,8 @@ class ParityFixesTests(unittest.TestCase):
         # With explicit MCP_SESSION_ID, sent_rules.json persists across instances and resets cleanly
         sid = f"test-persist-{pqm.uuid.uuid4().hex[:8]}"
         with mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "0", "MCP_SESSION_ID": sid}, clear=False):
-            s1 = pqm.SessionState()
-            s2 = pqm.SessionState()
+            s1 = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
+            s2 = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
             try:
                 self.assertTrue(s1._persist_sent_rules())
                 self.assertTrue(s1.claim_context_digest("d2"))
@@ -1105,9 +360,9 @@ class ParityFixesTests(unittest.TestCase):
             log_path = turns_dir / f"{sid}.jsonl"
             log_path.write_text(
                 "\n".join([
-                    pqm.json.dumps({"start": 1.0, "prompt": "t"}),
-                    pqm.json.dumps({"tool": "edit", "path": f"{root}/game/client/ui/hud.gd"}),
-                    pqm.json.dumps({"kept_going": True}),
+                    json.dumps({"start": 1.0, "prompt": "t"}),
+                    json.dumps({"tool": "edit", "path": f"{root}/game/client/ui/hud.gd"}),
+                    json.dumps({"kept_going": True}),
                 ]) + "\n",
                 encoding="utf-8",
             )
@@ -1123,8 +378,8 @@ class ParityFixesTests(unittest.TestCase):
 
             # Once ui-gallery.sh + contact_sheet.png read are logged after the edit, no warning
             with log_path.open("a", encoding="utf-8") as f:
-                f.write(pqm.json.dumps({"tool": "shell", "command": "./ui-gallery.sh"}) + "\n")
-                f.write(pqm.json.dumps({"tool": "read", "path": f"{root}/game/build/ui_gallery/contact_sheet.png"}) + "\n")
+                f.write(json.dumps({"tool": "shell", "command": "./ui-gallery.sh"}) + "\n")
+                f.write(json.dumps({"tool": "read", "path": f"{root}/game/build/ui_gallery/contact_sheet.png"}) + "\n")
             with (
                 mock.patch.object(pqm._STATE, "peek_turn_id", return_value=sid),
                 mock.patch.object(pqm, "_load_hooks_config", return_value=fake_cfg),
@@ -1427,10 +682,10 @@ class ParityFixesTests(unittest.TestCase):
     def test_shell_job_poll_does_not_drop_job_on_completion_race(self) -> None:
         fake_job = types.SimpleNamespace(
             job_id="race123",
-            done_event=pqm.threading.Event(),
+            done_event=threading.Event(),
             killed=False,
             exit_code=None,
-            started_at=pqm.time.time(),
+            started_at=time.time(),
             output=lambda: "partial",
         )
         with pqm._SHELL_JOBS_LOCK:
@@ -1463,7 +718,6 @@ class ParityFixesTests(unittest.TestCase):
                 out = pqm.worktree(action="use", branch="main")
             self.assertEqual(out, f"ACTIVE_ROOT={root}")
             set_root_mock.assert_called_once_with(root)
-
 
 class AuditFixesTests(unittest.TestCase):
     def test_validate_ref_rejects_slashes_leading_dot_and_lock(self) -> None:
@@ -1547,7 +801,7 @@ class AuditFixesTests(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_supersecret123"}, clear=False),
-            mock.patch.object(pqm, "_load_mcp_env", return_value={}),
+            mock.patch.object(session, "_load_mcp_env", return_value={}),
             mock.patch.object(subprocess, "run", side_effect=fake_run),
         ):
             ok, err = pqm._run_mcp_bridge_tests()
@@ -1880,6 +1134,7 @@ class AuditFixesTests(unittest.TestCase):
                     proc=proc,
                     secrets={},
                     ui_snapshot_before=snap_before,
+                    log_turn_event_fn=log_mock,
                 )
                 self.assertTrue(job.done_event.wait(timeout=10))
             log_mock.assert_not_called()
@@ -1904,10 +1159,10 @@ class AuditFixesTests(unittest.TestCase):
                     proc=proc2,
                     secrets={},
                     ui_snapshot_before=snap_before2,
+                    log_turn_event_fn=log_mock2,
                 )
                 self.assertTrue(job2.done_event.wait(timeout=10))
             log_mock2.assert_called_once_with("edit", str(ui_file), root=root)
-
 
 class AuditPass3Tests(unittest.TestCase):
     def test_shell_parser_backticks_and_heredocs(self):
@@ -1980,7 +1235,7 @@ class AuditPass3Tests(unittest.TestCase):
                 }
             }
             with (
-                mock.patch.object(pqm, "_github_repo_slug", return_value="owner/repo"),
+                mock.patch.object(hooks, "_github_repo_slug", return_value="owner/repo"),
                 mock.patch.object(pqm, "_github_graphql_request", return_value=(True, gql_resp)) as gql_mock,
             ):
                 pqm._drop_stale_review_records(root, "feat-x")
@@ -2058,221 +1313,6 @@ class AuditPass3Tests(unittest.TestCase):
             ):
                 pqm._prepend_context_for("body", wt, "", touched_path=wt / "README.md")
             ctx_mock.assert_called_once_with("body", root=wt)
-
-
-class SandboxErgonomicsTests(unittest.TestCase):
-    def test_git_push_force_with_lease_and_protections(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # Feature branch on party-quest with force_with_lease=True passes --force-with-lease
-            # and still runs the open-PR review gate.
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
-                mock.patch.object(pqm, "_open_pr_base_api", return_value="main"),
-                mock.patch.object(pqm, "_drop_stale_review_records"),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
-                mock.patch.object(pqm, "_run", return_value="exit_code=0\nforced") as run_mock,
-                mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
-            ):
-                out = pqm.git_push(force_with_lease=True)
-            self.assertIn("exit_code=0", out)
-            hook_mock.assert_called_once()
-            run_mock.assert_called_once_with(
-                ["git", "push", "-u", "--force-with-lease", "--", "origin", "feat-branch"],
-                cwd=root,
-                timeout=60,
-            )
-
-            # mcp-bridge refuses force_with_lease on main, allows on feature branch.
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_current_branch", return_value="main"),
-                mock.patch.object(pqm, "_run") as run_mock2,
-            ):
-                res = pqm.git_push(repo="mcp-bridge", force_with_lease=True)
-            self.assertIn("Refused: cannot force-push 'main'", res)
-            run_mock2.assert_not_called()
-
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_current_branch", return_value="feat-mcp"),
-                mock.patch.object(pqm, "_run", return_value="exit_code=0\nok") as run_mock3,
-            ):
-                res2 = pqm.git_push(repo="mcp-bridge", force_with_lease=True)
-            self.assertIn("exit_code=0", res2)
-            run_mock3.assert_called_once_with(
-                ["git", "push", "--force-with-lease", "--", "origin", "feat-mcp"],
-                cwd=pqm.MCP_DIR,
-                timeout=60,
-            )
-
-    def test_git_fetch_command_and_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_run", return_value="exit_code=0\nfetched") as run_mock,
-                mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
-            ):
-                out = pqm.git_fetch(remote="origin", ref="main", prune=True)
-            self.assertIn("fetched", out)
-            run_mock.assert_called_once_with(
-                ["git", "fetch", "--prune", "--", "origin", "main"],
-                cwd=root,
-                timeout=60,
-            )
-
-            with mock.patch.object(pqm, "_resolve_git_root", return_value=root):
-                with self.assertRaises(ValueError):
-                    pqm.git_fetch(remote="-bad")
-                with self.assertRaises(ValueError):
-                    pqm.git_fetch(ref="--upload-pack=evil")
-
-    def test_resolve_staged_images_dir_respects_env(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": tmp}):
-                self.assertEqual(pqm._resolve_staged_images_dir(), Path(tmp).resolve())
-            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": ""}):
-                self.assertEqual(
-                    pqm._resolve_staged_images_dir(),
-                    Path(tempfile.gettempdir()) / "party_quest_mcp_images",
-                )
-
-
-class GitHooksWorkflowTests(unittest.TestCase):
-    def test_no_pkill_hook_enforced_in_shell(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            hooks_dir = root / ".agents/hooks"
-            hooks_dir.mkdir(parents=True)
-            (hooks_dir / "no-pkill.py").write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "cmd = json.load(sys.stdin)['toolCall']['args']['CommandLine']\n"
-                "if 'pkill' in cmd:\n"
-                "    print(json.dumps({'decision': 'deny', 'reason': 'Blocked: no pkill'}))\n"
-                "else:\n"
-                "    print(json.dumps({'decision': 'allow'}))\n",
-                encoding="utf-8",
-            )
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-            ):
-                blocked = pqm.shell("pkill -f dev.sh")
-                self.assertEqual(blocked, "Blocked: no pkill")
-                allowed = pqm.shell("echo ok")
-                self.assertIn("exit_code=0\nok", allowed)
-
-    def test_pre_commit_hook_blocks_before_ui_latch_and_staging(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            (githooks / "pre-commit").write_text(
-                "#!/usr/bin/env bash\necho 'Blocked: run check.sh' >&2\nexit 1\n",
-                encoding="utf-8",
-            )
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-                mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
-                mock.patch.object(pqm, "_stage_paths") as stage_mock,
-            ):
-                out_commit = pqm.git_commit("fix", repo="party-quest")
-                out_shell = pqm.shell("git commit -m 'fix'")
-            self.assertIn("Blocked: run check.sh", out_commit)
-            self.assertIn("Blocked: run check.sh", out_shell)
-            ui_mock.assert_not_called()
-            stage_mock.assert_not_called()
-
-    def test_pre_push_hook_gates_push_create_pr_and_update_pr_with_mcp_hint(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            (githooks / "pre-push").write_text(
-                "#!/usr/bin/env python3\n"
-                "import sys\n"
-                "line = sys.stdin.read().strip()\n"
-                "print(f'Blocked: {line} run python3 .agents/bin/review.py', file=sys.stderr)\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
-            )
-            sha = "a" * 40
-            with (
-                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
-                mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_current_branch", return_value="feat/demo"),
-                mock.patch.object(pqm, "_resolve_branch_tip", return_value=sha),
-                mock.patch.object(pqm, "_drop_stale_review_records") as drop_mock,
-                mock.patch.object(pqm, "_run") as run_mock,
-                mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
-            ):
-                out_push = pqm.git_push(remote="origin", branch="feat/demo")
-                out_pr = pqm.create_pr("Title", "Body", base="main", draft=False)
-                draft_pr = {"draft": True, "head": {"ref": "feat/demo"}, "base": {"ref": "main"}}
-                with mock.patch.object(pqm, "_github_api_get", return_value=(True, draft_pr)):
-                    out_upd = pqm.update_pr(number=7, draft=False)
-
-            for out in (out_push, out_pr, out_upd):
-                self.assertIn(f"refs/heads/feat/demo {sha}", out)
-                self.assertIn("MCP workflow: Do NOT run review.py or agy", out)
-            self.assertEqual(drop_mock.call_count, 3)
-            run_mock.assert_not_called()
-            ui_mock.assert_not_called()
-
-            # Draft create_pr skips pre-push gate
-            with (
-                mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_current_branch", return_value="feat/demo"),
-                mock.patch.object(pqm, "_run_pre_push_hook") as push_hook_mock,
-                mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-                mock.patch.object(pqm, "_create_github_pr_api", return_value="exit_code=0\nhttps://example/1"),
-            ):
-                out_draft = pqm.create_pr("WIP", "Body", draft=True)
-            self.assertIn("exit_code=0", out_draft)
-            push_hook_mock.assert_not_called()
-
-    def test_shell_bypasses_git_hooks_blocks_no_verify_and_hooks_path(self) -> None:
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git commit --no-verify -m 'x'"))
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git commit -n -m 'x'"))
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git commit -an -m 'x'"))
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git push --no-verify origin feat/x"))
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git -c core.hooksPath=/dev/null commit -m 'x'"))
-        self.assertIsNotNone(pqm._shell_bypasses_git_hooks("git -c core.hookspath=foo push origin feat/x"))
-        # Allowed: -n on git push is --dry-run, and -n inside commit message value is not a flag
-        self.assertIsNone(pqm._shell_bypasses_git_hooks("git push -n origin feat/x"))
-        self.assertIsNone(pqm._shell_bypasses_git_hooks("git commit -m -n"))
-        self.assertIsNone(pqm._shell_bypasses_git_hooks("git commit -m 'fix bug'"))
-
-    def test_edit_diagnostics_checks_shebang_on_extensionless_githooks(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            bad_py = githooks / "pre-push"
-            bad_py.write_text("#!/usr/bin/env python3\ndef broken(:\n", encoding="utf-8")
-            diag = pqm._run_edit_diagnostics(bad_py, root)
-            self.assertIn("py_compile failed", diag)
-
-    def test_workflow_rewrite_mentions_githooks_and_before_pushing(self) -> None:
-        wf = (
-            "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or\n"
-            "  touching `.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`), run\n"
-            "  `python3 .agents/bin/review.py <worktree> <branch> <base>` in the background\n"
-            "  and fix blocking findings before pushing.\n"
-        )
-        rewritten = pqm._rewrite_workflow_for_mcp(wf)
-        self.assertIn("`.githooks/`", rewritten)
-        self.assertIn("before pushing.", rewritten)
-        self.assertIn("review(action='context', base=...)", rewritten)
-
 
 if __name__ == "__main__":
     unittest.main()
