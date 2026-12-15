@@ -35,6 +35,7 @@ from mcp_types import ImageContent, TextContent
 from shell_parser import (
     _git_subcommand_index,
     _parse_shell_commands,
+    _shell_bypasses_git_hooks,
     _shell_git_push_has_bulk_flag,
     _shell_git_push_targets as _shell_parser_git_push_targets,
     _shell_invokes_blocked_review,
@@ -574,10 +575,13 @@ def _load_always_on_context(root: Path | None = None) -> str:
         "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
         "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
         "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
-        "sandbox without outbound internet or `GH_TOKEN` and enforces `before-bash.py` plus the UI-shots gate "
-        "on commits; use `git_fetch`, `git_push` (supports `force_with_lease=True` on feature branches), "
+        "sandbox without outbound internet or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, "
+        "`.githooks/pre-commit`, `.githooks/pre-push`) plus the UI-shots gate on commits; use `git_fetch`, "
+        "`git_push` (supports `force_with_lease=True` on feature branches), "
         "`create_pr`, `update_pr`, `view_prs`, and `stack_link` for remote git and GitHub operations.\n"
-        "- Before `create_pr` (or pushing to a branch with an open PR), call `review(action='context', ...)`, "
+        "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
+        "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`) or calling `create_pr`, call "
+        "`review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`).\n"
@@ -1128,8 +1132,151 @@ def _load_review_store(root: Path):
     return mod
 
 
+_MCP_REVIEW_HINT = (
+    "\n\nMCP workflow: Do NOT run review.py or agy. Instead call "
+    "review(action='context', base=...), delegate the review to an independent "
+    "invoke_subagent (role 'Code Reviewer'), and save its report via "
+    "review(action='record', report=..., base=...)."
+)
+
+
+def _append_mcp_review_hint(text: str) -> str:
+    if ".agents/bin/review.py" in text and "MCP workflow: Do NOT run review.py" not in text:
+        return text + _MCP_REVIEW_HINT
+    return text
+
+
+def _run_no_pkill_hook(command_line: str, cwd: Path, root: Path | None = None) -> tuple[bool, str]:
+    """Run .agents/hooks/no-pkill.py 1:1 with Antigravity's JSON contract."""
+    target_root = root if root is not None else _active_repo_root()
+    hook = target_root / ".agents/hooks/no-pkill.py"
+    if not hook.is_file():
+        return True, ""
+    env, secrets = _shell_env()
+    payload = {
+        "workspacePaths": [str(target_root)],
+        "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(payload),
+            cwd=target_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Blocked: .agents/hooks/no-pkill.py timed out after 15s"
+    except OSError as err:
+        return False, _scrub(f"Blocked: failed to run no-pkill.py: {err}", secrets)
+    raw = _scrub(proc.stdout.strip(), secrets)
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: no-pkill.py returned invalid JSON (exit {proc.returncode}): {err}"
+    decision = data.get("decision")
+    reason = _scrub(str(data.get("reason") or ""), secrets)
+    if decision == "deny":
+        return False, reason or "Blocked by .agents/hooks/no-pkill.py"
+    if proc.returncode != 0:
+        err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+        return False, f"Blocked: no-pkill.py exited {proc.returncode}: {err}"
+    return True, reason
+
+
+def _run_pre_commit_hook(root: Path | None = None) -> tuple[bool, str]:
+    """Run .githooks/pre-commit directly so commits fail before staging or burning the UI latch."""
+    target_root = root if root is not None else _active_repo_root()
+    hook = target_root / ".githooks/pre-commit"
+    if not hook.is_file():
+        return True, ""
+    env, secrets = _shell_env()
+    try:
+        proc = subprocess.run(
+            ["/bin/bash", str(hook)],
+            cwd=target_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Blocked: .githooks/pre-commit timed out after 60s"
+    except OSError as err:
+        return False, _scrub(f"Blocked: failed to run .githooks/pre-commit: {err}", secrets)
+    combined = _scrub(
+        _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
+        secrets,
+    )
+    if proc.returncode != 0:
+        return False, combined or f"Blocked by .githooks/pre-commit (exit {proc.returncode})"
+    return True, combined
+
+
+def _resolve_branch_tip(root: Path, branch: str) -> str | None:
+    """Resolve branch to a full 40-char commit SHA (trying local branch then origin/<branch>)."""
+    for ref in (f"refs/heads/{branch}^{{commit}}", f"refs/remotes/origin/{branch}^{{commit}}"):
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "-q", ref],
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if re.fullmatch(r"[0-9a-f]{40}", sha):
+                return sha
+    return None
+
+
+def _run_pre_push_hook(branch: str, root: Path | None = None, tip: str = "") -> tuple[bool, str]:
+    """Run .githooks/pre-push for a branch, pruning stale review records via GraphQL first."""
+    target_root = root if root is not None else _active_repo_root()
+    hook = target_root / ".githooks/pre-push"
+    if not hook.is_file():
+        return True, ""
+    resolved_tip = tip.strip() or _resolve_branch_tip(target_root, branch)
+    if not resolved_tip:
+        return (
+            False,
+            f"Blocked: could not resolve commit SHA for branch '{branch}' before running .githooks/pre-push. "
+            "Run git_fetch first if the branch only exists on origin.",
+        )
+    _drop_stale_review_records(target_root, branch)
+    env, secrets = _shell_env()
+    stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {'0' * 40}\n"
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=stdin_line,
+            cwd=target_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Blocked: .githooks/pre-push timed out after 60s"
+    except OSError as err:
+        return False, _scrub(f"Blocked: failed to run .githooks/pre-push: {err}", secrets)
+    combined = _scrub(
+        _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
+        secrets,
+    )
+    if proc.returncode != 0:
+        reason = _append_mcp_review_hint(combined or f"Blocked by .githooks/pre-push (exit {proc.returncode})")
+        return False, reason
+    return True, combined
+
+
 def _run_before_bash_hook(command_line: str, cwd: Path, root: Path | None = None) -> tuple[bool, str]:
-    """Run .agents/hooks/before-bash.py 1:1 with Antigravity's JSON contract."""
+    """Run legacy .agents/hooks/before-bash.py 1:1 with Antigravity's JSON contract."""
     target_root = root if root is not None else _active_repo_root()
     hook = target_root / ".agents/hooks/before-bash.py"
     if not hook.is_file():
@@ -1163,14 +1310,7 @@ def _run_before_bash_hook(command_line: str, cwd: Path, root: Path | None = None
     decision = data.get("decision")
     reason = _scrub(str(data.get("reason") or ""), secrets)
     if decision == "deny":
-        if ".agents/bin/review.py" in reason:
-            reason += (
-                "\n\nMCP workflow: Do NOT run review.py or agy. Instead call "
-                "review(action='context', base=...), delegate the review to an independent "
-                "invoke_subagent (role 'Code Reviewer'), and save its report via "
-                "review(action='record', report=..., base=...)."
-            )
-        return False, reason or "Blocked by .agents/hooks/before-bash.py"
+        return False, _append_mcp_review_hint(reason) or "Blocked by .agents/hooks/before-bash.py"
     if proc.returncode != 0:
         err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
         return False, f"Blocked: before-bash.py exited {proc.returncode}: {err}"
@@ -1190,8 +1330,7 @@ def _is_ui_turn_event(kind: str, value: str) -> bool:
 
 def _log_turn_event(kind: str, value: str, root: Path | None = None) -> None:
     """Record UI-relevant tool events directly into config.TURNS_DIR for
-    ui-shots-on-stop.py without spawning log-turn.py (which would invoke
-    Antigravity's agy wiki-reminder hook)."""
+    ui-shots-on-stop.py without spawning log-turn.py."""
     if not _is_ui_turn_event(kind, value):
         return
     target_root = root if root is not None else _active_repo_root()
@@ -1357,6 +1496,17 @@ def _run_edit_diagnostics(path: Path, root: Path) -> str:
     or formatted `[diagnostics: ...]` blocks when issues are detected.
     """
     suffix = path.suffix.lower()
+    if not suffix:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                first_line = f.readline(200)
+        except OSError:
+            first_line = ""
+        if first_line.startswith("#!"):
+            if "python" in first_line:
+                suffix = ".py"
+            elif re.search(r"\b(?:ba|da|k|z)?sh\b", first_line):
+                suffix = ".sh"
     env, secrets = _mcp_env()
     for key in SECRET_ENV_KEYS:
         env.pop(key, None)
@@ -2002,7 +2152,8 @@ def shell(
     """Run a sandboxed bash command in party-quest (active/specified worktree) or mcp-bridge.
 
     Runs inside a macOS sandbox (no outbound internet, writes restricted to the active repo/tmp/caches,
-    credentials and GH_TOKEN blocked) and enforces .agents/hooks/before-bash.py for party-quest.
+    credentials and GH_TOKEN blocked) and enforces .agents/hooks/no-pkill.py and .githooks/
+    (with .agents/hooks/before-bash.py fallback for older worktrees) for party-quest.
     If the command is still running after wait_seconds (or background=True), returns a job_id to poll
     or kill via shell_job so long commands like check.sh or ui-gallery.sh never hit MCP timeouts.
     """
@@ -2018,56 +2169,106 @@ def shell(
         blocked_review = _shell_invokes_blocked_review(cleaned)
         if blocked_review:
             return _prepend_context_for(blocked_review, root, worktree)
+        hook_bypass = _shell_bypasses_git_hooks(cleaned)
+        if hook_bypass:
+            return _prepend_context_for(hook_bypass, root, worktree)
         bulk_push_flag = _shell_git_push_has_bulk_flag(cleaned)
         if bulk_push_flag:
             return _prepend_context_for(
                 f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch.", root, worktree
             )
         push_targets = _shell_git_push_targets(cleaned, run_cwd)
-        all_push_resolved = False
-        if push_targets is not None:
-            all_push_resolved = True
-            for target_branch in push_targets:
-                if target_branch in {"main", "master", "HEAD"}:
-                    return _prepend_context_for(
-                        f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
-                    )
-                pr_base = _open_pr_base_api(root, target_branch)
-                if pr_base is None:
-                    all_push_resolved = False
-                elif pr_base:
-                    _drop_stale_review_records(root, target_branch)
-                    cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
-                    ok_pr_gate, pr_note = (
-                        _run_before_bash_hook(cmd_str, root, root=root)
-                        if worktree.strip()
-                        else _run_before_bash_hook(cmd_str, root)
-                    )
-                    if not ok_pr_gate:
-                        return _prepend_context_for(pr_note, root, worktree)
-                    if pr_note:
-                        pre_notes.append(pr_note)
-        # When git push open-PR status was already resolved via REST API, avoid
-        # sending raw `git push` to before-bash.py (which stalls on `gh pr view`
-        # under macOS Keychain TLS and would double-run the review gate).
-        hook_cmd: str | None = cleaned
-        if push_targets is not None and all_push_resolved:
-            non_push_segs = [
-                seg
-                for seg in _parse_shell_commands(cleaned)
-                if not ((sub := _git_subcommand_index(seg)) is not None and sub[0] == "push")
-            ]
-            hook_cmd = " ; ".join(shlex.join(seg) for seg in non_push_segs) if non_push_segs else None
-        if hook_cmd is not None:
-            ok_hook, hook_note = (
-                _run_before_bash_hook(hook_cmd, run_cwd, root=root)
-                if worktree.strip()
-                else _run_before_bash_hook(hook_cmd, run_cwd)
-            )
-            if not ok_hook:
-                return _prepend_context_for(hook_note, root, worktree)
-            if hook_note:
-                pre_notes.append(hook_note)
+        uses_githooks = (
+            (root / ".agents/hooks/no-pkill.py").is_file()
+            or (root / ".githooks/pre-commit").is_file()
+            or (root / ".githooks/pre-push").is_file()
+        )
+        if uses_githooks:
+            ok_pkill, pkill_note = _run_no_pkill_hook(cleaned, run_cwd, root=root)
+            if not ok_pkill:
+                return _prepend_context_for(pkill_note, root, worktree)
+            if pkill_note:
+                pre_notes.append(pkill_note)
+            if push_targets is not None:
+                for target_branch in push_targets:
+                    if target_branch in {"main", "master", "HEAD"}:
+                        return _prepend_context_for(
+                            f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
+                        )
+                    ok_push, push_note = _run_pre_push_hook(target_branch, root=root)
+                    if not ok_push:
+                        return _prepend_context_for(push_note, root, worktree)
+                    if push_note:
+                        pre_notes.append(push_note)
+            if _shell_invokes_git_commit(cleaned):
+                ok_commit, commit_note = _run_pre_commit_hook(root=root)
+                if not ok_commit:
+                    return _prepend_context_for(commit_note, root, worktree)
+                if commit_note:
+                    pre_notes.append(commit_note)
+            if _shell_invokes_gh_pr_create(cleaned):
+                is_draft_pr = any(
+                    tok in {"--draft", "-d"}
+                    for seg in _parse_shell_commands(cleaned)
+                    if Path(seg[0]).name == "gh"
+                    for tok in seg[1:]
+                )
+                if not is_draft_pr:
+                    try:
+                        pr_branch = _current_branch(run_cwd)
+                    except ValueError:
+                        pr_branch = ""
+                    if pr_branch and pr_branch not in {"main", "master", "HEAD"}:
+                        ok_pr, pr_note = _run_pre_push_hook(pr_branch, root=root)
+                        if not ok_pr:
+                            return _prepend_context_for(pr_note, root, worktree)
+                        if pr_note:
+                            pre_notes.append(pr_note)
+        else:
+            all_push_resolved = False
+            if push_targets is not None:
+                all_push_resolved = True
+                for target_branch in push_targets:
+                    if target_branch in {"main", "master", "HEAD"}:
+                        return _prepend_context_for(
+                            f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
+                        )
+                    pr_base = _open_pr_base_api(root, target_branch)
+                    if pr_base is None:
+                        all_push_resolved = False
+                    elif pr_base:
+                        _drop_stale_review_records(root, target_branch)
+                        cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
+                        ok_pr_gate, pr_note = (
+                            _run_before_bash_hook(cmd_str, root, root=root)
+                            if worktree.strip()
+                            else _run_before_bash_hook(cmd_str, root)
+                        )
+                        if not ok_pr_gate:
+                            return _prepend_context_for(pr_note, root, worktree)
+                        if pr_note:
+                            pre_notes.append(pr_note)
+            # When git push open-PR status was already resolved via REST API, avoid
+            # sending raw `git push` to before-bash.py (which stalls on `gh pr view`
+            # under macOS Keychain TLS and would double-run the review gate).
+            hook_cmd: str | None = cleaned
+            if push_targets is not None and all_push_resolved:
+                non_push_segs = [
+                    seg
+                    for seg in _parse_shell_commands(cleaned)
+                    if not ((sub := _git_subcommand_index(seg)) is not None and sub[0] == "push")
+                ]
+                hook_cmd = " ; ".join(shlex.join(seg) for seg in non_push_segs) if non_push_segs else None
+            if hook_cmd is not None:
+                ok_hook, hook_note = (
+                    _run_before_bash_hook(hook_cmd, run_cwd, root=root)
+                    if worktree.strip()
+                    else _run_before_bash_hook(hook_cmd, run_cwd)
+                )
+                if not ok_hook:
+                    return _prepend_context_for(hook_note, root, worktree)
+                if hook_note:
+                    pre_notes.append(hook_note)
         # Run ui-shots-on-stop.py last so refused commands do not burn its one-time retry latch.
         if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
             ok_ui, ui_note = (
@@ -2309,11 +2510,14 @@ def git_commit(
             return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
-    ok_hook, hook_note = (
-        _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root, root=root)
-        if worktree.strip()
-        else _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
-    )
+    if (root / ".githooks/pre-commit").is_file():
+        ok_hook, hook_note = _run_pre_commit_hook(root=root)
+    else:
+        ok_hook, hook_note = (
+            _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root, root=root)
+            if worktree.strip()
+            else _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root)
+        )
     if not ok_hook:
         return _prepend_context_for(hook_note, root, worktree)
     ok_ui, ui_reason = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
@@ -2325,7 +2529,7 @@ def git_commit(
     out = _run(["git", "commit", "-m", message], cwd=root)
     if out.startswith("exit_code=0\n"):
         _reset_turn_id(root=root)
-    notes = [n for n in (ui_reason, hook_note) if n]
+    notes = [n for n in (ui_reason, hook_note) if n and n not in out]
     res = "\n".join(notes + [out]).strip() if notes else out
     return _prepend_context_for(res, root, worktree)
 
@@ -2387,41 +2591,42 @@ def git_push(
             f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
         )
     target_branch = _validate_ref(target_branch, "branch name")
-    # Check open-PR status via REST API first so we avoid running before-bash.py
-    # twice and avoid stalling on `gh pr view` under macOS Keychain TLS in
-    # sandboxed MCP subprocesses. When has_open_pr is False, before-bash.py is
-    # intentionally skipped because its only git-push rule (aside from --all /
-    # --mirror, which this tool cannot emit) is the open-PR reviewer gate.
-    # Note: before-bash.py's drop_stale_records still calls `gh api graphql`,
-    # which degrades silently if Keychain TLS fails.
-    pr_base = _open_pr_base_api(root, target_branch)
     hook_note = ""
-    if pr_base:
-        _drop_stale_review_records(root, target_branch)
-        cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
-        ok_pr_gate, hook_note = (
-            _run_before_bash_hook(cmd_str, root, root=root)
-            if worktree.strip()
-            else _run_before_bash_hook(cmd_str, root)
-        )
-        if not ok_pr_gate:
-            return _prepend_context_for(hook_note, root, worktree)
-    elif pr_base is None:
-        lease_flag = " --force-with-lease" if force_with_lease else ""
-        cmd_str = f"git push -u{lease_flag} {shlex.quote(remote)} {shlex.quote(target_branch)}"
-        ok_hook, hook_note = (
-            _run_before_bash_hook(cmd_str, root, root=root)
-            if worktree.strip()
-            else _run_before_bash_hook(cmd_str, root)
-        )
+    if (root / ".githooks/pre-push").is_file():
+        ok_hook, hook_note = _run_pre_push_hook(target_branch, root=root)
         if not ok_hook:
             return _prepend_context_for(hook_note, root, worktree)
+    else:
+        # Legacy before-bash.py path for older worktrees that haven't rebased onto .githooks/.
+        pr_base = _open_pr_base_api(root, target_branch)
+        if pr_base:
+            _drop_stale_review_records(root, target_branch)
+            cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
+            ok_pr_gate, hook_note = (
+                _run_before_bash_hook(cmd_str, root, root=root)
+                if worktree.strip()
+                else _run_before_bash_hook(cmd_str, root)
+            )
+            if not ok_pr_gate:
+                return _prepend_context_for(hook_note, root, worktree)
+        elif pr_base is None:
+            lease_flag = " --force-with-lease" if force_with_lease else ""
+            cmd_str = f"git push -u{lease_flag} {shlex.quote(remote)} {shlex.quote(target_branch)}"
+            ok_hook, hook_note = (
+                _run_before_bash_hook(cmd_str, root, root=root)
+                if worktree.strip()
+                else _run_before_bash_hook(cmd_str, root)
+            )
+            if not ok_hook:
+                return _prepend_context_for(hook_note, root, worktree)
     push_cmd = ["git", "push", "-u"]
     if force_with_lease:
         push_cmd.append("--force-with-lease")
     push_cmd.extend(["--", remote, target_branch])
     out = _run(push_cmd, cwd=root, timeout=60)
-    res = f"{hook_note}\n{out}".strip() if hook_note else out
+    if not out.startswith("exit_code=0\n"):
+        out = _append_mcp_review_hint(out)
+    res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
     return _prepend_context_for(res, root, worktree)
 
 
@@ -2429,7 +2634,7 @@ def git_push(
 def create_pr(
     title: str, body: str, base: str = "main", draft: bool = False, worktree: str = ""
 ) -> str:
-    """Run UI-shot and before-bash.py hooks, then open a GitHub PR for the active (or specified) party-quest branch."""
+    """Run UI-shot and reviewer gate hooks, then open a GitHub PR for the active (or specified) party-quest branch."""
     active_root = _resolve_party_quest_root(worktree)
     branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
@@ -2437,17 +2642,24 @@ def create_pr(
             f"Refused: currently on '{branch}'. Switch to a feature branch first.", active_root, worktree
         )
     base_ref = _validate_ref(base, "base branch")
-    cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
-    if draft:
-        cmd.append("--draft")
-    _drop_stale_review_records(active_root, branch)
-    ok_hook, hook_note = (
-        _run_before_bash_hook(shlex.join(cmd), active_root, root=active_root)
-        if worktree.strip()
-        else _run_before_bash_hook(shlex.join(cmd), active_root)
-    )
-    if not ok_hook:
-        return _prepend_context_for(hook_note, active_root, worktree)
+    hook_note = ""
+    if (active_root / ".githooks/pre-push").is_file():
+        if not draft:
+            ok_hook, hook_note = _run_pre_push_hook(branch, root=active_root)
+            if not ok_hook:
+                return _prepend_context_for(hook_note, active_root, worktree)
+    else:
+        cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
+        if draft:
+            cmd.append("--draft")
+        _drop_stale_review_records(active_root, branch)
+        ok_hook, hook_note = (
+            _run_before_bash_hook(shlex.join(cmd), active_root, root=active_root)
+            if worktree.strip()
+            else _run_before_bash_hook(shlex.join(cmd), active_root)
+        )
+        if not ok_hook:
+            return _prepend_context_for(hook_note, active_root, worktree)
     ok_ui, ui_reason = _run_ui_shots_hook(root=active_root) if worktree.strip() else _run_ui_shots_hook()
     if not ok_ui:
         return _prepend_context_for(ui_reason, active_root, worktree)
@@ -2506,13 +2718,16 @@ def update_pr(
             if not head_ref or not effective_base:
                 out = f"Refused: PR #{number} response missing head/base ref for review gate."
                 return _prepend_context_for(out, root, worktree)
-            _drop_stale_review_records(root, head_ref)
-            cmd_str = f"gh pr create --head {shlex.quote(head_ref)} --base {shlex.quote(effective_base)}"
-            ok_hook, hook_note = (
-                _run_before_bash_hook(cmd_str, root, root=root)
-                if worktree.strip()
-                else _run_before_bash_hook(cmd_str, root)
-            )
+            if (root / ".githooks/pre-push").is_file():
+                ok_hook, hook_note = _run_pre_push_hook(head_ref, root=root)
+            else:
+                _drop_stale_review_records(root, head_ref)
+                cmd_str = f"gh pr create --head {shlex.quote(head_ref)} --base {shlex.quote(effective_base)}"
+                ok_hook, hook_note = (
+                    _run_before_bash_hook(cmd_str, root, root=root)
+                    if worktree.strip()
+                    else _run_before_bash_hook(cmd_str, root)
+                )
             if not ok_hook:
                 return _prepend_context_for(hook_note, root, worktree)
             if hook_note:

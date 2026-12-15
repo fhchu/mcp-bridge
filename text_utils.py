@@ -133,10 +133,11 @@ def _rewrite_workflow_for_mcp(text: str) -> str:
     """Replace Antigravity-specific review.py bullet in workflow.md with MCP review guidance."""
     replacement = (
         "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or touching "
-        "`.agents/`, `.claude/`, `.github/`, or `scripts/`), call `review(action='context', base=...)`, "
-        "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) with the full "
-        "context inlined, fix blocking findings, and record its report via "
-        "`review(action='record', report=..., base=...)` before opening or updating the PR. "
+        "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`), call "
+        "`review(action='context', base=...)`, delegate the review to an independent "
+        "`invoke_subagent` (role `Code Reviewer`) with the full context inlined, fix "
+        "blocking findings, and record its report via "
+        "`review(action='record', report=..., base=...)` before pushing. "
         "Do NOT run `.agents/bin/review.py` or `agy`."
     )
 

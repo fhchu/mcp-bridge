@@ -254,6 +254,49 @@ def _shell_git_push_has_bulk_flag(command: str) -> str | None:
     return None
 
 
+def _shell_bypasses_git_hooks(command: str) -> str | None:
+    """Return a block message if any `git commit` or `git push` segment bypasses git hooks."""
+    for seg in _parse_shell_commands(command):
+        sub = _git_subcommand_index(seg)
+        if sub is None or sub[0] not in {"commit", "push"}:
+            continue
+        subcmd, after_sub = sub
+        # Check global git flags before the subcommand for -c core.hooksPath=...
+        i = 1
+        while i < after_sub - 1:
+            tok = seg[i]
+            if tok == "-c" and i + 1 < after_sub - 1:
+                if seg[i + 1].lower().startswith("core.hookspath="):
+                    return f"Refused: overriding core.hooksPath on `git {subcmd}` is blocked."
+                i += 2
+                continue
+            if tok.startswith("-c") and tok[2:].lower().startswith("core.hookspath="):
+                return f"Refused: overriding core.hooksPath on `git {subcmd}` is blocked."
+            if tok.lower().startswith("--config-env=core.hookspath="):
+                return f"Refused: overriding core.hooksPath on `git {subcmd}` is blocked."
+            i += 1
+        # Check subcommand flags for --no-verify (and -n on commit; -n on push is --dry-run)
+        flags_with_arg = (
+            {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash"}
+            if subcmd == "commit"
+            else {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
+        )
+        j = after_sub
+        while j < len(seg):
+            arg = seg[j]
+            if arg == "--":
+                break
+            if arg in flags_with_arg:
+                j += 2
+                continue
+            if arg == "--no-verify" or (subcmd == "commit" and arg == "-n"):
+                return f"Refused: `git {subcmd} {arg}` is blocked so repo git hooks cannot be bypassed."
+            if subcmd == "commit" and arg.startswith("-") and not arg.startswith("--") and "n" in arg[1:]:
+                return f"Refused: `git commit {arg}` (-n / --no-verify) is blocked so repo git hooks cannot be bypassed."
+            j += 1
+    return None
+
+
 def _iter_segments_with_dirs(command: str, root: Path) -> list[tuple[Path, list[str]]]:
     """Return (effective_cwd, argv_segment) for each command segment, tracking cd and subshells."""
     tokens = _tokenize_shell(command)
