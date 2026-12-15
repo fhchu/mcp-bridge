@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -171,35 +172,24 @@ class GitAndSubprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid remote name"):
             pqm.git_push(remote="--delete", branch="feat/x")
 
-        # Open stacked PR -> runs gh pr create hook with --base and passes -- before remote
+        # Feature branch -> runs .githooks/pre-push and passes -- before remote
         with (
-            mock.patch.object(pqm, "_open_pr_base_api", return_value="feat/parent"),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
+            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
             mock.patch.object(pqm, "_run", return_value="exit_code=0\nok") as run_mock,
         ):
             out = pqm.git_push(remote="origin", branch="feat/x")
         self.assertIn("exit_code=0", out)
-        self.assertIn("gh pr create --head feat/x --base feat/parent", hook_mock.call_args.args[0])
+        hook_mock.assert_called_once_with("feat/x", root=self.root)
         self.assertEqual(run_mock.call_args.args[0], ["git", "push", "-u", "--", "origin", "feat/x"])
 
-        # No open PR -> skips before-bash.py (documented) and pushes
+        # Blocked by .githooks/pre-push -> refuses without calling git push
         with (
-            mock.patch.object(pqm, "_open_pr_base_api", return_value=""),
-            mock.patch.object(pqm, "_run_before_bash_hook") as hook_mock,
-            mock.patch.object(pqm, "_run", return_value="exit_code=0\nok"),
-        ):
-            pqm.git_push(remote="origin", branch="feat/x")
-        hook_mock.assert_not_called()
-
-        # Unknown PR status (None) -> falls back to git push before-bash.py check
-        with (
-            mock.patch.object(pqm, "_open_pr_base_api", return_value=None),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Blocked")) as hook_mock,
+            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(False, "Blocked")) as hook_mock,
             mock.patch.object(pqm, "_run") as run_mock,
         ):
             out = pqm.git_push(remote="origin", branch="feat/x")
         self.assertEqual(out, "Blocked")
-        hook_mock.assert_called_once()
+        hook_mock.assert_called_once_with("feat/x", root=self.root)
         run_mock.assert_not_called()
 
     def test_git_commit_aborts_when_git_add_fails(self) -> None:
@@ -211,7 +201,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         )
         with (
             mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(True, "")),
             mock.patch.object(subprocess, "run", return_value=clean_status),
             mock.patch.object(pqm, "_run", return_value="exit_code=128\nfatal: index.lock") as run_mock,
         ):
@@ -406,12 +396,11 @@ class ParityFixesTests(unittest.TestCase):
                 self.assertIn("Refused: cannot push 'main'", out_main)
 
                 with (
-                    mock.patch.object(pqm, "_open_pr_base_api", return_value="feat/parent"),
-                    mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Need review")) as hook_mock,
+                    mock.patch.object(pqm, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock,
                 ):
                     out_pr = pqm.shell("git push origin feat/child")
                 self.assertEqual(out_pr, "Need review")
-                self.assertIn("gh pr create --head feat/child --base feat/parent", hook_mock.call_args.args[0])
+                hook_mock.assert_called_once_with("feat/child", root=root)
 
     def test_worktree_use_preserves_turn_id(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -452,7 +441,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertEqual(pqm._shell_git_push_has_bulk_flag("git push --all"), "--all")
             self.assertEqual(pqm._shell_git_push_has_bulk_flag("git push --mirror origin"), "--mirror")
 
-    def test_shell_git_push_skips_redundant_before_bash_and_blocks_bulk_flags(self) -> None:
+    def test_shell_git_push_runs_pre_push_hook_and_blocks_bulk_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             fake_bin = root / "fake_bin"
@@ -468,24 +457,10 @@ class ParityFixesTests(unittest.TestCase):
                 out_all = pqm.shell("git push --all")
                 self.assertIn("Refused: git push --all is blocked", out_all)
 
-                # No open PR (pr_base == ""): before-bash.py should NOT be called at all
-                with (
-                    mock.patch.object(pqm, "_open_pr_base_api", return_value=""),
-                    mock.patch.object(pqm, "_run_before_bash_hook") as hook_mock,
-                ):
-                    out_ok = pqm.shell(f"PATH={pqm.shlex.quote(str(fake_bin))}:$PATH git push origin feat/x")
-                self.assertIn("exit_code=0", out_ok)
-                hook_mock.assert_not_called()
-
-                # Open PR (pr_base == "main"): before-bash.py called ONCE with synthetic gh pr create
-                with (
-                    mock.patch.object(pqm, "_open_pr_base_api", return_value="main"),
-                    mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
-                ):
-                    out_pr = pqm.shell(f"PATH={pqm.shlex.quote(str(fake_bin))}:$PATH git push origin feat/x")
+                with mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")) as hook_mock:
+                    out_pr = pqm.shell(f"PATH={shlex.quote(str(fake_bin))}:$PATH git push origin feat/x")
                 self.assertIn("exit_code=0", out_pr)
-                hook_mock.assert_called_once()
-                self.assertIn("gh pr create --head feat/x --base main", hook_mock.call_args.args[0])
+                hook_mock.assert_called_once_with("feat/x", root=root)
 
     def test_shell_ui_edit_logging_and_ui_hook_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -498,7 +473,7 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run_no_pkill_hook", return_value=(True, "")),
                 mock.patch.object(pqm, "_log_turn_event") as log_mock,
             ):
                 out = pqm.shell("echo '# edit' >> game/client/ui/hud.gd")
@@ -554,7 +529,7 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_meta)),
                 mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")) as ui_mock,
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
                 mock.patch.object(pqm, "_github_api_request", return_value=(True, pr_meta)) as api_mock,
                 mock.patch.object(pqm, "_github_graphql_request", return_value=(True, {"data": {}})) as gql_mock,
             ):
@@ -563,8 +538,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://github.com/o/r/pull/42", out)
             ui_mock.assert_called_once()
-            hook_mock.assert_called_once()
-            self.assertIn("gh pr create --head feat/x --base main", hook_mock.call_args.args[0])
+            hook_mock.assert_called_once_with("feat/x", root=root)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
@@ -644,12 +618,12 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_github_api_get", return_value=(True, open_pr)),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Review new base")) as hook_mock,
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(False, "Review new base")) as hook_mock,
                 mock.patch.object(pqm, "_github_api_request") as patch_mock,
             ):
                 out_base = pqm.update_pr(number=7, base="feat/parent")
             self.assertEqual(out_base, "Review new base")
-            self.assertIn("gh pr create --head feat/ui --base feat/parent", hook_mock.call_args.args[0])
+            hook_mock.assert_called_once_with("feat/ui", root=root)
             patch_mock.assert_not_called()
 
     def test_cross_worktree_paths_route_to_owning_worktree_and_block_git(self) -> None:
@@ -659,7 +633,7 @@ class ParityFixesTests(unittest.TestCase):
             (wt / ".git").mkdir(parents=True)
             (wt / ".git/HEAD").write_text("ref: refs/heads/feat-a\n", encoding="utf-8")
             (wt / ".agents/hooks").mkdir(parents=True)
-            (wt / ".agents/hooks/before-bash.py").write_text("# hook\n", encoding="utf-8")
+            (wt / ".agents/hooks/no-pkill.py").write_text("# hook\n", encoding="utf-8")
             ui_file = wt / "game/client/ui/panel.gd"
             ui_file.parent.mkdir(parents=True)
             ui_file.write_text("extends Control\n", encoding="utf-8")
@@ -873,7 +847,7 @@ class AuditFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_meta)),
                 mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
                 mock.patch.object(pqm, "_github_api_request", return_value=(True, pr_meta)),
                 mock.patch.object(pqm, "_github_graphql_request", return_value=(False, "exit_code=1\nGraphQL boom")),
             ):
@@ -948,14 +922,10 @@ class AuditFixesTests(unittest.TestCase):
                 out_main = pqm.git_push(branch="refs/heads/main")
                 self.assertIn("Refused: cannot push 'main'", out_main)
 
-                with (
-                    mock.patch.object(pqm, "_open_pr_base_api", return_value="main") as pr_mock,
-                    mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Need review")) as hook_mock,
-                ):
+                with mock.patch.object(pqm, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock:
                     out_pr = pqm.git_push(branch="refs/heads/feat-pr")
                 self.assertEqual(out_pr, "Need review")
-                pr_mock.assert_called_once_with(root, "feat-pr")
-                self.assertIn("gh pr create --head feat-pr --base main", hook_mock.call_args.args[0])
+                hook_mock.assert_called_once_with("feat-pr", root=root)
 
     def test_shell_refused_command_does_not_burn_ui_shots_latch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -964,11 +934,11 @@ class AuditFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied by before-bash")),
+                mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(False, "Denied by pre-commit")),
                 mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
             ):
                 out = pqm.shell("git commit -m 'fix'")
-            self.assertEqual(out, "Denied by before-bash")
+            self.assertEqual(out, "Denied by pre-commit")
             ui_mock.assert_not_called()
 
     def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
@@ -1052,13 +1022,14 @@ class AuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
 
-            # 2. before-bash.py runs before ui-shots-on-stop.py in git_commit, create_pr, update_pr
+            # 2. .githooks/ run before ui-shots-on-stop.py in git_commit, create_pr, update_pr
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(pqm, "_current_branch", return_value="feat/x"),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied")),
+                mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(False, "Denied")),
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(False, "Denied")),
                 mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
             ):
                 self.assertEqual(pqm.git_commit("fix"), "Denied")
@@ -1294,7 +1265,7 @@ class AuditPass3Tests(unittest.TestCase):
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **kw: s),
                 mock.patch.object(pqm, "_github_api_get", return_value=(True, pr_obj)),
                 mock.patch.object(pqm, "_github_graphql_request", return_value=(True, {})),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
                 mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")) as ui_mock,
             ):
                 out = pqm.update_pr(number=7, draft=False)

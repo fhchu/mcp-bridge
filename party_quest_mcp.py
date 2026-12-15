@@ -7,7 +7,6 @@ import hashlib
 import importlib.util
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -51,7 +50,6 @@ from session import (
     _scrub,
 )
 from shell_parser import (
-    _git_subcommand_index,
     _parse_shell_commands,
     _shell_bypasses_git_hooks,
     _shell_git_push_has_bulk_flag,
@@ -301,12 +299,6 @@ def _github_graphql_request(
     return _gh._github_graphql_request(cwd, query, variables, timeout=timeout, env_fn=_mcp_env)
 
 
-# TODO(cleanup): Remove legacy before-bash.py / _open_pr_base_api fallback once all
-# party-quest worktrees are rebased past f766b7b (PR #415).
-def _open_pr_base_api(cwd: Path, branch: str) -> str | None:
-    return _gh._open_pr_base_api(cwd, branch, api_get_fn=_github_api_get)
-
-
 def _create_github_pr_api(
     cwd: Path, head: str, base: str, title: str, body: str, draft: bool
 ) -> str:
@@ -363,13 +355,6 @@ def _run_pre_push_hook(branch: str, root: Path | None = None, tip: str = "") -> 
         resolve_tip_fn=_resolve_branch_tip,
         drop_stale_fn=_drop_stale_review_records,
     )
-
-
-# TODO(cleanup): Remove legacy before-bash.py fallback once all party-quest worktrees
-# are rebased past f766b7b (PR #415).
-def _run_before_bash_hook(command_line: str, cwd: Path, root: Path | None = None) -> tuple[bool, str]:
-    target_root = root if root is not None else _active_repo_root()
-    return _hooks._run_before_bash_hook(command_line, cwd, target_root, MCP_DIR)
 
 
 def _log_turn_event(kind: str, value: str, root: Path | None = None) -> None:
@@ -848,84 +833,44 @@ def _check_party_quest_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> 
         return False, pre_notes, f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch."
 
     push_targets = _shell_git_push_targets(cleaned, run_cwd)
-    uses_githooks = (
-        (root / ".agents/hooks/no-pkill.py").is_file()
-        or (root / ".githooks/pre-commit").is_file()
-        or (root / ".githooks/pre-push").is_file()
-    )
-    if uses_githooks:
-        ok_pkill, pkill_note = _run_no_pkill_hook(cleaned, run_cwd, root=root)
-        if not ok_pkill:
-            return False, pre_notes, pkill_note
-        if pkill_note:
-            pre_notes.append(pkill_note)
-        if push_targets is not None:
-            for target_branch in push_targets:
-                if target_branch in {"main", "master", "HEAD"}:
-                    return False, pre_notes, f"Refused: cannot push '{target_branch}'. Use a feature branch."
-                ok_push, push_note = _run_pre_push_hook(target_branch, root=root)
-                if not ok_push:
-                    return False, pre_notes, push_note
-                if push_note:
-                    pre_notes.append(push_note)
-        if _shell_invokes_git_commit(cleaned):
-            ok_commit, commit_note = _run_pre_commit_hook(root=root)
-            if not ok_commit:
-                return False, pre_notes, commit_note
-            if commit_note:
-                pre_notes.append(commit_note)
-        if _shell_invokes_gh_pr_create(cleaned):
-            is_draft_pr = any(
-                tok in {"--draft", "-d"}
-                for seg in _parse_shell_commands(cleaned)
-                if Path(seg[0]).name == "gh"
-                for tok in seg[1:]
-            )
-            if not is_draft_pr:
-                try:
-                    pr_branch = _current_branch(run_cwd)
-                except ValueError:
-                    pr_branch = ""
-                if pr_branch and pr_branch not in {"main", "master", "HEAD"}:
-                    ok_pr, pr_note = _run_pre_push_hook(pr_branch, root=root)
-                    if not ok_pr:
-                        return False, pre_notes, pr_note
-                    if pr_note:
-                        pre_notes.append(pr_note)
-    else:
-        # TODO(cleanup): Remove legacy before-bash.py branch once all party-quest worktrees
-        # are rebased past f766b7b (PR #415).
-        all_push_resolved = False
-        if push_targets is not None:
-            all_push_resolved = True
-            for target_branch in push_targets:
-                if target_branch in {"main", "master", "HEAD"}:
-                    return False, pre_notes, f"Refused: cannot push '{target_branch}'. Use a feature branch."
-                pr_base = _open_pr_base_api(root, target_branch)
-                if pr_base is None:
-                    all_push_resolved = False
-                elif pr_base:
-                    _drop_stale_review_records(root, target_branch)
-                    cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
-                    ok_pr_gate, pr_note = _run_before_bash_hook(cmd_str, root, root=root)
-                    if not ok_pr_gate:
-                        return False, pre_notes, pr_note
-                    if pr_note:
-                        pre_notes.append(pr_note)
-        hook_cmd: str | None = cleaned
-        if push_targets is not None and all_push_resolved:
-            non_push_segs = [
-                seg
-                for seg in _parse_shell_commands(cleaned)
-                if not ((sub := _git_subcommand_index(seg)) is not None and sub[0] == "push")
-            ]
-            hook_cmd = " ; ".join(shlex.join(seg) for seg in non_push_segs) if non_push_segs else None
-        if hook_cmd is not None:
-            ok_hook, hook_note = _run_before_bash_hook(hook_cmd, run_cwd, root=root)
-            if not ok_hook:
-                return False, pre_notes, hook_note
-            if hook_note:
-                pre_notes.append(hook_note)
+    ok_pkill, pkill_note = _run_no_pkill_hook(cleaned, run_cwd, root=root)
+    if not ok_pkill:
+        return False, pre_notes, pkill_note
+    if pkill_note:
+        pre_notes.append(pkill_note)
+    if push_targets is not None:
+        for target_branch in push_targets:
+            if target_branch in {"main", "master", "HEAD"}:
+                return False, pre_notes, f"Refused: cannot push '{target_branch}'. Use a feature branch."
+            ok_push, push_note = _run_pre_push_hook(target_branch, root=root)
+            if not ok_push:
+                return False, pre_notes, push_note
+            if push_note:
+                pre_notes.append(push_note)
+    if _shell_invokes_git_commit(cleaned):
+        ok_commit, commit_note = _run_pre_commit_hook(root=root)
+        if not ok_commit:
+            return False, pre_notes, commit_note
+        if commit_note:
+            pre_notes.append(commit_note)
+    if _shell_invokes_gh_pr_create(cleaned):
+        is_draft_pr = any(
+            tok in {"--draft", "-d"}
+            for seg in _parse_shell_commands(cleaned)
+            if Path(seg[0]).name == "gh"
+            for tok in seg[1:]
+        )
+        if not is_draft_pr:
+            try:
+                pr_branch = _current_branch(run_cwd)
+            except ValueError:
+                pr_branch = ""
+            if pr_branch and pr_branch not in {"main", "master", "HEAD"}:
+                ok_pr, pr_note = _run_pre_push_hook(pr_branch, root=root)
+                if not ok_pr:
+                    return False, pre_notes, pr_note
+                if pr_note:
+                    pre_notes.append(pr_note)
 
     # Run ui-shots-on-stop.py last so refused commands do not burn its one-time retry latch.
     if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
@@ -949,8 +894,7 @@ def shell(
     """Run a sandboxed bash command in party-quest (active/specified worktree) or mcp-bridge.
 
     Runs inside a macOS sandbox (no outbound internet, writes restricted to the active repo/tmp/caches,
-    credentials and GH_TOKEN blocked) and enforces .agents/hooks/no-pkill.py and .githooks/
-    (with .agents/hooks/before-bash.py fallback for older worktrees) for party-quest.
+    credentials and GH_TOKEN blocked) and enforces .agents/hooks/no-pkill.py and .githooks/ for party-quest.
     If the command is still running after wait_seconds (or background=True), returns a job_id to poll
     or kill via shell_job so long commands like check.sh or ui-gallery.sh never hit MCP timeouts.
     """
@@ -1081,11 +1025,7 @@ def git_commit(
             return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
-    if (root / ".githooks/pre-commit").is_file():
-        ok_hook, hook_note = _run_pre_commit_hook(root=root)
-    else:
-        # TODO(cleanup): Remove legacy before-bash.py fallback once all worktrees rebase past f766b7b.
-        ok_hook, hook_note = _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root, root=root)
+    ok_hook, hook_note = _run_pre_commit_hook(root=root)
     if not ok_hook:
         return _prepend_context_for(hook_note, root, worktree)
     ok_ui, ui_reason = _run_ui_shots_hook(root=root)
@@ -1157,26 +1097,9 @@ def git_push(
             f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
         )
     target_branch = _validate_ref(target_branch, "branch name")
-    hook_note = ""
-    if (root / ".githooks/pre-push").is_file():
-        ok_hook, hook_note = _run_pre_push_hook(target_branch, root=root)
-        if not ok_hook:
-            return _prepend_context_for(hook_note, root, worktree)
-    else:
-        # TODO(cleanup): Remove legacy before-bash.py fallback once all worktrees rebase past f766b7b.
-        pr_base = _open_pr_base_api(root, target_branch)
-        if pr_base:
-            _drop_stale_review_records(root, target_branch)
-            cmd_str = f"gh pr create --head {shlex.quote(target_branch)} --base {shlex.quote(pr_base)}"
-            ok_pr_gate, hook_note = _run_before_bash_hook(cmd_str, root, root=root)
-            if not ok_pr_gate:
-                return _prepend_context_for(hook_note, root, worktree)
-        elif pr_base is None:
-            lease_flag = " --force-with-lease" if force_with_lease else ""
-            cmd_str = f"git push -u{lease_flag} {shlex.quote(remote)} {shlex.quote(target_branch)}"
-            ok_hook, hook_note = _run_before_bash_hook(cmd_str, root, root=root)
-            if not ok_hook:
-                return _prepend_context_for(hook_note, root, worktree)
+    ok_hook, hook_note = _run_pre_push_hook(target_branch, root=root)
+    if not ok_hook:
+        return _prepend_context_for(hook_note, root, worktree)
     push_cmd = ["git", "push", "-u"]
     if force_with_lease:
         push_cmd.append("--force-with-lease")
@@ -1201,18 +1124,8 @@ def create_pr(
         )
     base_ref = _validate_ref(base, "base branch")
     hook_note = ""
-    if (active_root / ".githooks/pre-push").is_file():
-        if not draft:
-            ok_hook, hook_note = _run_pre_push_hook(branch, root=active_root)
-            if not ok_hook:
-                return _prepend_context_for(hook_note, active_root, worktree)
-    else:
-        # TODO(cleanup): Remove legacy before-bash.py fallback once all worktrees rebase past f766b7b.
-        cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
-        if draft:
-            cmd.append("--draft")
-        _drop_stale_review_records(active_root, branch)
-        ok_hook, hook_note = _run_before_bash_hook(shlex.join(cmd), active_root, root=active_root)
+    if not draft:
+        ok_hook, hook_note = _run_pre_push_hook(branch, root=active_root)
         if not ok_hook:
             return _prepend_context_for(hook_note, active_root, worktree)
     ok_ui, ui_reason = _run_ui_shots_hook(root=active_root)
@@ -1274,13 +1187,7 @@ def update_pr(
         if transitioning_ready or retargeting_non_draft:
             if not head_ref or not effective_base:
                 return _finish(f"Refused: PR #{number} response missing head/base ref for review gate.")
-            if (root / ".githooks/pre-push").is_file():
-                ok_hook, hook_note = _run_pre_push_hook(head_ref, root=root)
-            else:
-                # TODO(cleanup): Remove legacy before-bash.py fallback once all worktrees rebase past f766b7b.
-                _drop_stale_review_records(root, head_ref)
-                cmd_str = f"gh pr create --head {shlex.quote(head_ref)} --base {shlex.quote(effective_base)}"
-                ok_hook, hook_note = _run_before_bash_hook(cmd_str, root, root=root)
+            ok_hook, hook_note = _run_pre_push_hook(head_ref, root=root)
             if not ok_hook:
                 return _finish(hook_note)
             if hook_note:

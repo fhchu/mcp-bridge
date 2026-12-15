@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -31,7 +32,9 @@ class ShellToolTests(unittest.TestCase):
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
             mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_no_pkill_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(pqm, "_log_turn_event"),
             mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
         ]
@@ -60,8 +63,8 @@ class ShellToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cwd escapes repo root"):
             pqm.shell("pwd", cwd="..")
 
-    def test_shell_enforces_before_bash_hook_and_logs_ui_gallery(self) -> None:
-        with mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied by hook")):
+    def test_shell_enforces_pre_commit_hook_and_logs_ui_gallery(self) -> None:
+        with mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(False, "Denied by hook")):
             out = pqm.shell("git commit -m test")
         self.assertEqual(out, "Denied by hook")
 
@@ -113,7 +116,7 @@ class ShellToolTests(unittest.TestCase):
         profile = pqm._build_sandbox_profile(self.root, "party-quest")
         # Writing inside active repo root succeeds
         ok_proc = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {pqm.shlex.quote(str(self.root / 'ok.txt'))}"],
+            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {shlex.quote(str(self.root / 'ok.txt'))}"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -124,7 +127,7 @@ class ShellToolTests(unittest.TestCase):
         # Writing outside active repo root / tmp / caches fails
         outside = Path.home() / ".mcp_bridge_sandbox_should_not_exist"
         bad_write = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"touch {pqm.shlex.quote(str(outside))}"],
+            ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"touch {shlex.quote(str(outside))}"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -186,7 +189,7 @@ class ShellToolTests(unittest.TestCase):
             fake_git = fake_bin / "git"
             fake_git.write_text("#!/bin/sh\necho committed\nexit 0\n", encoding="utf-8")
             fake_git.chmod(0o755)
-            out_ok = pqm.shell(f"PATH={pqm.shlex.quote(str(fake_bin))}:$PATH git commit -m ok")
+            out_ok = pqm.shell(f"PATH={shlex.quote(str(fake_bin))}:$PATH git commit -m ok")
         self.assertIn("WARNING: UI latch bypassed", out_ok)
         self.assertIn("exit_code=0", out_ok)
         reset_mock.assert_called_once_with(root=self.root)
@@ -200,9 +203,7 @@ class SandboxErgonomicsTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
-                mock.patch.object(pqm, "_open_pr_base_api", return_value="main"),
-                mock.patch.object(pqm, "_drop_stale_review_records"),
-                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")) as hook_mock,
+                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
                 mock.patch.object(pqm, "_run", return_value="exit_code=0\nforced") as run_mock,
                 mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
             ):

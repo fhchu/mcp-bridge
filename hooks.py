@@ -1,4 +1,4 @@
-"""Repo hook runners (.githooks/, no-pkill.py, ui-shots-on-stop.py, legacy before-bash.py) and rules injection."""
+"""Repo hook runners (.githooks/, no-pkill.py, ui-shots-on-stop.py) and rules injection."""
 
 import datetime
 import hashlib
@@ -272,26 +272,6 @@ def _run_pre_push_hook(
         reason = _append_mcp_review_hint(combined or f"Blocked by .githooks/pre-push (exit {proc.returncode})")
         return False, reason
     return True, combined
-
-
-# TODO(cleanup): Remove legacy before-bash.py fallback once all party-quest worktrees
-# are rebased past f766b7b (PR #415).
-def _run_before_bash_hook(
-    command_line: str, cwd: Path, target_root: Path, mcp_dir: Path
-) -> tuple[bool, str]:
-    """Run legacy .agents/hooks/before-bash.py 1:1 with Antigravity's JSON contract."""
-    hook = target_root / ".agents/hooks/before-bash.py"
-    if not hook.is_file():
-        return True, ""
-    env, secrets = _mcp_env(mcp_dir)
-    payload = {
-        "workspacePaths": [str(target_root)],
-        "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
-    }
-    ok, msg = _run_json_hook(
-        hook, payload, target_root, env=env, secrets=secrets, timeout=60, block_decision="deny"
-    )
-    return (True, msg) if ok else (False, _append_mcp_review_hint(msg))
 
 
 def _is_ui_turn_event(kind: str, value: str) -> bool:

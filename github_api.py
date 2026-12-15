@@ -181,39 +181,6 @@ def _github_graphql_request(
     return True, parsed
 
 
-# TODO(cleanup): Remove legacy before-bash.py / _open_pr_base_api fallback once all
-# party-quest worktrees are rebased past f766b7b (PR #415).
-def _open_pr_base_api(
-    cwd: Path,
-    branch: str,
-    *,
-    api_get_fn: Callable[..., tuple[bool, object]] | None = None,
-) -> str | None:
-    """Return the base branch ref of branch's open GitHub PR via REST API.
-    Returns '' if no open PR exists, or None if the API is unavailable."""
-    slug = _github_repo_slug(cwd)
-    if not slug or "/" not in slug:
-        return None
-    owner = slug.split("/", 1)[0]
-    get_fn = api_get_fn if api_get_fn is not None else _github_api_get
-    ok, data = get_fn(
-        cwd,
-        "pulls",
-        params={"head": f"{owner}:{branch}", "state": "open"},
-        timeout=15,
-    )
-    if not ok:
-        return None
-    if not isinstance(data, list) or not data:
-        return ""
-    first = data[0]
-    if isinstance(first, dict):
-        base_ref = ((first.get("base") or {}).get("ref") or "").strip()
-        if base_ref:
-            return base_ref
-    return "main"
-
-
 def _create_github_pr_api(
     cwd: Path,
     head: str,

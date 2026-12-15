@@ -166,7 +166,7 @@ class GitHubRestToolsTests(unittest.TestCase):
         with (
             mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
             mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(pqm, "_mcp_env", return_value=({}, {})),
             mock.patch.object(pqm, "_run") as run_mock,
         ):
@@ -177,7 +177,7 @@ class GitHubRestToolsTests(unittest.TestCase):
         with (
             mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
             mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_before_bash_hook", return_value=(True, "")),
+            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(
                 pqm,
                 "_github_api_request",
