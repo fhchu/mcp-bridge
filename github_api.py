@@ -262,6 +262,7 @@ def _link_pr_stack_api(
         if isinstance(first, dict) and first.get("number") is not None:
             existing_stack = first
 
+    unstacked_from: int | None = None
     if existing_stack is not None:
         stack_num = existing_stack["number"]
         existing_nums = [
@@ -269,24 +270,65 @@ def _link_pr_stack_api(
             for p in (existing_stack.get("pull_requests") or [])
             if isinstance(p, dict) and isinstance(p.get("number"), int)
         ]
-        to_add = [n for n in pr_numbers if n not in existing_nums]
-        if not to_add:
+        if existing_nums[: len(pr_numbers)] == pr_numbers:
             return f"exit_code=0\nStack #{stack_num} already links PRs {nums_str} (bottom to top)."
-        ok_add, add_data = req_fn(
+        if pr_numbers[: len(existing_nums)] == existing_nums:
+            to_add = pr_numbers[len(existing_nums) :]
+            ok_add, add_data = req_fn(
+                cwd,
+                "POST",
+                f"stacks/{stack_num}/add",
+                payload={"pull_requests": to_add},
+                api_version=GITHUB_STACKS_API_VERSION,
+                timeout=30,
+            )
+            if not ok_add:
+                return str(add_data)
+            added_str = " ".join(f"#{n}" for n in to_add)
+            return (
+                f"exit_code=0\n"
+                f"Appended PRs {added_str} to stack #{stack_num} (full stack: {nums_str}, bottom to top)."
+            )
+
+        # Existing stack diverges from the current branch chain (e.g. a closed/dropped PR
+        # is still in the stack). Unstack unmerged PRs, then recreate or re-append cleanly.
+        ok_unstack, unstack_data = req_fn(
             cwd,
             "POST",
-            f"stacks/{stack_num}/add",
-            payload={"pull_requests": to_add},
+            f"stacks/{stack_num}/unstack",
             api_version=GITHUB_STACKS_API_VERSION,
             timeout=30,
         )
-        if not ok_add:
-            return str(add_data)
-        added_str = " ".join(f"#{n}" for n in to_add)
-        return (
-            f"exit_code=0\n"
-            f"Appended PRs {added_str} to stack #{stack_num} (full stack: {nums_str}, bottom to top)."
-        )
+        if not ok_unstack:
+            return str(unstack_data)
+        remaining_nums = [
+            p.get("number")
+            for p in (
+                (unstack_data.get("pull_requests") or []) if isinstance(unstack_data, dict) else []
+            )
+            if isinstance(p, dict) and isinstance(p.get("number"), int)
+        ]
+        if remaining_nums:
+            to_add = [n for n in pr_numbers if n not in remaining_nums]
+            if not to_add:
+                return f"exit_code=0\nStack #{stack_num} already links PRs {nums_str} (bottom to top)."
+            ok_add, add_data = req_fn(
+                cwd,
+                "POST",
+                f"stacks/{stack_num}/add",
+                payload={"pull_requests": to_add},
+                api_version=GITHUB_STACKS_API_VERSION,
+                timeout=30,
+            )
+            if not ok_add:
+                return str(add_data)
+            added_str = " ".join(f"#{n}" for n in to_add)
+            return (
+                f"exit_code=0\n"
+                f"Unstacked stale PRs from stack #{stack_num} and appended PRs {added_str} "
+                f"(full stack: {nums_str}, bottom to top)."
+            )
+        unstacked_from = stack_num
 
     ok_create, create_data = req_fn(
         cwd,
@@ -300,4 +342,9 @@ def _link_pr_stack_api(
         return str(create_data)
     stack_num = create_data.get("number") if isinstance(create_data, dict) else None
     label = f"stack #{stack_num}" if stack_num is not None else "stack"
+    if unstacked_from is not None:
+        return (
+            f"exit_code=0\n"
+            f"Unstacked stale stack #{unstacked_from} and linked {label} with PRs {nums_str} (bottom to top)."
+        )
     return f"exit_code=0\nLinked {label} with PRs {nums_str} (bottom to top)."

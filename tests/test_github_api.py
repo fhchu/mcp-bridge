@@ -271,7 +271,7 @@ class GitHubRestToolsTests(unittest.TestCase):
             timeout=30,
         )
 
-        # Already linked -> idempotent no-op
+        # Already linked (exact match or prefix of existing stack) -> idempotent no-op
         with (
             mock.patch.object(
                 pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102, 103])
@@ -283,6 +283,95 @@ class GitHubRestToolsTests(unittest.TestCase):
             out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
         )
         req_mock.assert_not_called()
+
+        with (
+            mock.patch.object(
+                pqm, "_github_api_get", side_effect=fake_get_with_existing([101, 102, 103])
+            ),
+            mock.patch.object(pqm, "_github_api_request") as req_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/mid")
+        self.assertEqual(
+            out, "exit_code=0\nStack #7 already links PRs #101 #102 (bottom to top)."
+        )
+        req_mock.assert_not_called()
+
+    def test_stack_link_unstacks_divergent_stack_and_recreates_or_reappends(self) -> None:
+        def fake_get(cwd, endpoint, *, params=None, **kwargs):
+            if endpoint == "pulls":
+                head = (params or {}).get("head", "")
+                if head == "owner:feat/top":
+                    return True, [{"number": 103, "base": {"ref": "feat/base"}}]
+                if head == "owner:feat/base":
+                    return True, [{"number": 101, "base": {"ref": "main"}}]
+            if endpoint == "stacks":
+                # Old stack still has dropped/closed PR #102 instead of #103
+                return True, [{"number": 7, "pull_requests": [{"number": 101}, {"number": 102}]}]
+            raise AssertionError(f"Unexpected GET {endpoint} {params}")
+
+        # Case 1: unstack dissolves the old stack (204 -> {}), then POST stacks creates #8
+        with (
+            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get),
+            mock.patch.object(
+                pqm,
+                "_github_api_request",
+                side_effect=[(True, {}), (True, {"number": 8})],
+            ) as req_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/top")
+        self.assertEqual(
+            out,
+            "exit_code=0\nUnstacked stale stack #7 and linked stack #8 with PRs #101 #103 (bottom to top).",
+        )
+        self.assertEqual(req_mock.call_count, 2)
+        self.assertEqual(
+            req_mock.call_args_list[0],
+            mock.call(
+                self.root,
+                "POST",
+                "stacks/7/unstack",
+                api_version=pqm.GITHUB_STACKS_API_VERSION,
+                timeout=30,
+            ),
+        )
+        self.assertEqual(
+            req_mock.call_args_list[1],
+            mock.call(
+                self.root,
+                "POST",
+                "stacks",
+                payload={"pull_requests": [101, 103]},
+                api_version=pqm.GITHUB_STACKS_API_VERSION,
+                timeout=30,
+            ),
+        )
+
+        # Case 2: unstack leaves locked/merged PR #101 in stack #7 (200), then re-appends #103
+        with (
+            mock.patch.object(pqm, "_github_api_get", side_effect=fake_get),
+            mock.patch.object(
+                pqm,
+                "_github_api_request",
+                side_effect=[
+                    (True, {"number": 7, "pull_requests": [{"number": 101}]}),
+                    (True, {"number": 7}),
+                ],
+            ) as req_mock,
+        ):
+            out = pqm.stack_link(top_branch="feat/top")
+        self.assertIn("Unstacked stale PRs from stack #7 and appended PRs #103", out)
+        self.assertEqual(req_mock.call_count, 2)
+        self.assertEqual(
+            req_mock.call_args_list[1],
+            mock.call(
+                self.root,
+                "POST",
+                "stacks/7/add",
+                payload={"pull_requests": [103]},
+                api_version=pqm.GITHUB_STACKS_API_VERSION,
+                timeout=30,
+            ),
+        )
 
     def test_stack_link_errors_on_single_pr_missing_pr_and_cycle(self) -> None:
         # Single PR based on main
