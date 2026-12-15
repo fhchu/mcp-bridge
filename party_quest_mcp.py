@@ -504,15 +504,21 @@ def _load_always_on_context(root: Path | None = None) -> str:
     sections: list[str] = []
     agents_md = target_root / ".agents/AGENTS.md"
     if agents_md.is_file():
-        sections.append(
-            f"## .agents/AGENTS.md\n{agents_md.read_text(encoding='utf-8', errors='replace').strip()}"
-        )
+        try:
+            sections.append(
+                f"## .agents/AGENTS.md\n{agents_md.read_text(encoding='utf-8', errors='replace').strip()}"
+            )
+        except OSError:
+            pass
 
     rules_dir = target_root / ".agents/rules"
     other_rules: list[str] = []
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
-            text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+            try:
+                text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
             rel = rule_file.relative_to(target_root).as_posix()
             meta = _parse_frontmatter(text)
             if meta.get("trigger") == "always_on":
@@ -527,7 +533,10 @@ def _load_always_on_context(root: Path | None = None) -> str:
     skill_entries: list[str] = []
     if skills_dir.is_dir():
         for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
-            text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
+            try:
+                text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
             rel = skill_file.relative_to(target_root).as_posix()
             meta = _parse_frontmatter(text)
             desc = meta.get("description", "")
@@ -1790,6 +1799,8 @@ def write_file(path: str, content: str, worktree: str = "") -> str:
     """Write full contents to a file inside the active (or specified) root or allowed extra root, running fast inline diagnostics."""
     active_root = _resolve_party_quest_root(worktree)
     p = _safe_path(path, for_write=True, root=active_root)
+    if p.is_dir():
+        raise ValueError(f"Path is a directory: {path}")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     owning_root = _owning_party_quest_root(p)
@@ -2146,6 +2157,8 @@ def git_commit(
     worktree: str = "",
 ) -> str:
     """Run repo checks/hooks, then stage (all or specified paths) and commit in party-quest or mcp-bridge."""
+    if not message.strip():
+        raise ValueError("message must be non-empty")
     root = _resolve_git_root(repo, worktree=worktree)
     if repo == "mcp-bridge":
         ok_compile, compile_err = _py_compile_mcp_bridge()
@@ -2159,9 +2172,6 @@ def git_commit(
             return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
-    ok_ui, ui_reason = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
-    if not ok_ui:
-        return _prepend_context_for(ui_reason, root, worktree)
     ok_hook, hook_note = (
         _run_before_bash_hook(f"git commit -m {shlex.quote(message)}", root, root=root)
         if worktree.strip()
@@ -2169,6 +2179,9 @@ def git_commit(
     )
     if not ok_hook:
         return _prepend_context_for(hook_note, root, worktree)
+    ok_ui, ui_reason = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+    if not ok_ui:
+        return _prepend_context_for(ui_reason, root, worktree)
     add_out = _stage_paths(root, "party-quest", paths)
     if not add_out.startswith("exit_code=0\n"):
         return _prepend_context_for(f"Refused: git add failed:\n{add_out}", root, worktree)
@@ -2249,9 +2262,6 @@ def create_pr(
             f"Refused: currently on '{branch}'. Switch to a feature branch first.", active_root, worktree
         )
     base_ref = _validate_ref(base, "base branch")
-    ok_ui, ui_reason = _run_ui_shots_hook(root=active_root) if worktree.strip() else _run_ui_shots_hook()
-    if not ok_ui:
-        return _prepend_context_for(ui_reason, active_root, worktree)
     cmd = ["gh", "pr", "create", "--base", base_ref, "--title", title, "--body", body]
     if draft:
         cmd.append("--draft")
@@ -2262,6 +2272,9 @@ def create_pr(
     )
     if not ok_hook:
         return _prepend_context_for(hook_note, active_root, worktree)
+    ok_ui, ui_reason = _run_ui_shots_hook(root=active_root) if worktree.strip() else _run_ui_shots_hook()
+    if not ok_ui:
+        return _prepend_context_for(ui_reason, active_root, worktree)
     out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
     notes = [n for n in (ui_reason, hook_note) if n]
     res = "\n".join(notes + [out]).strip() if notes else out
@@ -2313,12 +2326,6 @@ def update_pr(
             and str(patch_payload["base"]) != current_base
             and not effective_draft
         )
-        if transitioning_ready:
-            ok_ui, ui_note = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
-            if not ok_ui:
-                return _prepend_context_for(ui_note, root, worktree)
-            if ui_note:
-                pre_notes.append(ui_note)
         if transitioning_ready or retargeting_non_draft:
             if not head_ref or not effective_base:
                 out = f"Refused: PR #{number} response missing head/base ref for review gate."
@@ -2333,6 +2340,12 @@ def update_pr(
                 return _prepend_context_for(hook_note, root, worktree)
             if hook_note:
                 pre_notes.append(hook_note)
+        if transitioning_ready:
+            ok_ui, ui_note = _run_ui_shots_hook(root=root) if worktree.strip() else _run_ui_shots_hook()
+            if not ok_ui:
+                return _prepend_context_for(ui_note, root, worktree)
+            if ui_note:
+                pre_notes.append(ui_note)
 
     rest_patched = False
     if patch_payload:
@@ -2518,7 +2531,10 @@ def view_prs(
 def stack_link(top_branch: str = "", worktree: str = "") -> str:
     """Link a stack of open GitHub PRs bottom-to-top via the GitHub REST API."""
     active_root = _resolve_party_quest_root(worktree)
-    branch = _validate_ref(top_branch or _current_branch(active_root), "top branch", disallow_main=True)
+    raw_branch = top_branch.strip() or _current_branch(active_root)
+    if raw_branch.startswith("refs/heads/"):
+        raw_branch = raw_branch[len("refs/heads/") :]
+    branch = _validate_ref(raw_branch, "top branch", disallow_main=True)
     out = _link_pr_stack_api(active_root, branch)
     return _prepend_context_for(out, active_root, worktree)
 

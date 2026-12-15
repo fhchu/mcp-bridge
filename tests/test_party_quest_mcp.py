@@ -1784,6 +1784,65 @@ class AuditFixesTests(unittest.TestCase):
             self.assertEqual(out, "exit_code=0\n")
             run_mock.assert_called_once_with(["git", "add", "-A"], cwd=root)
 
+    def test_pass2_hook_order_empty_commit_dir_write_broken_rule_and_stack_ref(self) -> None:
+        # 1. Empty git_commit message fails before running tests or staging
+        with (
+            mock.patch.object(pqm, "_run_mcp_bridge_tests") as tests_mock,
+            mock.patch.object(pqm, "_stage_paths") as stage_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "message must be non-empty"):
+                pqm.git_commit("   ", repo="mcp-bridge")
+        tests_mock.assert_not_called()
+        stage_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+
+            # 2. before-bash.py runs before ui-shots-on-stop.py in git_commit, create_pr, update_pr
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_current_branch", return_value="feat/x"),
+                mock.patch.object(pqm, "_run_before_bash_hook", return_value=(False, "Denied")),
+                mock.patch.object(pqm, "_run_ui_shots_hook") as ui_mock,
+            ):
+                self.assertEqual(pqm.git_commit("fix"), "Denied")
+                self.assertEqual(pqm.create_pr("T", "B"), "Denied")
+                draft_pr = {"draft": True, "head": {"ref": "feat/x"}, "base": {"ref": "main"}}
+                with mock.patch.object(pqm, "_github_api_get", return_value=(True, draft_pr)):
+                    self.assertEqual(pqm.update_pr(number=1, draft=False), "Denied")
+            ui_mock.assert_not_called()
+
+            # 3. _load_always_on_context skips broken symlinks in .agents/rules and .agents/skills
+            (root / ".agents/rules").mkdir(parents=True)
+            (root / ".agents/skills/s1").mkdir(parents=True)
+            (root / ".agents/AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / ".agents/rules/broken.md").symlink_to(root / "nonexistent.md")
+            (root / ".agents/skills/s1/SKILL.md").symlink_to(root / "nonexistent2.md")
+            ctx = pqm._load_always_on_context(root)
+            self.assertIn("# Agents", ctx)
+
+            # 4. write_file on a directory raises ValueError
+            sub_dir = root / "subdir"
+            sub_dir.mkdir()
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+            ):
+                with self.assertRaisesRegex(ValueError, "Path is a directory"):
+                    pqm.write_file("subdir", "hello")
+
+            # 5. stack_link strips refs/heads/ prefix
+            with (
+                mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_link_pr_stack_api", return_value="exit_code=0\nLinked") as link_mock,
+            ):
+                pqm.stack_link(top_branch="refs/heads/feat-2")
+            link_mock.assert_called_once_with(root, "feat-2")
+
 
 if __name__ == "__main__":
     unittest.main()
