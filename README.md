@@ -8,48 +8,42 @@ Gemini desktop's **Connected Folders** (`client:*`) already handle reading, sear
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Host Godot/`gdstyle`/Go/Docker; strips `GH_TOKEN`, blocks `agy`/`review.py`, runs repo hooks |
-| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `.githooks/` |
+| `shell` | `run`, `poll`, `kill` | Host Godot/`gdstyle`/Go/Docker; strips `GH_TOKEN`, blocks `agy`/`review.py`, runs repo hooks, handles slow builds via 25s poll handoff |
+| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `.githooks/`, UI gallery mtime gate |
 | `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` or `git worktree` (stateless — pass `worktree=...` explicitly) |
 | `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
 | `review` | `context`, `record` | `context` → Gemini `invoke_subagent` → `record` (shared `~/.local/state/party-quest/reviewed`) |
 
 ## Repo Targeting
 
-All tools default to `repo="party-quest"` (`REPO_ROOT`) and accept:
+All tools default to `REPO_ROOT` (`repo=""`, defaulting to `~/Documents/party-quest`) and accept:
 - **Short name**: any folder in `~/Documents/GitHub/` or `~/Documents/` (override with `MCP_REPOS_DIRS`).
 - **Local path**: any git repo path (or any directory for `shell`).
 - **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
 
-All hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), `.agents/hooks/no-pkill.py`, `.agents/bin/worktree.sh`, and `.githooks/` run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
+All hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), `.agents/hooks/no-pkill.py`, `.agents/bin/worktree.sh`, `game/ui-gallery.sh` freshness check on `git(action="commit")`, and `.githooks/` run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
 
 ## Setup
 
+Run the setup script once from your clone:
+
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
-git config core.hooksPath .githooks
+./setup.sh
 ```
 
-Create `.env` (gitignored) with your GitHub PAT:
+This creates `.venv`, installs `mcp`, configures `.githooks`, scaffolds `.env` (if missing), and copies the launch command to your clipboard. Add your GitHub PAT to `.env` (gitignored):
 
 ```dotenv
 GH_TOKEN=github_pat_...
 ```
 
-Register in Gemini desktop as a stdio MCP server:
+Then add the MCP server in **Gemini desktop**:
+- **Command**: paste the copied command (`<path-to-mcp-bridge>/.venv/bin/python <path-to-mcp-bridge>/mcp_bridge.py`)
+- **Name**: `mcp-bridge`
+- **Description**: `lobotomized agy`
+- **Permissions**: check **Always allow** for all 5 tools (`shell`, `git`, `worktree`, `pr`, `review`)
 
-```json
-{
-  "mcpServers": {
-    "mcp-bridge": {
-      "command": "/path/to/mcp-bridge/.venv/bin/python",
-      "args": ["/path/to/mcp-bridge/mcp_bridge.py"],
-      "env": { "REPO_ROOT": "/path/to/default-repo" }
-    }
-  }
-}
-```
+*(Gemini desktop stores MCP registrations and tool approvals inside its sandboxed app container rather than a public JSON file, so the final UI step is manual.)*
 
 **Reloading**: Gemini desktop spawns a fresh `mcp-bridge` process on each new turn, so code edits auto-apply immediately. Reconnect `mcp-bridge` only when tool names or parameter schemas change.
 

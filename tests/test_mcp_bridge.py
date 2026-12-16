@@ -13,9 +13,9 @@ from unittest import mock
 import github_api
 import hooks
 import mcp_bridge as mb
+import session
 import shell_parser
 import shell_runner
-import text_utils
 
 
 class GitAndSubprocessTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class GitAndSubprocessTests(unittest.TestCase):
             mock.patch.object(subprocess, "run", return_value=clean_status),
             mock.patch.object(mb, "_run", return_value="exit_code=128\nfatal: index.lock") as run_mock,
         ):
-            out = mb.git(action="commit", message="msg", repo="party-quest")
+            out = mb.git(action="commit", message="msg")
         self.assertIn("Refused: git add failed", out)
         self.assertEqual(run_mock.call_count, 1)
 
@@ -96,7 +96,7 @@ class GitAndSubprocessTests(unittest.TestCase):
 class ParityFixesTests(unittest.TestCase):
     def test_reviewer_tools_stripping(self) -> None:
         rev_md = "---\nname: reviewer\ntools: [Read, Grep, Glob, Bash]\nmodel: sonnet\n---\n# Reviewer\nCheck bugs."
-        stripped = text_utils._strip_frontmatter_tools(rev_md)
+        stripped = hooks._strip_frontmatter_tools(rev_md)
         self.assertNotIn("tools:", stripped)
         self.assertIn("name: reviewer", stripped)
         self.assertIn("model: sonnet", stripped)
@@ -317,17 +317,17 @@ class AuditFixesTests(unittest.TestCase):
     def test_validate_ref_rejects_slashes_leading_dot_and_lock(self) -> None:
         for bad in ("/tmp/evil", "feat/", "a//b", ".hidden", "feat.lock", "../escape", "-flag"):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
-                text_utils._validate_ref(bad, "branch name", disallow_main=True)
-        self.assertEqual(text_utils._validate_ref("feat/sub-1_ok", "branch name", disallow_main=True), "feat/sub-1_ok")
+                session._validate_ref(bad, "branch name", disallow_main=True)
+        self.assertEqual(session._validate_ref("feat/sub-1_ok", "branch name", disallow_main=True), "feat/sub-1_ok")
 
     def test_truncate_text_handles_small_max_chars(self) -> None:
         s = "x" * 3000
-        out_1000 = text_utils._truncate_text(s, 1000)
+        out_1000 = session._truncate_text(s, 1000)
         self.assertLessEqual(len(out_1000), 1000)
         self.assertIn("...[truncated]...", out_1000)
-        self.assertEqual(len(text_utils._truncate_text(s, 10)), 10)
-        self.assertEqual(text_utils._truncate_text(s, 0), "")
-        self.assertEqual(text_utils._truncate_text("short", 100), "short")
+        self.assertEqual(len(session._truncate_text(s, 10)), 10)
+        self.assertEqual(session._truncate_text(s, 0), "")
+        self.assertEqual(session._truncate_text("short", 100), "short")
 
     def test_stage_paths_default_blocks_untracked_secret_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -429,7 +429,7 @@ class AuditFixesTests(unittest.TestCase):
 
     def test_git_push_normalizes_refs_heads_prefix(self) -> None:
         with self.assertRaises(ValueError):
-            text_utils._validate_ref("refs/heads/main", "branch name", disallow_main=True)
+            session._validate_ref("refs/heads/main", "branch name", disallow_main=True)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".githooks").mkdir()
@@ -609,7 +609,11 @@ class MultiRepoTests(unittest.TestCase):
             non_git = base / "scratch"
             non_git.mkdir()
 
-            with mock.patch.object(mb, "REPOS_SEARCH_DIRS", [gh_dir, base]):
+            with (
+                mock.patch.object(mb, "REPO_ROOT", other_repo),
+                mock.patch.object(mb, "REPOS_SEARCH_DIRS", [gh_dir, base]),
+            ):
+                self.assertEqual(mb._resolve_git_root(""), other_repo)
                 self.assertEqual(mb._resolve_git_root("example.dev"), other_repo)
                 self.assertEqual(mb._resolve_git_root(str(other_repo)), other_repo)
                 self.assertEqual(mb._resolve_git_root(str(sub)), other_repo)

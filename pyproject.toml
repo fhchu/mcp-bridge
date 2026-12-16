@@ -5,20 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mcp-bridge"
 version = "0.1.0"
-description = "Local stdio MCP bridge for git repos, GitHub PRs, and host tooling (with Antigravity parity for party-quest)."
+description = "Local stdio MCP bridge for git repos, GitHub PRs, and host tooling (with Antigravity parity)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0a0",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8.0",
-]
-
 [tool.setuptools]
-py-modules = ["mcp_bridge", "session", "github_api", "hooks", "shell_runner", "shell_parser", "text_utils"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+py-modules = ["mcp_bridge", "session", "github_api", "hooks", "shell_runner", "shell_parser"]

@@ -101,7 +101,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(mb, "_stage_paths") as stage_mock,
             ):
-                out_commit = mb.git(action="commit", message="fix", repo="party-quest")
+                out_commit = mb.git(action="commit", message="fix")
             self.assertIn("Blocked: run check.sh", out_commit)
             self.assertNotIn("ghp_supersecret123", out_commit)
             stage_mock.assert_not_called()
@@ -113,7 +113,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
                 mock.patch.object(mb, "_run", return_value="exit_code=0\ncommitted") as run_mock,
             ):
-                out_ok = mb.git(action="commit", message="fix", repo="party-quest")
+                out_ok = mb.git(action="commit", message="fix")
             self.assertIn("committed", out_ok)
             run_mock.assert_called_once_with(["git", "commit", "--no-verify", "-m", "fix"], cwd=root)
 
@@ -209,6 +209,59 @@ class GitHooksWorkflowTests(unittest.TestCase):
             ):
                 out = mb.shell(f"PATH='{fake_bin}':$PATH git push origin main")
             self.assertIn("fake_pushed", out)
+
+    def test_ui_gallery_freshness_gate_on_git_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+            (root / "game/client/ui").mkdir(parents=True)
+            (root / "game/ui-gallery.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (root / "README.md").write_text("hi\n", encoding="utf-8")
+
+            # Non-UI changes pass silently
+            ok_non_ui, note_non_ui = hooks._check_ui_gallery_freshness(root, ["README.md"])
+            self.assertTrue(ok_non_ui)
+            self.assertEqual(note_non_ui, "")
+
+            # UI file changed, contact_sheet.png missing -> blocked before staging
+            ui_file = root / "game/client/ui/hud.gd"
+            ui_file.write_text("extends Control\n", encoding="utf-8")
+            with (
+                mock.patch.object(mb, "_resolve_git_root", return_value=root),
+                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(mb, "_stage_paths") as stage_mock,
+            ):
+                blocked_missing = mb.git(action="commit", message="ui change")
+            self.assertIn("does not exist", blocked_missing)
+            self.assertIn("ui-gallery.sh", blocked_missing)
+            stage_mock.assert_not_called()
+
+            # Unrelated explicit path is not blocked by unstaged UI edit
+            ok_other, _ = hooks._check_ui_gallery_freshness(root, ["README.md"])
+            self.assertTrue(ok_other)
+
+            # Stale contact_sheet.png (older than ui_file) -> blocked
+            sheet = root / "game/build/ui_gallery/contact_sheet.png"
+            sheet.parent.mkdir(parents=True)
+            sheet.write_bytes(b"png")
+            os.utime(sheet, (1_700_000_000, 1_700_000_000))
+            os.utime(ui_file, (1_700_000_100, 1_700_000_100))
+            ok_stale, stale_msg = hooks._check_ui_gallery_freshness(root)
+            self.assertFalse(ok_stale)
+            self.assertIn("edited after", stale_msg)
+            self.assertIn("game/client/ui/hud.gd", stale_msg)
+
+            # Fresh contact_sheet.png (newer than ui_file) -> allowed with visual inspection reminder
+            os.utime(sheet, (1_700_000_200, 1_700_000_200))
+            with (
+                mock.patch.object(mb, "_resolve_git_root", return_value=root),
+                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
+                mock.patch.object(mb, "_run", return_value="exit_code=0\ncommitted"),
+            ):
+                out_fresh = mb.git(action="commit", message="ui change")
+            self.assertIn("committed", out_fresh)
+            self.assertIn("confirm you visually inspected", out_fresh)
 
 
 if __name__ == "__main__":

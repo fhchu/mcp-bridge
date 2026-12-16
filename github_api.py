@@ -13,11 +13,11 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Literal
 
-from session import _mcp_env, _scrub
-from text_utils import _format_pr_detail, _format_pr_list, _validate_ref
+from session import _mcp_env, _scrub, _truncate_text, _validate_ref
 
 GITHUB_API_VERSION = "2022-11-28"
 GITHUB_STACKS_API_VERSION = "2026-03-10"
+MAX_PR_SECTION_CHARS = 25_000
 
 _LAST_PR_CLOSES_QUERY = """query($owner: String!, $name: String!, $branch: String!) {
   repository(owner: $owner, name: $name) {
@@ -56,6 +56,123 @@ def _ssl_context() -> ssl.SSLContext:
 
 def _github_token(env: dict[str, str]) -> str:
     return (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
+
+
+def _format_pr_list(prs: list[dict], state: str) -> str:
+    if not prs:
+        return f"exit_code=0\nNo {state} pull requests found."
+    lines = ["exit_code=0"]
+    for pr in prs:
+        num = pr.get("number", "?")
+        pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
+        draft_tag = " [draft]" if pr.get("draft") else ""
+        title = pr.get("title", "")
+        head_ref = (pr.get("head") or {}).get("ref", "?")
+        base_ref = (pr.get("base") or {}).get("ref", "?")
+        author = (pr.get("user") or {}).get("login", "?")
+        updated = pr.get("updated_at", "")
+        url = pr.get("html_url", "")
+        lines.append(
+            f"#{num} ({pr_state}{draft_tag}) {title}\n"
+            f"  {head_ref} -> {base_ref} | by @{author} | updated {updated}\n"
+            f"  {url}"
+        )
+    return "\n".join(lines)
+
+
+def _format_pr_detail(
+    pr: dict,
+    *,
+    files: list[dict] | None = None,
+    reviews: list[dict] | None = None,
+    review_comments: list[dict] | None = None,
+    issue_comments: list[dict] | None = None,
+    check_runs: list[dict] | None = None,
+    diff: str | None = None,
+) -> str:
+    num = pr.get("number", "?")
+    pr_state = "merged" if pr.get("merged_at") else pr.get("state", "unknown")
+    draft_tag = " [draft]" if pr.get("draft") else ""
+    head_ref = (pr.get("head") or {}).get("ref", "?")
+    head_sha = ((pr.get("head") or {}).get("sha") or "")[:12]
+    base_ref = (pr.get("base") or {}).get("ref", "?")
+    author = (pr.get("user") or {}).get("login", "?")
+    labels = ", ".join(lbl.get("name", "") for lbl in (pr.get("labels") or []) if lbl.get("name"))
+    parts = [
+        f"exit_code=0\n"
+        f"PR #{num}: {pr.get('title', '')}\n"
+        f"State: {pr_state}{draft_tag}\n"
+        f"Branches: {head_ref} ({head_sha}) -> {base_ref}\n"
+        f"Author: @{author}\n"
+        f"URL: {pr.get('html_url', '')}\n"
+        f"Created: {pr.get('created_at', '')} | Updated: {pr.get('updated_at', '')}\n"
+        f"Stats: +{pr.get('additions', 0)} / -{pr.get('deletions', 0)} across {pr.get('changed_files', 0)} file(s)"
+    ]
+    if labels:
+        parts[0] += f"\nLabels: {labels}"
+    if pr.get("mergeable_state"):
+        parts[0] += f"\nMergeable state: {pr.get('mergeable_state')}"
+    body = (pr.get("body") or "").strip()
+    parts.append(f"== Description ==\n{_truncate_text(body, MAX_PR_SECTION_CHARS) or '(empty)'}")
+
+    if files is not None:
+        if files:
+            file_lines = [
+                f"- {f.get('filename', '?')} ({f.get('status', '?')}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})"
+                for f in files
+            ]
+            parts.append("== Changed Files ==\n" + _truncate_text("\n".join(file_lines), MAX_PR_SECTION_CHARS))
+        else:
+            parts.append("== Changed Files ==\n(none)")
+
+    if reviews is not None or review_comments is not None or issue_comments is not None:
+        comment_blocks: list[str] = []
+        for rev in reviews or []:
+            r_user = (rev.get("user") or {}).get("login", "?")
+            r_state = rev.get("state", "?")
+            r_body = (rev.get("body") or "").strip()
+            r_time = rev.get("submitted_at", "")
+            if r_body or r_state != "COMMENTED":
+                line = f"[Review: {r_state}] @{r_user} ({r_time})"
+                if r_body:
+                    line += f"\n{r_body}"
+                comment_blocks.append(line)
+        for rc in review_comments or []:
+            c_user = (rc.get("user") or {}).get("login", "?")
+            c_path = rc.get("path", "?")
+            c_line = rc.get("line") or rc.get("original_line") or "?"
+            c_time = rc.get("created_at", "")
+            c_body = (rc.get("body") or "").strip()
+            comment_blocks.append(f"[Inline {c_path}:{c_line}] @{c_user} ({c_time})\n{c_body}")
+        for ic in issue_comments or []:
+            c_user = (ic.get("user") or {}).get("login", "?")
+            c_time = ic.get("created_at", "")
+            c_body = (ic.get("body") or "").strip()
+            comment_blocks.append(f"[Comment] @{c_user} ({c_time})\n{c_body}")
+        rendered_comments = "\n\n".join(comment_blocks) if comment_blocks else "(none)"
+        parts.append("== Reviews & Comments ==\n" + _truncate_text(rendered_comments, MAX_PR_SECTION_CHARS))
+
+    if check_runs is not None:
+        if check_runs:
+            chk_lines: list[str] = []
+            for cr in check_runs:
+                if not isinstance(cr, dict):
+                    continue
+                c_name = cr.get("name", "?")
+                c_status = cr.get("status", "?")
+                c_concl = cr.get("conclusion") or ""
+                c_state = f"{c_status}/{c_concl}" if c_concl else c_status
+                c_title = ((cr.get("output") or {}).get("title") or "").strip()
+                suffix = f" — {c_title}" if c_title else ""
+                chk_lines.append(f"- {c_name}: {c_state}{suffix}")
+            parts.append("== CI Checks ==\n" + ("\n".join(chk_lines) if chk_lines else "(none)"))
+        else:
+            parts.append("== CI Checks ==\n(none)")
+
+    if diff is not None:
+        parts.append(f"== Diff ==\n{_truncate_text(diff.strip(), MAX_PR_SECTION_CHARS)}")
+
+    return "\n\n".join(parts)
 
 
 def _github_http_json(

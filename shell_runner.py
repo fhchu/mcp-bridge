@@ -8,8 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from session import _git_auth_env, _mcp_env, _scrub
-from text_utils import _strip_ansi, _truncate_text
+from session import _git_auth_env, _mcp_env, _scrub, _strip_ansi, _truncate_text
 
 SHELL_MAX_OUTPUT_CHARS = 30_000
 SHELL_MAX_WAIT_SECONDS = 60

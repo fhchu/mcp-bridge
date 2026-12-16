@@ -1,10 +1,53 @@
-"""Environment loading, git HTTPS token auth, and secret scrubbing."""
+"""Environment loading, git HTTPS token auth, secret scrubbing, and shared text/ref helpers."""
 
 import base64
 import os
+import re
 from pathlib import Path
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n...[truncated]...\n"
+    if max_chars <= len(marker):
+        return text[:max_chars]
+    budget = max_chars - len(marker)
+    head = budget // 2 - 1_000 if budget > 2_000 else budget // 2
+    tail = budget - head
+    if tail <= 0:
+        return text[:head] + marker
+    return text[:head] + marker + text[-tail:]
+
+
+def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False) -> str:
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or cleaned.startswith(".")
+        or cleaned.endswith(".lock")
+        or "//" in cleaned
+        or not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned)
+        or ".." in cleaned
+    ):
+        raise ValueError(f"Invalid {label}: {value}")
+    normalized = cleaned[len("refs/heads/") :] if cleaned.startswith("refs/heads/") else cleaned
+    if disallow_main and normalized in {"main", "master", "HEAD"}:
+        raise ValueError(f"Invalid {label}: {value}")
+    return cleaned
 
 
 def _load_mcp_env(mcp_dir: Path) -> dict[str, str]:

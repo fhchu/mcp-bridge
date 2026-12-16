@@ -8,28 +8,28 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import hooks
 import mcp_bridge as mb
 import session
-import text_utils
 
 
 class RefAndScrubTests(unittest.TestCase):
     def test_validate_ref_rejects_leading_hyphen_and_dotdot(self) -> None:
-        self.assertEqual(text_utils._validate_ref("feat/my-branch_1.0"), "feat/my-branch_1.0")
+        self.assertEqual(session._validate_ref("feat/my-branch_1.0"), "feat/my-branch_1.0")
         for bad in ("", "   ", "-f", "--delete", "--exec=foo", "a..b", "bad ref"):
             with self.subTest(ref=bad):
                 with self.assertRaises(ValueError):
-                    text_utils._validate_ref(bad)
+                    session._validate_ref(bad)
         with self.assertRaises(ValueError):
-            text_utils._validate_ref("main", disallow_main=True)
+            session._validate_ref("main", disallow_main=True)
 
     def test_parse_frontmatter(self) -> None:
         text = "---\ntrigger: always_on\ndescription: 'Test rule'\n---\n# Body\n"
         self.assertEqual(
-            text_utils._parse_frontmatter(text),
+            hooks._parse_frontmatter(text),
             {"trigger": "always_on", "description": "Test rule"},
         )
-        self.assertEqual(text_utils._parse_frontmatter("# No frontmatter"), {})
+        self.assertEqual(hooks._parse_frontmatter("# No frontmatter"), {})
 
     def test_scrub_redacts_env_and_dotenv_secrets(self) -> None:
         with (

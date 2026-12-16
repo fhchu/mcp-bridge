@@ -17,7 +17,6 @@ import hooks as _hooks
 import session as _session
 import shell_parser as _parser
 import shell_runner as _runner
-from text_utils import _validate_ref
 
 REPO_ROOT = Path(os.environ.get("REPO_ROOT", Path.home() / "Documents/party-quest")).resolve()
 MCP_DIR = Path(__file__).resolve().parent
@@ -161,7 +160,7 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
                 return owning
             raise ValueError(f"Worktree path must be inside an existing worktree under .claude/worktrees: {worktree}")
         return _git_toplevel(resolved) or resolved
-    target = _validate_ref(cleaned, "worktree name")
+    target = _session._validate_ref(cleaned, "worktree name")
     wt_path = (wt_dir / target).resolve()
     if not wt_path.is_dir() or not wt_path.is_relative_to(wt_dir):
         raise ValueError(f"Worktree not found: {wt_path}")
@@ -169,16 +168,16 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
 
 
 def _resolve_git_root(
-    repo: str = "party-quest",
+    repo: str = "",
     worktree: str = "",
     *,
     require_git: bool = True,
 ) -> Path:
-    """Resolve `repo` (default 'party-quest', 'mcp-bridge', short name in REPOS_SEARCH_DIRS, or path) + `worktree`."""
-    cleaned = repo.strip() or "party-quest"
-    if cleaned == "party-quest":
+    """Resolve `repo` (default '' -> REPO_ROOT, short name in REPOS_SEARCH_DIRS, or path) + `worktree`."""
+    cleaned = repo.strip()
+    if not cleaned or cleaned == REPO_ROOT.name:
         return _resolve_worktree(REPO_ROOT, worktree)
-    if cleaned == "mcp-bridge":
+    if cleaned == MCP_DIR.name:
         return _resolve_worktree(MCP_DIR, worktree)
 
     candidate: Path | None = None
@@ -215,11 +214,12 @@ def _resolve_git_root(
     return _resolve_worktree(candidate, worktree)
 
 
-def _resolve_github_target(repo: str = "party-quest", worktree: str = "") -> tuple[Path | None, str | None]:
+def _resolve_github_target(repo: str = "", worktree: str = "") -> tuple[Path | None, str | None]:
     """Resolve `repo` to either (local_root, None) or (None, 'owner/repo') for GitHub API tools."""
-    cleaned = repo.strip() or "party-quest"
+    cleaned = repo.strip()
     if (
-        cleaned not in {"party-quest", "mcp-bridge"}
+        cleaned
+        and cleaned not in {REPO_ROOT.name, MCP_DIR.name}
         and _GITHUB_SLUG_RE.fullmatch(cleaned)
         and not Path(cleaned).expanduser().is_dir()
     ):
@@ -323,7 +323,7 @@ def shell(
     action: Literal["run", "poll", "kill"] = "run",
     job_id: str = "",
     cwd: str = "",
-    repo: str = "party-quest",
+    repo: str = "",
     worktree: str = "",
     wait_seconds: int = 25,
     background: bool = False,
@@ -409,7 +409,7 @@ def git(
     branch: str = "",
     prune: bool = False,
     force_with_lease: bool = False,
-    repo: str = "party-quest",
+    repo: str = "",
     worktree: str = "",
 ) -> str:
     """Run guarded git operations in any local repo: 'commit', 'fetch', or 'push'.
@@ -427,6 +427,9 @@ def git(
         ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR)
         if not ok_hook:
             return _maybe_prepend_context(hook_note, root=root)
+        ok_ui, ui_note = _hooks._check_ui_gallery_freshness(root, paths)
+        if not ok_ui:
+            return _maybe_prepend_context(ui_note, root=root)
         add_out = _stage_paths(root, paths)
         if not add_out.startswith("exit_code=0\n"):
             return _maybe_prepend_context(f"Refused: git add failed:\n{add_out}", root=root)
@@ -434,7 +437,8 @@ def git(
             ["git", "commit", "--no-verify", "-m", message] if has_pre_commit else ["git", "commit", "-m", message]
         )
         out = _run(commit_cmd, cwd=root)
-        res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
+        notes = [n for n in (hook_note, ui_note) if n and n not in out]
+        res = "\n".join(notes + [out]).strip()
         return _maybe_prepend_context(res, root=root)
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
@@ -447,7 +451,7 @@ def git(
         cmd.extend(["--", remote])
         target_ref = ref.strip()
         if target_ref:
-            cmd.append(_validate_ref(target_ref, "ref"))
+            cmd.append(_session._validate_ref(target_ref, "ref"))
         out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
         return _maybe_prepend_context(out, root=root)
 
@@ -461,8 +465,11 @@ def git(
             if target_branch == "HEAD":
                 raise ValueError(f"Invalid or detached branch: {target_branch}")
             if force_with_lease and target_branch in {"main", "master"}:
-                return _maybe_prepend_context(f"Refused: cannot force-push '{target_branch}' on {repo}.", root=root)
-            target_branch = _validate_ref(target_branch, "branch name")
+                target_label = repo.strip() or root.name
+                return _maybe_prepend_context(
+                    f"Refused: cannot force-push '{target_branch}' on {target_label}.", root=root
+                )
+            target_branch = _session._validate_ref(target_branch, "branch name")
             cmd = ["git", "push", "-u"]
             if force_with_lease:
                 cmd.append("--force-with-lease")
@@ -472,7 +479,7 @@ def git(
 
         if target_branch in {"main", "master", "HEAD"}:
             return _maybe_prepend_context(f"Refused: cannot push '{target_branch}'. Use a feature branch.", root=root)
-        target_branch = _validate_ref(target_branch, "branch name")
+        target_branch = _session._validate_ref(target_branch, "branch name")
         ok_hook, hook_note = _hooks._run_pre_push_hook(target_branch, root, MCP_DIR)
         if not ok_hook:
             return _maybe_prepend_context(hook_note, root=root)
@@ -494,9 +501,9 @@ def worktree(
     action: Literal["list", "new", "done"] = "list",
     branch: str = "",
     base: str = "origin/main",
-    repo: str = "party-quest",
+    repo: str = "",
 ) -> str:
-    """Manage git worktrees: list, new, or done (stateless across turns; pass `worktree=...` on follow-up calls)."""
+    """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls."""
     target_root = _resolve_git_root(repo)
     wt_dir = (target_root / ".claude/worktrees").resolve()
     wt_script = target_root / ".agents/bin/worktree.sh"
@@ -511,8 +518,8 @@ def worktree(
         return _maybe_prepend_context("\n".join(lines), root=target_root)
 
     if action == "new":
-        target = _validate_ref(branch, "branch name", disallow_main=True)
-        base_ref = _validate_ref(base, "base ref")
+        target = _session._validate_ref(branch, "branch name", disallow_main=True)
+        base_ref = _session._validate_ref(base, "base ref")
         if wt_script.is_file():
             out = _run(
                 ["./.agents/bin/worktree.sh", "new", target, base_ref],
@@ -531,13 +538,13 @@ def worktree(
             )
         wt_path = (wt_dir / target).resolve()
         if out.startswith("exit_code=0\n") and wt_path.is_dir():
-            repo_hint = "" if repo.strip() in {"", "party-quest"} else f"repo='{repo}', "
+            repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
             hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
             return _maybe_prepend_context(f"{out}\nWORKTREE_PATH={wt_path}\n{hint}", root=wt_path)
         return _maybe_prepend_context(out, root=target_root)
 
     if action == "done":
-        target = _validate_ref(branch, "branch name")
+        target = _session._validate_ref(branch, "branch name")
         if wt_script.is_file():
             out = _run(
                 ["./.agents/bin/worktree.sh", "done", target],
@@ -568,7 +575,7 @@ def pr(
     include_comments: bool = False,
     include_diff: bool = False,
     top_branch: str = "",
-    repo: str = "party-quest",
+    repo: str = "",
     worktree: str = "",
 ) -> str:
     """Manage GitHub PRs via REST/GraphQL for any local repo or remote 'owner/repo' slug.
@@ -632,7 +639,7 @@ def review(
     base: str = "origin/main",
     previous_sha: str = "",
     report: str = "",
-    repo: str = "party-quest",
+    repo: str = "",
     worktree: str = "",
 ) -> str:
     """Gather context for ('context') or validate and record ('record') an independent subagent code review."""

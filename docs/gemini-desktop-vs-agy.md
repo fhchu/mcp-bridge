@@ -16,7 +16,7 @@ Verified directly inside Gemini desktop against the live `mcp-bridge` server (20
      - `mcp-bridge` is intentionally **stateless** across turns: there is no `ACTIVE_ROOT` or `worktree(action="use")`. Always pass `worktree="..."` (or an explicit `repo` path) on follow-up calls.
      - Rules injection emits a compact `<repo_rules>` pointer (~500 bytes) instead of inlining ~5 KB of full rule files on every fresh turn; the assistant reads the listed `.agents/` files once per chat via `client:view_file`.
      - Disk-backed `ppid-<ppid>` state leaked state across completely different chats because chats share a parent process (`ppid=50467`), so no disk-backed session state is used.
-     - Background `shell(action="poll" | "kill")` job handles live only within the current turn's process.
+     - Background `shell(action="poll" | "kill")` job handles live only within the current turn's process, and `wait_seconds=25` keeps long builds/tests from hitting Gemini desktop's per-call MCP client timeout (`CLIENT_TIMEOUT`).
 
 2. **Nested `sandbox-exec` is unavailable, so parser guards are load-bearing.**
    - Gemini desktop already runs the MCP server inside its own macOS sandbox. Probing `/usr/bin/sandbox-exec` inside `mcp-bridge` always fails with `sandbox_apply: Operation not permitted`, so the dead `sandbox-exec` wrapper was removed.
@@ -31,13 +31,19 @@ Verified directly inside Gemini desktop against the live `mcp-bridge` server (20
    - Under Python 3.15, spawning Python child processes when `fd 0` is closed fails at interpreter startup (`init_sys_streams: OSError: [Errno 9] Bad file descriptor`).
    - **Workaround**: Pass `stdin=subprocess.DEVNULL` (or explicit `input=...`) on `subprocess.run` / `subprocess.Popen` calls in `hooks.py` and `shell_runner.py`.
 
-5. **Connected Folders cover file & image I/O, while `client:run_command` is sandboxed away from host dev tools.**
+5. **Connected Folders cover file & image I/O, while `client:run_command` is sandboxed away from host dev tools and `~/.gitconfig`.**
    - Connected Folders (`client:view_file`, `client:grep_search`, `client:find_by_name`, `client:replace_file_content`, `client:write_to_file`) handle all file/image operations directly on disk, which is why all file/image tools were removed from `mcp-bridge`.
-   - Probing `client:run_command` directly confirmed it runs with a sandboxed `HOME` (`~/.gemini/users/user1`), lacks `go`, `godot`, `gdstyle`, `docker`, and `gh` in `PATH`, and gets `Operation not permitted` on `~/.local/state/party-quest`. `mcp-bridge` remains necessary for host dev tools, worktrees, git remotes/credentials, GitHub APIs, and the shared review store.
+   - Probing `client:run_command` directly confirmed it runs with a sandboxed `HOME` (`~/.gemini/users/user1`), lacks `go`, `godot`, `gdstyle`, `docker`, `gh`, and your `~/.gitconfig` (so commits made via `client:run_command` get a synthetic macOS username/hostname author instead of your git account), and gets `Operation not permitted` on `~/.local/state/party-quest`. `mcp-bridge` remains necessary for host dev tools, properly authored git commits/remotes, worktrees, GitHub APIs, and the shared review store.
 
 6. **Gemini subagents (`invoke_subagent`) do not inherit MCP tools or local filesystem access.**
    - Unlike `agy -p --agent reviewer`, a Gemini subagent cannot run `review-context.sh` or read local worktree files on its own.
    - **Workaround**: `review(action="context")` runs `.agents/bin/review-context.sh`, strips the `tools:` YAML frontmatter from `.agents/agents/reviewer.md`, appends `.agents/AGENTS.md` and `always_on` `.agents/rules/*.md`, and returns one self-contained prompt bundle for the caller to inline into `invoke_subagent(role="Code Reviewer")`.
+
+7. **MCP registration and "Always allow" approvals live in Gemini desktop's protected app container.**
+   - `~/.gemini/config/mcp_config.json` is unused (0 bytes); Gemini desktop stores MCP server registrations and per-tool approval checkboxes inside `~/Library/Application Support/com.google.GeminiMacOS` (sandbox-protected). `./setup.sh` automates one-time fresh-clone bootstrap (venv, dependencies, git hooks, `.env` stub, clipboard copy), while registration in Gemini desktop's UI stays manual.
+
+8. **Deferred tool list exposes each tool's first sentence (up to the first `.`) on Turn 1.**
+   - Before any MCP tool is expanded or called, Gemini desktop shows each tool's first sentence in `<available_deferred_tools>` and truncates at the first period `.` (even inside `...` or dotted paths). Keep tool first-line docstrings free of premature periods so Turn-1 cues (such as reading repo agents rules and opening a worktree before editing) come through cleanly without a separate user skill.
 
 ## Parity Matrix: `agy` vs. Gemini Desktop + `mcp-bridge`
 
@@ -48,10 +54,10 @@ Verified directly inside Gemini desktop against the live `mcp-bridge` server (20
 | **`PreToolUse`: `no-pkill.py`** | `.agents/hooks.json` `PreToolUse` runs `python3 hooks/no-pkill.py` before `run_command` | `shell` runs `.agents/hooks/no-pkill.py` using Antigravity's exact JSON stdin/stdout contract (`workspacePaths`, `toolCall.args.CommandLine`, `decision == "deny"`). |
 | **Git pre-commit & pre-push hooks** | Native `git` runs `.githooks/pre-commit` and `.githooks/pre-push` (`core.hooksPath = .githooks`) | `git(action="commit")` runs `.githooks/pre-commit` *before* staging (so failures leave the index clean) and passes `--no-verify` to avoid running it twice. `git(action="push")` runs `.githooks/pre-push` (after GraphQL stale-record pruning) and passes `--no-verify` to avoid running it twice. `shell` blocks `--no-verify` / `core.hooksPath` bypasses and blocks `git push` on repos with `.githooks/pre-push`. |
 | **Independent code review (without `agy` quota)** | `.agents/bin/review.py` spawns headless `agy -p --agent reviewer --model ...`, spending `agy` quota, and writes to `~/.local/state/party-quest/reviewed` | `shell` blocks `review.py` and `agy` outright. Instead: `review(action="context")` prepares the full bundle → Gemini delegates to an independent `invoke_subagent(role="Code Reviewer")` (uses Gemini quota, zero `agy` quota) → `review(action="record")` validates and saves the report via the repo's `.agents/bin/review_store.py` into `~/.local/state/party-quest/reviewed`. Reviews recorded from Gemini desktop and `agy` share the exact same store and satisfy `.githooks/pre-push` identically. |
-| **Multi-repo targeting** | Open any workspace or run `gh` against any GitHub repo | All 5 tools are capability-driven and accept `repo` as `"party-quest"` (default `REPO_ROOT`), `"mcp-bridge"`, any short repo name in `~/Documents/GitHub` or `~/Documents` (`MCP_REPOS_DIRS`), any local path, or (for `pr`) any remote `"owner/repo"` slug. |
+| **Multi-repo targeting** | Open any workspace or run `gh` against any GitHub repo | All 5 tools are capability-driven and default `repo=""` to `REPO_ROOT` (`~/Documents/party-quest`), or accept any short repo name in `~/Documents/GitHub` or `~/Documents` (`MCP_REPOS_DIRS`), any local path, or (for `pr`) any remote `"owner/repo"` slug. |
 | **GitHub PRs, draft toggles & stacks** | `gh` CLI (`gh pr create`, `gh pr view`, `.agents/bin/stack-link.sh`) | Single `pr(action="view" \| "create" \| "update" \| "stack_link")` tool calls GitHub REST/GraphQL over Python OpenSSL (`github_api.py`) for any local repo or remote `owner/repo` slug. `create` (non-draft) and `update` (ready-for-review / base retarget) enforce `.githooks/pre-push` when present. |
 | **File browsing, editing & images** | Native IDE tools | Native Gemini Connected Folders (`client:view_file`, `client:grep_search`, `client:find_by_name`, `client:replace_file_content`, `client:write_to_file`). |
-| **`Stop` hook: UI gallery screenshots** | `.agents/hooks.json` `Stop` runs `python3 hooks/ui-shots-on-stop.py` after UI edits | MCP has no client turn-end lifecycle hook. Instead, `<repo_rules>` (when `game/ui-gallery.sh` exists) instructs running `shell('./ui-gallery.sh', cwd='game')` after editing `game/client/ui/` and inspecting `game/build/ui_gallery/contact_sheet.png` via `client:view_file`. |
+| **`Stop` hook: UI gallery screenshots** | `.agents/hooks.json` `Stop` runs `python3 hooks/ui-shots-on-stop.py` after UI edits | MCP has no client turn-end lifecycle hook. Instead, `<repo_rules>` reminds the assistant to run `shell('./ui-gallery.sh', cwd='game')` and inspect `game/build/ui_gallery/contact_sheet.png` via `client:view_file`, and `git(action="commit")` (when `game/ui-gallery.sh` exists) blocks commits touching `game/client/ui/` if `contact_sheet.png` is missing or older than the edited UI files. |
 
 ## Intentional Non-Goals (Not Mirrored)
 
@@ -64,4 +70,5 @@ Verified directly inside Gemini desktop against the live `mcp-bridge` server (20
 - **Never re-introduce `agy` or `review.py` execution**: Keep `_shell_invokes_blocked_review` active so a Gemini session can never accidentally burn `agy` quota or self-approve a review.
 - **Never fall back to `gh` CLI**: All GitHub API traffic belongs in `github_api.py` over Python OpenSSL, and `GH_TOKEN` must never enter `shell` subprocess environments.
 - **Preserve the shared review-store contract**: Always delegate recording/validation to the repo's `.agents/bin/review_store.py` so `.githooks/pre-push` stays the single source of truth across both `agy` and Gemini desktop.
+- **Keep `shell` polling (`wait_seconds` + `action="poll" | "kill"`)**: Gemini desktop enforces a per-call MCP client timeout (`CLIENT_TIMEOUT`); returning a `job_id` after 25s keeps slow Godot/Go/Docker builds from losing output mid-run.
 - **Re-test inside Gemini desktop if client behavior changes**: If Gemini desktop ever changes stdio process lifetime (e.g., persisting across turns or spawning fresh processes per call), re-verify `PID=` via `worktree(action="list")`.
