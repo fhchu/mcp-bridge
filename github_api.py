@@ -32,6 +32,7 @@ def _github_repo_slug(cwd: Path) -> str | None:
     proc = subprocess.run(
         ["git", "remote", "get-url", "origin"],
         cwd=cwd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         shell=False,
@@ -96,10 +97,11 @@ def _github_http_json(
 
 
 def _github_api_request(
-    cwd: Path,
+    cwd: Path | None,
     method: str,
     endpoint: str,
     *,
+    slug: str | None = None,
     params: dict[str, str | int] | None = None,
     payload: dict | list | None = None,
     accept: str = "application/vnd.github+json",
@@ -107,14 +109,14 @@ def _github_api_request(
     timeout: int = 20,
     env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
 ) -> tuple[bool, object]:
-    """Perform an HTTP request to the GitHub REST API for cwd's origin repo."""
+    """Perform an HTTP request to the GitHub REST API for cwd's origin repo or an explicit owner/repo slug."""
     env, _ = env_fn() if env_fn is not None else _mcp_env(_DEFAULT_MCP_DIR)
     if not _github_token(env):
         return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
-    slug = _github_repo_slug(cwd)
-    if not slug or "/" not in slug:
+    resolved_slug = slug.strip() if slug else (_github_repo_slug(cwd) if cwd is not None else None)
+    if not resolved_slug or "/" not in resolved_slug:
         return False, "exit_code=1\nCould not determine GitHub owner/repo from git origin remote."
-    url = f"https://api.github.com/repos/{slug}/{endpoint.lstrip('/')}"
+    url = f"https://api.github.com/repos/{resolved_slug}/{endpoint.lstrip('/')}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
     return _github_http_json(
@@ -130,30 +132,31 @@ def _github_api_request(
 
 
 def _github_api_get(
-    cwd: Path,
+    cwd: Path | None,
     endpoint: str,
     *,
+    slug: str | None = None,
     params: dict[str, str | int] | None = None,
     accept: str = "application/vnd.github+json",
     api_version: str = GITHUB_API_VERSION,
     timeout: int = 20,
     env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
 ) -> tuple[bool, object]:
-    """Perform a GET request to the GitHub REST API for cwd's origin repo."""
-    return _github_api_request(
-        cwd,
-        "GET",
-        endpoint,
-        params=params,
-        accept=accept,
-        api_version=api_version,
-        timeout=timeout,
-        env_fn=env_fn,
-    )
+    """Perform a GET request to the GitHub REST API for cwd's origin repo or an explicit owner/repo slug."""
+    kwargs: dict[str, object] = {
+        "params": params,
+        "accept": accept,
+        "api_version": api_version,
+        "timeout": timeout,
+        "env_fn": env_fn,
+    }
+    if slug is not None:
+        kwargs["slug"] = slug
+    return _github_api_request(cwd, "GET", endpoint, **kwargs)
 
 
 def _github_graphql_request(
-    cwd: Path,
+    cwd: Path | None,
     query: str,
     variables: dict | None = None,
     *,
@@ -182,24 +185,25 @@ def _github_graphql_request(
 
 
 def _create_github_pr_api(
-    cwd: Path,
+    cwd: Path | None,
     head: str,
     base: str,
     title: str,
     body: str,
     draft: bool,
     *,
+    slug: str | None = None,
     api_request_fn: Callable[..., tuple[bool, object]] | None = None,
 ) -> str:
     """Create a GitHub PR via REST API using Python OpenSSL."""
     req_fn = api_request_fn if api_request_fn is not None else _github_api_request
-    ok, data = req_fn(
-        cwd,
-        "POST",
-        "pulls",
-        payload={"title": title, "body": body, "head": head, "base": base, "draft": draft},
-        timeout=30,
-    )
+    req_kwargs: dict[str, object] = {
+        "payload": {"title": title, "body": body, "head": head, "base": base, "draft": draft},
+        "timeout": 30,
+    }
+    if slug is not None:
+        req_kwargs["slug"] = slug
+    ok, data = req_fn(cwd, "POST", "pulls", **req_kwargs)
     if not ok:
         return str(data)
     url = data.get("html_url", "") if isinstance(data, dict) else ""
@@ -207,19 +211,21 @@ def _create_github_pr_api(
 
 
 def _link_pr_stack_api(
-    cwd: Path,
+    cwd: Path | None,
     top_branch: str,
     *,
+    slug: str | None = None,
     api_get_fn: Callable[..., tuple[bool, object]] | None = None,
     api_request_fn: Callable[..., tuple[bool, object]] | None = None,
 ) -> str:
     """Walk open PRs from top_branch down to main and link them into a GitHub stack via REST."""
-    slug = _github_repo_slug(cwd)
-    if not slug or "/" not in slug:
+    resolved_slug = slug.strip() if slug else (_github_repo_slug(cwd) if cwd is not None else None)
+    if not resolved_slug or "/" not in resolved_slug:
         return "exit_code=1\nCould not determine GitHub owner/repo from git origin remote."
-    owner = slug.split("/", 1)[0]
+    owner = resolved_slug.split("/", 1)[0]
     get_fn = api_get_fn if api_get_fn is not None else _github_api_get
     req_fn = api_request_fn if api_request_fn is not None else _github_api_request
+    slug_kw: dict[str, object] = {"slug": resolved_slug} if slug is not None else {}
 
     pr_numbers: list[int] = []
     seen_branches: set[str] = set()
@@ -232,6 +238,7 @@ def _link_pr_stack_api(
             cwd,
             "pulls",
             params={"head": f"{owner}:{branch}", "state": "open", "per_page": 10},
+            **slug_kw,
         )
         if not ok:
             return str(data)
@@ -255,6 +262,7 @@ def _link_pr_stack_api(
         "stacks",
         params={"pull_request": pr_numbers[0]},
         api_version=GITHUB_STACKS_API_VERSION,
+        **slug_kw,
     )
     existing_stack: dict | None = None
     if ok_list and isinstance(stacks_data, list) and stacks_data:
@@ -281,6 +289,7 @@ def _link_pr_stack_api(
                 payload={"pull_requests": to_add},
                 api_version=GITHUB_STACKS_API_VERSION,
                 timeout=30,
+                **slug_kw,
             )
             if not ok_add:
                 return str(add_data)
@@ -298,6 +307,7 @@ def _link_pr_stack_api(
             f"stacks/{stack_num}/unstack",
             api_version=GITHUB_STACKS_API_VERSION,
             timeout=30,
+            **slug_kw,
         )
         if not ok_unstack:
             return str(unstack_data)
@@ -319,6 +329,7 @@ def _link_pr_stack_api(
                 payload={"pull_requests": to_add},
                 api_version=GITHUB_STACKS_API_VERSION,
                 timeout=30,
+                **slug_kw,
             )
             if not ok_add:
                 return str(add_data)
@@ -337,6 +348,7 @@ def _link_pr_stack_api(
         payload={"pull_requests": pr_numbers},
         api_version=GITHUB_STACKS_API_VERSION,
         timeout=30,
+        **slug_kw,
     )
     if not ok_create:
         return str(create_data)

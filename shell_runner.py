@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Literal
 
 from session import _mcp_env, _scrub
 from text_utils import _sbpl_escape, _strip_ansi, _truncate_text
@@ -68,7 +67,7 @@ def _run_subprocess(
 
 def _build_sandbox_profile(
     root: Path,
-    repo: Literal["party-quest", "mcp-bridge"],
+    repo: str = "",
     *,
     repo_root: Path,
     mcp_dir: Path,
@@ -94,6 +93,19 @@ def _build_sandbox_profile(
     ]
     if repo == "party-quest" and resolved_root != repo_root:
         write_paths.append((repo_root / ".git").resolve())
+    elif (resolved_root / ".git").is_file():
+        # Linked git worktree: allow writes to its shared git common dir.
+        try:
+            common = subprocess.check_output(
+                ["git", "-C", str(resolved_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                stdin=subprocess.DEVNULL,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if common:
+                write_paths.append(Path(common).resolve())
+        except (subprocess.CalledProcessError, OSError):
+            pass
 
     seen: set[str] = set()
     unique_writes: list[str] = []
@@ -172,7 +184,7 @@ class _ShellJob:
         job_id: str,
         command: str,
         cwd: Path,
-        repo: Literal["party-quest", "mcp-bridge"],
+        repo: str,
         root: Path,
         worktree: str,
         proc: subprocess.Popen[str],

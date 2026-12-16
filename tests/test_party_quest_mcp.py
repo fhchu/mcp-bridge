@@ -745,5 +745,121 @@ class AuditPass3Tests(unittest.TestCase):
             ctx_mock.assert_called_once_with("body", root=wt)
 
 
+class MultiRepoTests(unittest.TestCase):
+    def test_resolve_git_root_accepts_short_name_and_arbitrary_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            gh_dir = base / "GitHub"
+            other_repo = gh_dir / "felichu.dev"
+            other_repo.mkdir(parents=True)
+            subprocess.run(["git", "init"], cwd=other_repo, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+            sub = other_repo / "src"
+            sub.mkdir()
+            non_git = base / "scratch"
+            non_git.mkdir()
+
+            with mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [gh_dir, base]):
+                self.assertEqual(pqm._resolve_git_root("felichu.dev"), other_repo)
+                self.assertEqual(pqm._resolve_git_root(str(other_repo)), other_repo)
+                self.assertEqual(pqm._resolve_git_root(str(sub)), other_repo)
+                self.assertEqual(pqm._resolve_git_root(str(non_git), require_git=False), non_git)
+                with self.assertRaisesRegex(ValueError, "Not a git repository"):
+                    pqm._resolve_git_root(str(non_git), require_git=True)
+                with self.assertRaisesRegex(ValueError, "Repository 'nonexistent' not found"):
+                    pqm._resolve_git_root("nonexistent")
+
+    def test_remote_github_slug_works_across_pr_and_stack_tools(self) -> None:
+        self.assertEqual(pqm._resolve_github_target("owner/other-repo"), (None, "owner/other-repo"))
+
+        with mock.patch.object(github_api, "_github_api_get", return_value=(True, [])) as get_mock:
+            out = pqm.view_prs(repo="owner/other-repo", head="feat/blog")
+        self.assertIn("No open pull requests found", out)
+        get_mock.assert_called_once_with(
+            None,
+            "pulls",
+            params={"state": "open", "per_page": 20, "head": "owner:feat/blog"},
+            slug="owner/other-repo",
+        )
+
+        with mock.patch.object(
+            github_api, "_github_api_request", return_value=(True, {"html_url": "https://example.com/pull/1"})
+        ) as req_mock:
+            out_pr = pqm.create_pr(title="Update site", body="Body", head="feat/blog", repo="owner/other-repo")
+        self.assertEqual(out_pr, "exit_code=0\nhttps://example.com/pull/1")
+        req_mock.assert_called_once_with(
+            None,
+            "POST",
+            "pulls",
+            payload={"title": "Update site", "body": "Body", "head": "feat/blog", "base": "main", "draft": False},
+            timeout=30,
+            slug="owner/other-repo",
+        )
+
+        with self.assertRaisesRegex(ValueError, "head branch is required"):
+            pqm.create_pr(title="Missing head", body="Body", repo="owner/other-repo")
+
+        with mock.patch.object(
+            github_api, "_github_api_request", return_value=(True, {"html_url": "https://example.com/pull/1"})
+        ) as upd_mock:
+            out_upd = pqm.update_pr(number=1, title="Renamed", repo="owner/other-repo")
+        self.assertIn("Updated PR #1", out_upd)
+        upd_mock.assert_called_once_with(
+            None,
+            "PATCH",
+            "pulls/1",
+            payload={"title": "Renamed"},
+            timeout=30,
+            slug="owner/other-repo",
+        )
+
+        with mock.patch.object(github_api, "_link_pr_stack_api", return_value="exit_code=0\nLinked") as link_mock:
+            out_stack = pqm.stack_link(top_branch="feat/top", repo="owner/other-repo")
+        self.assertIn("Linked", out_stack)
+        link_mock.assert_called_once_with(None, "feat/top", slug="owner/other-repo")
+
+    def test_other_repo_git_push_and_shell_bypass_party_quest_only_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            other_repo = base / "chess"
+            other_repo.mkdir()
+            subprocess.run(["git", "init"], cwd=other_repo, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+
+            with (
+                mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
+                mock.patch.object(pqm, "_current_branch", return_value="main"),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\npushed") as run_mock,
+            ):
+                out = pqm.git_push(repo="chess")
+            self.assertEqual(out, "exit_code=0\npushed")
+            run_mock.assert_called_once_with(["git", "push", "-u", "--", "origin", "main"], cwd=other_repo, timeout=60)
+
+            with (
+                mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
+                mock.patch.object(pqm, "_current_branch", return_value="main"),
+                mock.patch.object(pqm, "_run") as run_mock2,
+            ):
+                refused = pqm.git_push(repo="chess", force_with_lease=True)
+            self.assertIn("Refused: cannot force-push 'main'", refused)
+            run_mock2.assert_not_called()
+
+            with (
+                mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
+                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
+            ):
+                out_ok = pqm.shell("echo hello-chess", repo="chess")
+                self.assertIn("hello-chess", out_ok)
+                self.assertNotIn("<party_quest_repo_rules>", out_ok)
+
+                out_agy = pqm.shell("agy chat", repo="chess")
+                self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
+
+            with (
+                mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
+                mock.patch.object(pqm, "_current_branch", return_value="feat/endgame"),
+            ):
+                rev_out = pqm.review(action="context", repo="chess")
+            self.assertIn("does not configure .agents/ review scripts", rev_out)
+
+
 if __name__ == "__main__":
     unittest.main()
