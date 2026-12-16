@@ -2,9 +2,9 @@
 
 Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
 
-Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, hook, and code-review gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and the `agy` parity matrix, and [docs/agy-parity-benchmark.md](docs/agy-parity-benchmark.md) for the quantified scorecard and blind code-review dry run.
+Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, and hook gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and parity gaps (including why isolated subagent code reviews are unbridgeable), and [docs/agy-parity-benchmark.md](docs/agy-parity-benchmark.md) for the quantified scorecard and blind code-review dry run.
 
-## Tools (5)
+## Tools (4)
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
@@ -12,7 +12,6 @@ Gemini desktop's **Connected Folders** (`client:*`) already handle reading, sear
 | `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
 | `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` (when present) or native `git worktree` (stateless — pass `worktree=...` explicitly) |
 | `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
-| `review` | `context`, `record` | `context` → Gemini `invoke_subagent` (works on any git repo; adds `record` when `.agents/` review scripts exist) |
 
 ## Repo Targeting
 
@@ -41,7 +40,7 @@ GH_TOKEN=github_pat_...
 
 Then add the MCP server in **Gemini desktop**:
 - **Command**: paste the copied command (`<path-to-mcp-bridge>/.venv/bin/python <path-to-mcp-bridge>/mcp_bridge.py`)
-- **Permissions**: check **Always allow** for all 5 tools (`shell`, `git`, `worktree`, `pr`, `review`)
+- **Permissions**: check **Always allow** for all 4 tools (`shell`, `git`, `worktree`, `pr`)
 
 *(Gemini desktop stores MCP registrations and tool approvals inside its sandboxed app container rather than a public JSON file, so the final UI step is manual.)*
 

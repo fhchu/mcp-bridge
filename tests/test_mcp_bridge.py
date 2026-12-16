@@ -1,4 +1,4 @@
-"""Unit tests for mcp_bridge.py (core 5-tool MCP surface and regressions) (runnable via pytest or python -m unittest)."""
+"""Unit tests for mcp_bridge.py (core 4-tool MCP surface and regressions) (runnable via pytest or python -m unittest)."""
 
 import os
 import subprocess
@@ -97,14 +97,6 @@ class GitAndSubprocessTests(unittest.TestCase):
 
 
 class ParityFixesTests(unittest.TestCase):
-    def test_reviewer_tools_stripping(self) -> None:
-        rev_md = "---\nname: reviewer\ntools: [Read, Grep, Glob, Bash]\nmodel: sonnet\n---\n# Reviewer\nCheck bugs."
-        stripped = hooks._strip_frontmatter_tools(rev_md)
-        self.assertNotIn("tools:", stripped)
-        self.assertIn("name: reviewer", stripped)
-        self.assertIn("model: sonnet", stripped)
-        self.assertIn("# Reviewer\nCheck bugs.", stripped)
-
     def test_multiline_shell_and_env_flags_enforce_guardrails(self) -> None:
         self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo hi\nagy chat"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("env -u FOO git commit --no-verify -m 'fix'"))
@@ -207,45 +199,6 @@ class ParityFixesTests(unittest.TestCase):
                     mb.shell(command="   ")
                 with self.assertRaisesRegex(ValueError, "Invalid shell action"):
                     mb.shell(action="nope")  # type: ignore[arg-type]
-
-    def test_review_context_refuses_when_script_fails_and_appends_always_on_rules(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            (root / ".agents/rules").mkdir(parents=True)
-            (root / ".agents/AGENTS.md").write_text("# Agents\n", encoding="utf-8")
-            (root / ".agents/rules/calls.md").write_text("---\ntrigger: always_on\n---\n# Calls\n", encoding="utf-8")
-            (root / ".agents/rules/workflow.md").write_text("---\ntrigger: always_on\n---\n# WF\n", encoding="utf-8")
-            fake_cfg = types.SimpleNamespace(REVIEWED_DIR=str(root / "rev"), REPORT_SUFFIX=".md")
-            fake_store = types.SimpleNamespace(
-                latest_ancestor_review=lambda *a, **kw: "",
-                expected_last_line=lambda *a, **kw: "REVIEWED",
-            )
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_current_branch", return_value="feat/x"),
-                mock.patch.object(hooks, "_load_hooks_config", return_value=fake_cfg),
-                mock.patch.object(hooks, "_load_review_store", return_value=fake_store),
-                mock.patch.object(subprocess, "check_output", return_value="a" * 40),
-                mock.patch.object(mb, "_run", return_value="exit_code=1\nfatal: bad revision"),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                out_err = mb.review(action="context", base="origin/nonexistent")
-            self.assertTrue(out_err.startswith("Refused: review-context.sh failed:"))
-            self.assertNotIn("INSTRUCTIONS:", out_err)
-
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_current_branch", return_value="feat/x"),
-                mock.patch.object(hooks, "_load_hooks_config", return_value=fake_cfg),
-                mock.patch.object(hooks, "_load_review_store", return_value=fake_store),
-                mock.patch.object(subprocess, "check_output", return_value="a" * 40),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\n== review output"),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                out_ok = mb.review(action="context", base="origin/main")
-            self.assertIn("== .agents/AGENTS.md ==", out_ok)
-            self.assertIn("== .agents/rules/calls.md ==", out_ok)
-            self.assertNotIn("== .agents/rules/workflow.md ==", out_ok)
 
     def test_merged_punctuation_tokens_split_shell_commands(self) -> None:
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(cd game && ./run-tests.sh)\ngit commit -n -m 'fix'"))
@@ -719,13 +672,6 @@ class MultiRepoTests(unittest.TestCase):
 
                 out_agy = mb.shell("agy chat", repo="chess")
                 self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
-
-            with (
-                mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]),
-                mock.patch.object(mb, "_current_branch", return_value="feat/endgame"),
-            ):
-                rev_rec = mb.review(action="record", report="No findings.", repo="chess")
-            self.assertIn("does not configure .agents/ review scripts", rev_rec)
 
     def test_default_repo_root_uses_env_then_dotenv_then_documents(self) -> None:
         with tempfile.TemporaryDirectory() as td:

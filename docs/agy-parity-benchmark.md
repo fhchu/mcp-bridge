@@ -4,20 +4,21 @@
 
 ## Summary
 
-- **Plumbing parity:** **8/11 exact**, **3/11 partial** — dev tools, git hooks, PRs/stacks, worktrees, and the shared review store match `agy` with zero `agy` quota spent.
+- **Decision:** Based on this benchmark, `mcp-bridge` **dropped its `review` tool** and marks isolated tool-using subagent code reviews as an **unbridgeable platform gap** on Gemini desktop. Review directly in the main session (where file/search tools work) or run external review gates outside `mcp-bridge`.
+- **Plumbing parity (current 4-tool bridge):** **7/10 exact**, **2/10 partial**, **1/10 unbridgeable gap** — dev tools, git hooks, `PreToolUse` hooks, PRs/stacks, and worktrees match `agy` with zero `agy` quota spent.
 - **Blind code-review dry run (*n* = 3 commits, 4 verified real bugs):** **1/4 (25%) recall**, **0/3 (0%) false positives**, **3/3 (100%) gate-format compliance**.
-- **Key finding:** Missing full files on >40 KB diffs was **not** the cause of missed bugs. All 3 missed bugs were fully visible in the prompt; the real gap is single-pass subagent review depth (~23–30 s, no tool loop) vs. `agy`'s multi-turn agentic reviewer.
+- **Key finding:** Gemini's `invoke_subagent` has no MCP or filesystem tools, so every review bundle had to pass through the parent conversation **twice** (once in tool output, once copied into the subagent prompt — burning 40k–80k+ main-context tokens on larger diffs) while still missing 3 of 4 real bugs that were fully visible in the prompt.
 
-*Note: *n* = 3 is directional, not statistically powered. Expand to 15–20 commits across GDScript, Go, and shell/CI before treating recall percentages as stable.*
+*Note: *n* = 3 is directional, not statistically powered, but combined with the 2× parent-context cost it was enough to drop the subagent review tool.*
 
 ## Where the Gap Lives
 
-1. **Reviewer depth (`invoke_subagent` vs. `agy -p --agent reviewer`):**
-   - Gemini's reviewer subagent has no MCP or local filesystem tools and runs a single fast pass (~23–30 s) over an inlined prompt bundle.
-   - Even when full source was present, it missed subtle shell exit-code swallowing, regex boundary false positives, and detached-`HEAD` hook bypasses that `agy` caught.
-2. **Rules & skills auto-loading:**
+1. **Independent tool-using code reviewer — unbridgeable gap (`invoke_subagent` vs. `agy -p --agent reviewer`):**
+   - Gemini's subagent has no MCP or local filesystem tools and runs a single fast pass (~23–30 s) over an inlined prompt bundle, while `agy` runs in an isolated context window with real file/grep/shell tools.
+   - Inlining the diff into `invoke_subagent` bloats the main session's context window by 2× the bundle size while still missing subtle shell exit-code swallowing, regex boundary false positives, and detached-`HEAD` hook bypasses.
+2. **Rules & skills auto-loading — partial:**
    - No native Turn-1 auto-inject or `paths`-glob auto-trigger. Mitigated via `<repo_rules>` pointer on the first MCP call per turn and a Turn-1 cue in `worktree`'s docstring.
-3. **Turn-end `Stop` hooks:**
+3. **Turn-end `Stop` hooks — partial:**
    - MCP cannot block the end of an uncommitted turn or verify `client:view_file`. On the tested repo, this is partially mitigated at commit time via `hooks._check_ui_gallery_freshness()`.
 
 ## 1. Mechanism Scorecard (Reference Repo)
@@ -31,14 +32,15 @@
 | 5 | `pre-push` git hook + stale review pruning | **Exact** | Resolved dynamically + OpenSSL GraphQL prune when configured |
 | 6 | Worktrees | **Exact** | `worktree` wraps `.agents/bin/worktree.sh` (when present) or native `git worktree` |
 | 7 | GitHub PRs, draft toggles & stack links | **Exact** | `pr` over Python OpenSSL (no `gh` CLI) |
-| 8 | Shared review store & delta re-reviews | **Exact** | `review` writes via repo's `review_store.py` (0 `agy` quota) |
-| 9 | `.agents/` rules & skills loading | **Partial** | Pointer on first tool call; assistant reads via `client:view_file` |
-| 10 | Independent code reviewer | **Partial** | Single-pass `invoke_subagent`, no local tools; lower recall in dry run |
-| 11 | Turn-end `Stop` hooks | **Partial** | No MCP turn-end hook; commit-time artifact freshness check only |
+| 8 | `.agents/` rules & skills loading | **Partial** | Pointer on first tool call; assistant reads via `client:view_file` |
+| 9 | Turn-end `Stop` hooks | **Partial** | No MCP turn-end hook; commit-time artifact freshness check only |
+| 10 | Independent tool-using code reviewer | **Unbridgeable gap** | `review` tool dropped; subagents lack tools (2× main-context cost + 25% recall) |
 
 *Excluded: `log-turn.py` (`agy`-only session/model telemetry).*
 
-## 2. Blind Code-Review Dry Run (*n* = 3)
+## 2. Historical Blind Code-Review Dry Run (*n* = 3)
+
+Run before dropping the `review` tool, to quantify whether `invoke_subagent` was a viable replacement for `agy -p --agent reviewer`.
 
 ### Protocol
 
@@ -65,9 +67,7 @@ All 4 `agy` findings were verified as real issues that were subsequently fixed o
 - **Missed — Case B (`.githooks/pre-push:293`):** Skipping lines where `local_ref` doesn't start with `refs/heads/` lets detached-`HEAD` or SHA pushes bypass the reviewer gate. Full 300-line new file was in the diff. *(Fixed on `main`.)*
 - **Control — Case C (`touch_joystick.gd` + tests):** Clean agreement (`No findings.`, 0 false positives).
 
-## 3. Ways to Narrow the Review Gap
+## 3. Outcome: Why `review` Was Dropped
 
-- **Sharpen the reviewer prompt in `hooks.py`:** Add an explicit audit checklist (shell `set -e` / process-substitution error handling, regex false-positive boundaries, hook/input bypass paths) before allowing `No findings.`.
-- **Chunk large diffs (>40 KB):** Split multi-file refactors into smaller file-group reviews so each subagent inspects less code more deeply.
-- **Tier by risk:** Use Gemini `invoke_subagent` for routine feature/UI PRs (fast, 0 `agy` quota, 0% false positives), and add a second adversarial pass or manual check for high-risk hooks, CI, and security changes.
-- **Re-benchmark after changes:** Replay 15–20 historical records from `~/.local/state/party-quest/reviewed/` to measure recall lift directly.
+- **Double context penalty:** Without tool-using subagents, inlining diffs into `invoke_subagent` copies the full bundle twice into the main conversation, accelerating compaction on real PRs.
+- **Better alternative in Gemini desktop:** Reviewing directly in the main session avoids the duplicate copy and gives the reviewer full access to `client:view_file`, `client:grep_search`, and `shell`. When a repo enforces an external review gate (like `pre-push` checking a review store), run that reviewer outside `mcp-bridge`.

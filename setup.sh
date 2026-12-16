@@ -45,5 +45,5 @@ Setup complete! Next, connect mcp-bridge in Gemini desktop:
 
   Command$COPIED_NOTE:
     $LAUNCH_CMD
-  Permissions: Check "Always allow" for all 5 tools (shell, git, worktree, pr, review)
+  Permissions: Check "Always allow" for all 4 tools (shell, git, worktree, pr)
 EOF

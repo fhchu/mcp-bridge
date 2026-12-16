@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local stdio MCP server for git repos, GitHub PRs, and host tooling (5 capability-driven tools)."""
+"""Local stdio MCP server for git repos, GitHub PRs, and host tooling (4 capability-driven tools)."""
 
 import hashlib
 import os
@@ -649,30 +649,6 @@ def pr(
         raise ValueError(f"Invalid pr action: {action}")
 
     return _maybe_prepend_context(out, root=root) if root is not None else out
-
-
-@mcp.tool()
-def review(
-    action: Literal["context", "record"],
-    base: str = "origin/main",
-    previous_sha: str = "",
-    report: str = "",
-    repo: str = "",
-    worktree: str = "",
-) -> str:
-    """Gather context for ('context') or validate and record ('record') an independent subagent code review."""
-    active_root = _resolve_git_root(repo, worktree=worktree)
-    branch = _current_branch(active_root)
-    out = _hooks._run_review(
-        action,
-        active_root,
-        branch,
-        base=base,
-        previous_sha=previous_sha,
-        report=report,
-        run_fn=_run,
-    )
-    return _maybe_prepend_context(out, root=active_root)
 
 
 if __name__ == "__main__":

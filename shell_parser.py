@@ -191,10 +191,8 @@ def _shell_invokes_blocked_review(command: str) -> str | None:
         )
         if exe == "agy" or invokes_review_script:
             return (
-                "Blocked: Do not invoke .agents/bin/review.py or agy in shell. "
-                "Use the MCP review workflow instead: call review(action='context', base=...), "
-                "delegate to an independent invoke_subagent (role 'Code Reviewer') with the full "
-                "context inlined, and record its report via review(action='record', report=..., base=...)."
+                "Blocked: Do not invoke .agents/bin/review.py or agy in shell (to avoid spending agy quota). "
+                "Review changes directly in the main session, or ask the user to run the repo's review gate externally."
             )
     return None
 

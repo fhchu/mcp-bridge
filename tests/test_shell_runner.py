@@ -1,4 +1,4 @@
-"""Unit tests for shell_runner.py (shell execution, jobs, 5-tool surface, git auth) (runnable via pytest or python -m unittest)."""
+"""Unit tests for shell_runner.py (shell execution, jobs, 4-tool surface, git auth) (runnable via pytest or python -m unittest)."""
 
 import os
 import re
@@ -72,7 +72,7 @@ class ShellToolTests(unittest.TestCase):
         self.assertNotIn("\x1b[", out)
 
     def test_trimmed_tool_surface(self) -> None:
-        expected_active = {"worktree", "shell", "git", "pr", "review"}
+        expected_active = {"worktree", "shell", "git", "pr"}
         for removed in (
             "list_files",
             "search_code",
@@ -90,6 +90,7 @@ class ShellToolTests(unittest.TestCase):
             "create_pr",
             "update_pr",
             "stack_link",
+            "review",
         ):
             self.assertFalse(hasattr(mb, removed), f"{removed} should not be on mcp_bridge")
         for kept in expected_active:
@@ -103,7 +104,7 @@ class ShellToolTests(unittest.TestCase):
     def test_shell_blocks_review_py_and_agy(self) -> None:
         out_rev = mb.shell("python3 .agents/bin/review.py /tmp/wt feat origin/main")
         self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_rev)
-        self.assertIn("review(action='context'", out_rev)
+        self.assertIn("main session", out_rev)
 
         out_agy = mb.shell("FOO=1 agy chat --prompt hi")
         self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
