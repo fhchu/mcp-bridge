@@ -1,50 +1,22 @@
-"""Unit tests for hooks.py (git hooks, conditional rules, UI-shots, review hooks) (runnable via pytest or python -m unittest)."""
+"""Unit tests for hooks.py (git hooks, rules globbing, always-on context, review hooks) (runnable via pytest or python -m unittest)."""
 
-import base64
-import concurrent.futures
-import json
 import os
-import subprocess
 import tempfile
-import threading
-import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import github_api
-import hooks
 import party_quest_mcp as pqm
-import session
-import shell_runner
 
 
-class ConditionalRuleInjectionTests(unittest.TestCase):
+class RuleGlobAndPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name).resolve() / "repo"
-        (self.root / ".agents/rules").mkdir(parents=True)
-        (self.root / ".agents/rules/workflow.md").write_text(
-            "---\ntrigger: always_on\n---\n# Always On\n", encoding="utf-8"
-        )
-        (self.root / ".agents/rules/tests.md").write_text(
-            '---\ntrigger: model_decision\ndescription: "Test rules"\npaths:\n  - "game/tests/**"\n  - "**/*_test.go"\n---\n# Test Rules Body\n',
-            encoding="utf-8",
-        )
-        (self.root / ".agents/rules/ui.md").write_text(
-            '---\ntrigger: model_decision\ndescription: "UI rules"\npaths:\n  - "game/client/**"\n  - "**/*.tscn"\n---\n# UI Rules Body\n',
-            encoding="utf-8",
-        )
-        self.state = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
+        self.root.mkdir(parents=True)
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_log_turn_event"),
-            mock.patch.object(pqm, "_STATE", self.state),
-            mock.patch.dict(os.environ, {"MCP_IN_MEMORY_STATE": "1"}, clear=False),
         ]
         for p in self._patches:
             p.start()
@@ -65,26 +37,6 @@ class ConditionalRuleInjectionTests(unittest.TestCase):
         self.assertTrue(pqm._match_rule_glob("server_test.go", "**/*_test.go"))
         self.assertFalse(pqm._match_rule_glob("game/client/main.gd", "game/tests/**"))
         self.assertTrue(pqm._match_rule_glob("game/client/ui/hud.tscn", "**/*.tscn"))
-
-    def test_auto_injects_matching_rules_once_per_session(self) -> None:
-        test_file = self.root / "game/tests/foo_test.gd"
-        test_file.parent.mkdir(parents=True)
-        test_file.write_text("extends GdUnitTestSuite\n", encoding="utf-8")
-
-        first = pqm.read_file("game/tests/foo_test.gd")
-        self.assertIn("<party_quest_conditional_rules>", first)
-        self.assertIn("# Test Rules Body", first)
-        self.assertNotIn("# UI Rules Body", first)
-        self.assertNotIn("# Always On", first)
-
-        # Second read of a matching test file should not re-inject the same rule
-        second = pqm.read_file("game/tests/foo_test.gd")
-        self.assertNotIn("<party_quest_conditional_rules>", second)
-
-        # Writing a matching UI file injects ui.md
-        ui_out = pqm.write_file("game/client/hud.tscn", "[gd_scene]\n")
-        self.assertIn("<party_quest_conditional_rules>", ui_out)
-        self.assertIn("# UI Rules Body", ui_out)
 
     def test_sent_rules_persist_across_session_state_instances(self) -> None:
         tmp_state = Path(self._tmp.name).resolve() / "state_tmp"
@@ -108,6 +60,19 @@ class ConditionalRuleInjectionTests(unittest.TestCase):
             self.assertFalse(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-1"))
             # Updating the rule content hash causes re-injection
             self.assertTrue(s2.claim_conditional_rule(".agents/rules/tests.md", "rule-hash-2"))
+
+    def test_always_on_context_defaults_to_connected_folders_notes(self) -> None:
+        (self.root / ".agents/rules").mkdir(parents=True)
+        (self.root / ".agents/AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (self.root / ".agents/rules/ui.md").write_text(
+            '---\ntrigger: model_decision\ndescription: "UI rules"\n---\n# UI\n', encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, {"MCP_ENABLE_RETIRED_TOOLS": ""}, clear=False):
+            ctx = pqm._load_always_on_context(self.root)
+        self.assertIn("client:view_file", ctx)
+        self.assertIn("client:replace_file_content", ctx)
+        self.assertNotIn("STAGED_IMAGE", ctx)
+
 
 class GitHooksWorkflowTests(unittest.TestCase):
     def test_no_pkill_hook_enforced_in_shell(self) -> None:
@@ -220,16 +185,6 @@ class GitHooksWorkflowTests(unittest.TestCase):
         self.assertIsNone(pqm._shell_bypasses_git_hooks("git commit -m -n"))
         self.assertIsNone(pqm._shell_bypasses_git_hooks("git commit -m 'fix bug'"))
 
-    def test_edit_diagnostics_checks_shebang_on_extensionless_githooks(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            bad_py = githooks / "pre-push"
-            bad_py.write_text("#!/usr/bin/env python3\ndef broken(:\n", encoding="utf-8")
-            diag = pqm._run_edit_diagnostics(bad_py, root)
-            self.assertIn("py_compile failed", diag)
-
     def test_workflow_rewrite_mentions_githooks_and_before_pushing(self) -> None:
         wf = (
             "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or\n"
@@ -241,6 +196,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
         self.assertIn("`.githooks/`", rewritten)
         self.assertIn("before pushing.", rewritten)
         self.assertIn("review(action='context', base=...)", rewritten)
+
 
 if __name__ == "__main__":
     unittest.main()

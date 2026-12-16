@@ -1,23 +1,18 @@
-"""Repo hook runners (.githooks/, no-pkill.py, ui-shots-on-stop.py) and rules injection."""
+"""Repo hook runners (.githooks/, no-pkill.py) and always-on rules injection."""
 
 import datetime
-import hashlib
 import importlib.util
 import json
-import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Callable
 
 from github_api import _LAST_PR_CLOSES_QUERY, _github_graphql_request, _github_repo_slug
-from session import SessionState, _mcp_env, _scrub, _shell_env
+from session import _scrub, _shell_env
 from text_utils import (
-    _match_rule_glob,
     _parse_frontmatter,
-    _parse_rule_paths,
     _rewrite_workflow_for_mcp,
     _strip_ansi,
 )
@@ -274,161 +269,12 @@ def _run_pre_push_hook(
     return True, combined
 
 
-def _is_ui_turn_event(kind: str, value: str) -> bool:
-    norm = value.replace("\\", "/")
-    if kind == "edit":
-        return "/game/client/ui/" in norm
-    if kind == "read":
-        return norm.endswith("/game/build/ui_gallery/contact_sheet.png")
-    if kind == "shell":
-        return "ui-gallery.sh" in norm
-    return False
-
-
-def _log_turn_event(
-    kind: str,
-    value: str,
+def _load_always_on_context(
     target_root: Path,
-    state: SessionState,
     *,
-    load_hooks_config_fn: Callable[[Path], object] = _load_hooks_config,
-) -> None:
-    """Record UI-relevant tool events directly into config.TURNS_DIR for ui-shots-on-stop.py."""
-    if not _is_ui_turn_event(kind, value):
-        return
-    try:
-        cfg = load_hooks_config_fn(target_root)
-        key = "command" if kind == "shell" else "path"
-        entry = {"tool": kind, key: value}
-        with state.locked():
-            sid, is_new = state._get_turn_id_unlocked(root=target_root)
-            os.makedirs(cfg.TURNS_DIR, exist_ok=True)
-            log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
-            needs_header = is_new or not log_path.is_file() or log_path.stat().st_size == 0
-            with log_path.open("a", encoding="utf-8") as f:
-                if needs_header:
-                    header = {"start": time.time(), "prompt": f"mcp-turn-{sid}", "model": "gemini-mcp"}
-                    f.write(json.dumps(header) + "\n")
-                f.write(json.dumps(entry) + "\n")
-    except (OSError, RuntimeError):
-        pass
-
-
-def _ui_shots_latch_bypassed(
-    target_root: Path,
-    sid: str,
-    *,
-    load_hooks_config_fn: Callable[[Path], object] = _load_hooks_config,
-) -> bool:
-    """Return True if ui-shots-on-stop.py allowed stop via its retry latch without fresh screenshots."""
-    try:
-        cfg = load_hooks_config_fn(target_root)
-        log_path = Path(cfg.TURNS_DIR) / f"{sid}.jsonl"
-        if not log_path.is_file():
-            return False
-        entries: list[dict] = []
-        for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                obj = json.loads(raw_line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                entries.append(obj)
-        last_ui_edit = -1
-        for idx, entry in enumerate(entries):
-            if entry.get("tool") == "edit" and "/game/client/ui/" in str(entry.get("path", "")).replace("\\", "/"):
-                last_ui_edit = idx
-        if last_ui_edit < 0:
-            return False
-        if not any(entry.get("kept_going") for entry in entries):
-            return False
-        gallery_idx = -1
-        sheet_read_after_gallery = False
-        for idx in range(last_ui_edit + 1, len(entries)):
-            entry = entries[idx]
-            tool = entry.get("tool")
-            if tool == "shell" and "ui-gallery.sh" in str(entry.get("command", "")):
-                gallery_idx = idx
-            elif (
-                tool == "read"
-                and gallery_idx >= 0
-                and str(entry.get("path", "")).replace("\\", "/").endswith("/game/build/ui_gallery/contact_sheet.png")
-            ):
-                sheet_read_after_gallery = True
-        return not sheet_read_after_gallery
-    except (OSError, RuntimeError):
-        return False
-
-
-def _run_ui_shots_hook(
-    target_root: Path,
-    state: SessionState,
-    mcp_dir: Path,
-    *,
-    load_hooks_config_fn: Callable[[Path], object] = _load_hooks_config,
-) -> tuple[bool, str]:
-    """Run .agents/hooks/ui-shots-on-stop.py 1:1 with Antigravity's JSON contract."""
-    hook = target_root / ".agents/hooks/ui-shots-on-stop.py"
-    if not hook.is_file():
-        return True, ""
-    sid = state.peek_turn_id(root=target_root)
-    if not sid:
-        return True, ""
-    env, secrets = _mcp_env(mcp_dir)
-    payload = {"conversationId": sid, "workspacePaths": [str(target_root)]}
-    ok, msg = _run_json_hook(
-        hook, payload, target_root, env=env, secrets=secrets, timeout=30, block_decision="continue"
-    )
-    if not ok:
-        return False, msg
-    if _ui_shots_latch_bypassed(target_root, sid, load_hooks_config_fn=load_hooks_config_fn):
-        return (
-            True,
-            "WARNING: UI screenshot gate (ui-shots-on-stop.py) was bypassed via its retry latch "
-            "without fresh ui-gallery.sh / contact_sheet.png review after editing game/client/ui/. "
-            "Tell the owner explicitly that the UI screenshot gate was bypassed.",
-        )
-    return True, ""
-
-
-def _load_matching_conditional_rules(touched_path: Path, root: Path, state: SessionState) -> str:
-    """Return newly matched conditional rules for touched_path (injected once per session)."""
-    if not touched_path.is_relative_to(root):
-        return ""
-    rel_posix = touched_path.relative_to(root).as_posix()
-    rules_dir = root / ".agents/rules"
-    if not rules_dir.is_dir():
-        return ""
-    matched_sections: list[str] = []
-    for rule_file in sorted(rules_dir.glob("*.md")):
-        try:
-            text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            continue
-        meta = _parse_frontmatter(text)
-        if meta.get("trigger") == "always_on":
-            continue
-        patterns = _parse_rule_paths(text)
-        if not patterns or not any(_match_rule_glob(rel_posix, pat) for pat in patterns):
-            continue
-        rel_rule = rule_file.relative_to(root).as_posix()
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if not state.claim_conditional_rule(rel_rule, digest):
-            continue
-        matched_sections.append(f"## {rel_rule}\n{text}")
-    if not matched_sections:
-        return ""
-    return (
-        "<party_quest_conditional_rules>\n"
-        + "\n\n".join(matched_sections)
-        + "\n</party_quest_conditional_rules>\n\n"
-    )
-
-
-def _load_always_on_context(target_root: Path, staged_images_dir: Path) -> str:
+    retired_tools_enabled: bool = False,
+    staged_images_dir: Path | None = None,
+) -> str:
     sections: list[str] = []
     agents_md = target_root / ".agents/AGENTS.md"
     if agents_md.is_file():
@@ -474,29 +320,59 @@ def _load_always_on_context(target_root: Path, staged_images_dir: Path) -> str:
         return ""
 
     if other_rules:
-        sections.append(
-            "## Conditional rules (auto-injected when reading/editing matching files; also readable via read_file)\n"
-            + "\n".join(other_rules)
-        )
+        if retired_tools_enabled:
+            cond_heading = "## Conditional rules (auto-injected when reading/editing matching files; also readable via read_file)\n"
+        else:
+            cond_heading = "## Conditional rules (read via client:view_file when touching matching files)\n"
+        sections.append(cond_heading + "\n".join(other_rules))
 
     if skill_entries:
-        sections.append(
-            "## Repo skills (read via read_file when relevant)\n"
-            + "\n".join(skill_entries)
+        skill_tool = "read_file" if retired_tools_enabled else "client:view_file"
+        sections.append(f"## Repo skills (read via {skill_tool} when relevant)\n" + "\n".join(skill_entries))
+
+    if retired_tools_enabled:
+        ui_note = (
+            "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
+            "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
+            "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
+            f"`STAGED_IMAGE` under `{staged_images_dir}` (configurable via `MCP_IMAGE_STAGE_DIR` to point "
+            "directly inside a connected folder so `client:view_file` can open it without a copy step; "
+            "otherwise copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it "
+            "with `client:view_file`, and still link the contact sheet for the owner)."
+        )
+        shell_note = (
+            "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
+            "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
+            "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
+            "sandbox without outbound internet or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, "
+            "`.githooks/pre-commit`, `.githooks/pre-push`) plus the UI-shots gate on commits; use `git_fetch`, "
+            "`git_push` (supports `force_with_lease=True` on feature branches), "
+            "`create_pr`, `update_pr`, `view_prs`, and `stack_link` for remote git and GitHub operations.\n"
+        )
+    else:
+        ui_note = (
+            "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')`, inspect "
+            "`game/build/ui_gallery/contact_sheet.png` directly with `client:view_file`, and link the "
+            "contact sheet for the owner."
+        )
+        shell_note = (
+            "- Use connected-folder tools (`client:view_file`, `client:grep_search`, `client:find_by_name`, "
+            "`client:replace_file_content`, `client:write_to_file`) to browse, search, and edit files.\n"
+            "- Use `shell` (and `shell_job` if a command backgrounds) for running tests "
+            "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
+            "`./ui-gallery.sh`, and host-tool commands. `shell` runs in a sandbox without outbound internet "
+            "or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, `.githooks/pre-commit`, `.githooks/pre-push`); "
+            "use `worktree`, `git_commit`, `git_fetch`, `git_push` (supports `force_with_lease=True` on feature "
+            "branches), `create_pr`, `update_pr`, `view_prs`, and `stack_link` for worktrees, commits, remotes, "
+            "and GitHub operations.\n"
         )
 
     sections.append(
         "## MCP notes\n"
         "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
         "(never wrapped in backticks).\n"
-        "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
-        "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
-        "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
-        "sandbox without outbound internet or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, "
-        "`.githooks/pre-commit`, `.githooks/pre-push`) plus the UI-shots gate on commits; use `git_fetch`, "
-        "`git_push` (supports `force_with_lease=True` on feature branches), "
-        "`create_pr`, `update_pr`, `view_prs`, and `stack_link` for remote git and GitHub operations.\n"
-        "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
+        + shell_note
+        + "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
         "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`) or calling `create_pr`, call "
         "`review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
@@ -505,13 +381,7 @@ def _load_always_on_context(target_root: Path, staged_images_dir: Path) -> str:
         "- When editing `mcp-bridge` itself, always run `.venv/bin/python -m unittest discover -s tests`, "
         "commit (`git_commit(repo='mcp-bridge', ...)` or `shell('git add ... && git commit -m ...', repo='mcp-bridge')` "
         "if `git_commit` is blocked by client policy), and push (`git_push(repo='mcp-bridge')`).\n"
-        "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
-        "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
-        "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
-        f"`STAGED_IMAGE` under `{staged_images_dir}` (configurable via `MCP_IMAGE_STAGE_DIR` to point "
-        "directly inside a connected folder so `client:view_file` can open it without a copy step; "
-        "otherwise copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it "
-        "with `client:view_file`, and still link the contact sheet for the owner)."
+        + ui_note
     )
 
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"

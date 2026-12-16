@@ -16,16 +16,8 @@ from typing import Callable
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
 STATE_DIR_PREFIX = "party_quest_mcp_"
-STAGED_IMAGE_TTL_SECONDS = 24 * 60 * 60
 PPID_STALE_TTL_SECONDS = 24 * 60 * 60
 NAMED_STALE_TTL_SECONDS = 7 * 24 * 60 * 60
-
-
-def _resolve_staged_images_dir() -> Path:
-    override = os.environ.get("MCP_IMAGE_STAGE_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    return Path(tempfile.gettempdir()) / "party_quest_mcp_images"
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o644, dir_mode: int = 0o755) -> None:
@@ -372,32 +364,6 @@ def _cleanup_stale_state_dirs(
                     removed += 1
             elif age >= named_ttl_seconds:
                 shutil.rmtree(entry, ignore_errors=True)
-                removed += 1
-        except OSError:
-            continue
-    return removed
-
-
-def _cleanup_stale_staged_images(
-    images_dir: Path,
-    *,
-    ttl_seconds: float = STAGED_IMAGE_TTL_SECONDS,
-) -> int:
-    """Remove stale staged image files from images_dir."""
-    if not images_dir.is_dir():
-        return 0
-    now = time.time()
-    removed = 0
-    try:
-        entries = list(images_dir.iterdir())
-    except OSError:
-        return 0
-    for entry in entries:
-        try:
-            if not entry.is_file() or entry.is_symlink():
-                continue
-            if (now - entry.stat().st_mtime) >= ttl_seconds:
-                entry.unlink(missing_ok=True)
                 removed += 1
         except OSError:
             continue

@@ -1,23 +1,14 @@
 """Unit tests for session.py (session state, env scrubbing, worktree isolation) (runnable via pytest or python -m unittest)."""
 
-import base64
 import concurrent.futures
-import json
 import os
-import subprocess
 import tempfile
-import threading
-import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import github_api
-import hooks
 import party_quest_mcp as pqm
 import session
-import shell_runner
 
 
 class RefAndScrubTests(unittest.TestCase):
@@ -48,6 +39,7 @@ class RefAndScrubTests(unittest.TestCase):
             scrubbed = pqm._scrub("fatal: auth failed for ghp_inherited_secret", secrets)
             self.assertEqual(scrubbed, "fatal: auth failed for [REDACTED]")
 
+
 class SessionStateAndWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -56,9 +48,8 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         self.worktrees = self.root / ".claude/worktrees"
         self.wt_a = self.worktrees / "feat-a"
         self.wt_b = self.worktrees / "feat-b"
-        self.turns_dir = self.base / "turns"
         self.tmp_state_base = self.base / "tmp"
-        for d in (self.root, self.wt_a, self.wt_b, self.turns_dir, self.tmp_state_base):
+        for d in (self.root, self.wt_a, self.wt_b, self.tmp_state_base):
             d.mkdir(parents=True)
         self.state = pqm.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
         self._patches = [
@@ -79,31 +70,6 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         for p in reversed(self._patches):
             p.stop()
         self._tmp.cleanup()
-
-    def test_parallel_log_turn_event_uses_single_turn_id_and_loses_no_events(self) -> None:
-        fake_cfg = types.SimpleNamespace(TURNS_DIR=str(self.turns_dir))
-        n = 16
-        with mock.patch.object(pqm, "_load_hooks_config", return_value=fake_cfg):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                futs = [
-                    pool.submit(
-                        pqm._log_turn_event,
-                        "edit",
-                        str(self.root / f"game/client/ui/panel_{i}.gd"),
-                    )
-                    for i in range(n)
-                ]
-                for f in futs:
-                    f.result()
-
-        jsonl_files = list(self.turns_dir.glob("*.jsonl"))
-        self.assertEqual(len(jsonl_files), 1, f"Expected 1 turn log, got {jsonl_files}")
-        lines = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
-        # 1 header line + n event lines
-        self.assertEqual(len(lines), n + 1)
-        self.assertIn("start", lines[0])
-        logged_paths = {entry["path"] for entry in lines[1:]}
-        self.assertEqual(len(logged_paths), n)
 
     def test_atomic_active_worktree_writes_never_expose_partial_reads(self) -> None:
         pqm._set_active_repo_root(self.wt_a)
@@ -129,26 +95,28 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         leftover_tmps = list(self.state.state_dir().glob("*.tmp"))
         self.assertEqual(leftover_tmps, [])
 
-    def test_worktree_override_isolates_file_ops_and_turn_ids(self) -> None:
+    def test_worktree_override_isolates_shell_and_turn_ids(self) -> None:
         (self.root / "f.txt").write_text("main-content\n", encoding="utf-8")
         (self.wt_a / "f.txt").write_text("wt-a-content\n", encoding="utf-8")
         (self.wt_b / "f.txt").write_text("wt-b-content\n", encoding="utf-8")
         pqm._set_active_repo_root(self.wt_a)
 
-        with mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s):
-            # Explicit worktree override reads wt_b without changing active_root (wt_a)
-            out_b = pqm.read_file("f.txt", worktree="feat-b")
+        with (
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+        ):
+            # Explicit worktree override targets wt_b without changing active_root (wt_a)
+            out_b = pqm.shell("cat f.txt", worktree="feat-b")
             self.assertIn("wt-b-content", out_b)
             self.assertEqual(pqm._active_repo_root(), self.wt_a)
 
-            # Explicit 'main' override reads REPO_ROOT
-            out_main = pqm.read_file("f.txt", worktree="main")
+            # Explicit 'main' override targets REPO_ROOT
+            out_main = pqm.shell("cat f.txt", worktree="main")
             self.assertIn("main-content", out_main)
 
             # Explicit absolute worktree path works
-            pqm.write_file("new.txt", "hello", worktree=str(self.wt_b))
-            self.assertEqual((self.wt_b / "new.txt").read_text(encoding="utf-8"), "hello")
-            self.assertFalse((self.wt_a / "new.txt").exists())
+            out_abs = pqm.shell("cat f.txt", worktree=str(self.wt_b))
+            self.assertIn("wt-b-content", out_abs)
 
         # Invalid / missing worktree or worktree with repo='mcp-bridge' raises ValueError
         with self.assertRaises(ValueError):
@@ -206,6 +174,7 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         self.assertTrue(dead_recent.exists())
         self.assertTrue(alive_old.exists())
         self.assertTrue(named_recent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

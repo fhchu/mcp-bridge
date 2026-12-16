@@ -18,7 +18,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["party_quest_mcp", "session", "github_api", "hooks", "shell_runner", "shell_parser", "text_utils"]
+py-modules = ["party_quest_mcp", "session", "github_api", "hooks", "shell_runner", "shell_parser", "text_utils", "retired"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

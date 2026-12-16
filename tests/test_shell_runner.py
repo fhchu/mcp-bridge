@@ -1,23 +1,14 @@
 """Unit tests for shell_runner.py (sandboxed shell execution, jobs, parser) (runnable via pytest or python -m unittest)."""
 
-import base64
-import concurrent.futures
-import json
 import os
 import shlex
 import subprocess
 import tempfile
-import threading
-import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import github_api
-import hooks
 import party_quest_mcp as pqm
-import session
 import shell_runner
 
 
@@ -35,7 +26,6 @@ class ShellToolTests(unittest.TestCase):
             mock.patch.object(pqm, "_run_no_pkill_hook", return_value=(True, "")),
             mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(True, "")),
             mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_log_turn_event"),
             mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
         ]
         for p in self._patches:
@@ -63,15 +53,10 @@ class ShellToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cwd escapes repo root"):
             pqm.shell("pwd", cwd="..")
 
-    def test_shell_enforces_pre_commit_hook_and_logs_ui_gallery(self) -> None:
+    def test_shell_enforces_pre_commit_hook(self) -> None:
         with mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(False, "Denied by hook")):
             out = pqm.shell("git commit -m test")
         self.assertEqual(out, "Denied by hook")
-
-        with mock.patch.object(pqm, "_log_turn_event") as log_mock:
-            out = pqm.shell("true # ui-gallery.sh")
-        self.assertIn("exit_code=0", out)
-        log_mock.assert_called_once_with("shell", "true # ui-gallery.sh", root=self.root)
 
     def test_shell_background_poll_and_kill(self) -> None:
         started = pqm.shell("sleep 0.2 && echo done_bg", background=True)
@@ -114,7 +99,6 @@ class ShellToolTests(unittest.TestCase):
             self.skipTest(f"Nested sandbox-exec not permitted in host sandbox: {probe.stderr.strip()}")
 
         profile = pqm._build_sandbox_profile(self.root, "party-quest")
-        # Writing inside active repo root succeeds
         ok_proc = subprocess.run(
             ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {shlex.quote(str(self.root / 'ok.txt'))}"],
             capture_output=True,
@@ -124,7 +108,6 @@ class ShellToolTests(unittest.TestCase):
         self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
         self.assertEqual((self.root / "ok.txt").read_text(encoding="utf-8").strip(), "hi")
 
-        # Writing outside active repo root / tmp / caches fails
         outside = Path.home() / ".mcp_bridge_sandbox_should_not_exist"
         bad_write = subprocess.run(
             ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"touch {shlex.quote(str(outside))}"],
@@ -135,7 +118,6 @@ class ShellToolTests(unittest.TestCase):
         self.assertNotEqual(bad_write.returncode, 0)
         self.assertFalse(outside.exists())
 
-        # Reading mcp-bridge/.env (if present) is denied
         env_file = pqm.MCP_DIR / ".env"
         if env_file.is_file():
             bad_read = subprocess.run(
@@ -153,11 +135,26 @@ class ShellToolTests(unittest.TestCase):
         self.assertNotIn("\x1b[", out)
 
     def test_trimmed_tool_surface(self) -> None:
-        for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests"):
-            self.assertFalse(hasattr(pqm, removed), f"{removed} should be trimmed")
-        for kept in ("worktree", "read_file", "write_file", "edit_file", "shell", "shell_job",
-                     "git_commit", "git_push", "create_pr", "update_pr", "view_prs", "stack_link", "review"):
+        expected_active = {
+            "worktree",
+            "shell",
+            "shell_job",
+            "git_commit",
+            "git_fetch",
+            "git_push",
+            "create_pr",
+            "update_pr",
+            "view_prs",
+            "stack_link",
+            "review",
+        }
+        for removed in ("list_files", "search_code", "git_status", "git_diff", "run_tests",
+                        "read_file", "write_file", "edit_file"):
+            self.assertFalse(hasattr(pqm, removed), f"{removed} should not be on party_quest_mcp")
+        for kept in expected_active:
             self.assertTrue(hasattr(pqm, kept), f"{kept} should exist")
+        registered = {t.name for t in pqm.mcp._tool_manager.list_tools()}
+        self.assertEqual(registered, expected_active)
 
     def test_shell_blocks_review_py_and_agy(self) -> None:
         out_rev = pqm.shell("python3 .agents/bin/review.py /tmp/wt feat origin/main")
@@ -167,7 +164,7 @@ class ShellToolTests(unittest.TestCase):
         out_agy = pqm.shell("FOO=1 agy chat --prompt hi")
         self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
 
-    def test_shell_runs_ui_shots_hook_on_commit_and_pr_create_and_resets_turn_id(self) -> None:
+    def test_shell_invokes_ui_shots_hook_on_commit_and_pr_create(self) -> None:
         with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked by UI shots")) as ui_mock:
             out = pqm.shell("git commit -m 'msg'")
         self.assertEqual(out, "Blocked by UI shots")
@@ -178,28 +175,11 @@ class ShellToolTests(unittest.TestCase):
         self.assertEqual(out_pr, "Blocked PR by UI shots")
         ui_mock.assert_called_once()
 
-        # When UI shots passes with a latch bypass warning, surface it and reset turn_id on exit 0
-        with (
-            mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(True, "WARNING: UI latch bypassed")),
-            mock.patch.object(pqm, "_reset_turn_id") as reset_mock,
-        ):
-            # Use a fake `git` in PATH that succeeds for `git commit`
-            fake_bin = self.root / "fake_bin"
-            fake_bin.mkdir()
-            fake_git = fake_bin / "git"
-            fake_git.write_text("#!/bin/sh\necho committed\nexit 0\n", encoding="utf-8")
-            fake_git.chmod(0o755)
-            out_ok = pqm.shell(f"PATH={shlex.quote(str(fake_bin))}:$PATH git commit -m ok")
-        self.assertIn("WARNING: UI latch bypassed", out_ok)
-        self.assertIn("exit_code=0", out_ok)
-        reset_mock.assert_called_once_with(root=self.root)
 
 class SandboxErgonomicsTests(unittest.TestCase):
     def test_git_push_force_with_lease_and_protections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Feature branch on party-quest with force_with_lease=True passes --force-with-lease
-            # and still runs the open-PR review gate.
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
@@ -216,7 +196,6 @@ class SandboxErgonomicsTests(unittest.TestCase):
                 timeout=60,
             )
 
-            # mcp-bridge refuses force_with_lease on main, allows on feature branch.
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_current_branch", return_value="main"),
@@ -261,15 +240,6 @@ class SandboxErgonomicsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pqm.git_fetch(ref="--upload-pack=evil")
 
-    def test_resolve_staged_images_dir_respects_env(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": tmp}):
-                self.assertEqual(pqm._resolve_staged_images_dir(), Path(tmp).resolve())
-            with mock.patch.dict(os.environ, {"MCP_IMAGE_STAGE_DIR": ""}):
-                self.assertEqual(
-                    pqm._resolve_staged_images_dir(),
-                    Path(tempfile.gettempdir()) / "party_quest_mcp_images",
-                )
 
 if __name__ == "__main__":
     unittest.main()

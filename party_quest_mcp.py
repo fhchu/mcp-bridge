@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Guardrailed local stdio MCP server for party-quest."""
 
-import base64
 import concurrent.futures
 import hashlib
 import importlib.util
@@ -16,10 +15,10 @@ from pathlib import Path
 from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
-from mcp_types import ImageContent, TextContent
 
 import github_api as _gh
 import hooks as _hooks
+import retired as _retired
 import session as _session
 import shell_runner as _runner
 from github_api import (
@@ -31,7 +30,6 @@ from github_api import (
 )
 from hooks import (
     _append_mcp_review_hint,
-    _is_ui_turn_event,
     _load_hooks_config,
     _load_review_store,
     _resolve_branch_tip,
@@ -40,13 +38,11 @@ from session import (
     NAMED_STALE_TTL_SECONDS,
     PPID_STALE_TTL_SECONDS,
     SECRET_ENV_KEYS,
-    STAGED_IMAGE_TTL_SECONDS,
     STATE_DIR_PREFIX,
     SessionState,
     _atomic_write_bytes,
     _atomic_write_text,
     _pid_is_dead,
-    _resolve_staged_images_dir,
     _scrub,
 )
 from shell_parser import (
@@ -67,12 +63,10 @@ from shell_runner import (
     _SHELL_JOBS_LOCK,
     _ShellJob,
     _cleanup_shell_jobs,
-    _dirty_ui_files,
     _format_shell_result,
     _prune_shell_jobs,
     _resolve_shell_cwd,
     _sandbox_enabled,
-    _snapshot_ui_files,
 )
 from text_utils import (
     _ANSI_RE,
@@ -93,26 +87,10 @@ from text_utils import (
 REPO_ROOT = Path(os.environ.get("REPO_ROOT", Path.home() / "Documents/party-quest")).resolve()
 MCP_DIR = Path(__file__).resolve().parent
 WORKTREES_DIR = (REPO_ROOT / ".claude/worktrees").resolve()
-EXTRA_ROOTS = [
-    MCP_DIR,
-    *(Path(p).expanduser().resolve() for p in os.environ.get("EXTRA_ROOTS", "").split(":") if p.strip()),
-]
 
 BLOCKED_PREFIXES = (".git",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
-IMAGE_MIME_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-BINARY_IMAGE_SUFFIXES = set(IMAGE_MIME_TYPES)
-MAX_READ_BYTES = 2_000_000
-MAX_READ_OUTPUT_CHARS = 100_000
-MAX_IMAGE_BYTES = 10_000_000
-STAGED_IMAGES_DIR = _resolve_staged_images_dir()
 
 _STATE = SessionState(lambda: REPO_ROOT, lambda: WORKTREES_DIR)
 
@@ -155,22 +133,14 @@ def _cleanup_stale_state_dirs(
     )
 
 
-def _cleanup_stale_staged_images(
-    images_dir: Path | None = None,
-    *,
-    ttl_seconds: float = STAGED_IMAGE_TTL_SECONDS,
-) -> int:
-    target_dir = images_dir if images_dir is not None else STAGED_IMAGES_DIR
-    return _session._cleanup_stale_staged_images(target_dir, ttl_seconds=ttl_seconds)
-
-
-def _load_matching_conditional_rules(touched_path: Path, root: Path) -> str:
-    return _hooks._load_matching_conditional_rules(touched_path, root, _STATE)
-
-
 def _load_always_on_context(root: Path | None = None) -> str:
     target_root = root if root is not None else _active_repo_root()
-    return _hooks._load_always_on_context(target_root, STAGED_IMAGES_DIR)
+    retired_on = _retired.is_enabled()
+    return _hooks._load_always_on_context(
+        target_root,
+        retired_tools_enabled=retired_on,
+        staged_images_dir=_retired.STAGED_IMAGES_DIR if retired_on else None,
+    )
 
 
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
@@ -184,17 +154,10 @@ def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
     return ctx + result
 
 
-def _prepend_context_for(
-    result: str, root: Path, worktree: str, *, touched_path: Path | None = None
-) -> str:
-    out = result
-    if touched_path is not None:
-        cond = _load_matching_conditional_rules(touched_path, root)
-        if cond:
-            out = cond + out
+def _prepend_context_for(result: str, root: Path, worktree: str) -> str:
     if worktree.strip() or root != _active_repo_root():
-        return _maybe_prepend_context(out, root=root)
-    return _maybe_prepend_context(out)
+        return _maybe_prepend_context(result, root=root)
+    return _maybe_prepend_context(result)
 
 
 def _check_blocked_path(rel: Path, suffix: str) -> str | None:
@@ -225,24 +188,6 @@ def _owning_party_quest_root(p: Path) -> Path | None:
     if p.is_relative_to(REPO_ROOT):
         return REPO_ROOT
     return None
-
-
-def _safe_path(rel_path: str, for_write: bool = False, root: Path | None = None) -> Path:
-    active_root = root if root is not None else _active_repo_root()
-    allowed_roots = list(dict.fromkeys([active_root, REPO_ROOT, *EXTRA_ROOTS]))
-    raw = Path(rel_path).expanduser()
-    p = (raw if raw.is_absolute() else active_root / raw).resolve()
-    matched_root = next((r for r in allowed_roots if p.is_relative_to(r)), None)
-    if matched_root is None:
-        raise ValueError("Path escapes ALLOWED_ROOTS")
-    owning_pq = _owning_party_quest_root(p)
-    rel = p.relative_to(owning_pq) if owning_pq is not None else p.relative_to(matched_root)
-    reason = _check_blocked_path(rel, p.suffix)
-    if reason:
-        raise ValueError(reason)
-    if for_write and (p in allowed_roots or (owning_pq is not None and p == owning_pq)):
-        raise ValueError("Cannot overwrite a root directory")
-    return p
 
 
 def _github_api_request(
@@ -357,14 +302,11 @@ def _run_pre_push_hook(branch: str, root: Path | None = None, tip: str = "") -> 
     )
 
 
-def _log_turn_event(kind: str, value: str, root: Path | None = None) -> None:
-    target_root = root if root is not None else _active_repo_root()
-    _hooks._log_turn_event(kind, value, target_root, _STATE, load_hooks_config_fn=_load_hooks_config)
-
-
 def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
+    if not _retired.is_enabled():
+        return True, ""
     target_root = root if root is not None else _active_repo_root()
-    return _hooks._run_ui_shots_hook(
+    return _retired._run_ui_shots_hook(
         target_root, _STATE, MCP_DIR, load_hooks_config_fn=_load_hooks_config
     )
 
@@ -424,102 +366,6 @@ def _resolve_git_root(repo: Literal["party-quest", "mcp-bridge"], worktree: str 
     raise ValueError(f"Invalid repo: {repo} (expected 'party-quest' or 'mcp-bridge')")
 
 
-def _run_edit_diagnostics(path: Path, root: Path) -> str:
-    """Run fast, non-blocking single-file static checks after write_file/edit_file."""
-    suffix = path.suffix.lower()
-    if not suffix:
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as f:
-                first_line = f.readline(200)
-        except OSError:
-            first_line = ""
-        if first_line.startswith("#!"):
-            if "python" in first_line:
-                suffix = ".py"
-            elif re.search(r"\b(?:ba|da|k|z)?sh\b", first_line):
-                suffix = ".sh"
-    env, secrets = _shell_env()
-
-    checks: list[tuple[str, list[str], Path, int, bool]] = []
-    tmp_pycache: tempfile.TemporaryDirectory[str] | None = None
-
-    if suffix == ".py":
-        tmp_pycache = tempfile.TemporaryDirectory(prefix="mcp_pyc_")
-        env["PYTHONPYCACHEPREFIX"] = tmp_pycache.name
-        checks.append(("py_compile", [sys.executable, "-m", "py_compile", str(path)], root, 10, False))
-    elif suffix == ".gd":
-        game_dir = root / "game"
-        if path.is_relative_to(game_dir):
-            rel = path.relative_to(game_dir).as_posix()
-            if shutil.which("gdstyle", path=env.get("PATH")):
-                checks.append(
-                    ("gdstyle", ["gdstyle", "check", "--no-color", "--max-warnings", "0", rel], game_dir, 10, False)
-                )
-            if shutil.which("godot", path=env.get("PATH")):
-                checks.append(
-                    (
-                        "godot --check-only",
-                        ["godot", "--headless", "--path", ".", "--check-only", "--script", f"res://{rel}"],
-                        game_dir,
-                        12,
-                        True,
-                    )
-                )
-    elif suffix == ".go":
-        if shutil.which("go", path=env.get("PATH")):
-            for sub in ("relay", "backend"):
-                sub_dir = root / sub
-                if path.is_relative_to(sub_dir):
-                    rel_parent = path.parent.relative_to(sub_dir).as_posix()
-                    pkg = "." if rel_parent in ("", ".") else f"./{rel_parent}"
-                    checks.append((f"go vet ({sub})", ["go", "vet", pkg], sub_dir, 15, False))
-                    break
-    elif suffix == ".sh":
-        if shutil.which("shellcheck", path=env.get("PATH")):
-            checks.append(("shellcheck", ["shellcheck", "-x", str(path)], root, 10, False))
-
-    if not checks:
-        if tmp_pycache is not None:
-            tmp_pycache.cleanup()
-        return ""
-
-    blocks: list[str] = []
-    try:
-        for tool_name, cmd, cwd, timeout, check_godot_errors in checks:
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    shell=False,
-                )
-            except subprocess.TimeoutExpired:
-                blocks.append(f"[diagnostics: {tool_name} timed out after {timeout}s]")
-                continue
-            except OSError:
-                continue
-
-            combined = _scrub(
-                _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
-                secrets,
-            )
-            has_godot_err = check_godot_errors and (
-                "SCRIPT ERROR:" in combined or "ERROR: Failed to load script" in combined
-            )
-            if proc.returncode == 0 and not has_godot_err:
-                continue
-            out = _truncate_text(combined, 4_000)
-            blocks.append(f"[diagnostics: {tool_name} failed (exit {proc.returncode})]\n{out}")
-    finally:
-        if tmp_pycache is not None:
-            tmp_pycache.cleanup()
-
-    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
-
-
 def _check_staging_secrets(root: Path, rels: list[str] | None = None) -> None:
     """Fail closed if git status shows any non-deleted blocked/secret file in the staging scope."""
     cmd = ["git", "status", "--porcelain", "-uall", "-z"]
@@ -562,22 +408,23 @@ def _stage_paths(
     if not paths:
         _check_staging_secrets(root)
         return _run(["git", "add", "-A"], cwd=root)
+    base_dir = MCP_DIR if repo == "mcp-bridge" else root
     rels: list[str] = []
     for raw_path in paths:
-        if repo == "mcp-bridge":
-            target = (MCP_DIR / raw_path).resolve()
-            if not target.is_relative_to(MCP_DIR):
-                raise ValueError(f"Path escapes MCP_DIR: {raw_path}")
-            rel_path = target.relative_to(MCP_DIR)
-            reason = _check_blocked_path(rel_path, target.suffix)
-            if reason:
-                raise ValueError(f"{reason}: {raw_path}")
-            rels.append(rel_path.as_posix())
-        else:
-            target = _safe_path(raw_path, for_write=True, root=root)
-            if not target.is_relative_to(root):
+        raw = Path(raw_path).expanduser()
+        target = (raw if raw.is_absolute() else base_dir / raw).resolve()
+        if not target.is_relative_to(base_dir):
+            label = "MCP_DIR" if repo == "mcp-bridge" else "active repo root"
+            raise ValueError(f"Path escapes {label}: {raw_path}")
+        if repo == "party-quest":
+            owning_pq = _owning_party_quest_root(target)
+            if owning_pq is not None and owning_pq != root:
                 raise ValueError(f"Path is outside active repo root: {raw_path}")
-            rels.append(target.relative_to(root).as_posix())
+        rel_path = target.relative_to(base_dir)
+        reason = _check_blocked_path(rel_path, target.suffix)
+        if reason:
+            raise ValueError(f"{reason}: {raw_path}")
+        rels.append(rel_path.as_posix())
     _check_staging_secrets(root, rels)
     return _run(["git", "add", "--", *rels], cwd=root)
 
@@ -595,6 +442,7 @@ def _py_compile_mcp_bridge() -> tuple[bool, str]:
                 [sys.executable, "-m", "py_compile", *py_files],
                 cwd=MCP_DIR,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 shell=False,
@@ -623,6 +471,7 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
             cmd,
             cwd=MCP_DIR,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=120,
@@ -658,9 +507,10 @@ def worktree(
             f"STATE_DIR={state_desc}",
             f"SANDBOX={sandbox_desc}",
             f"PID={os.getpid()}",
-            *(f"EXTRA_ROOT={r}" for r in EXTRA_ROOTS),
-            _run(["git", "worktree", "list"], cwd=REPO_ROOT),
         ]
+        if _retired.is_enabled():
+            lines.extend(f"EXTRA_ROOT={r}" for r in _retired._extra_roots(MCP_DIR))
+        lines.append(_run(["git", "worktree", "list"], cwd=REPO_ROOT))
         return _maybe_prepend_context("\n".join(lines))
 
     if action == "new":
@@ -706,117 +556,6 @@ def worktree(
         return _maybe_prepend_context(out)
 
     raise ValueError(f"Invalid worktree action: {action}")
-
-
-@mcp.tool()
-def read_file(
-    path: str, start_line: int = 1, end_line: int = 300, worktree: str = ""
-) -> str | list[TextContent | ImageContent]:
-    """Read lines [start_line, end_line] (1-indexed) from a repo file, or return image content for images."""
-    active_root = _resolve_party_quest_root(worktree)
-    p = _safe_path(path, root=active_root)
-    if not p.is_file():
-        raise ValueError(f"File not found: {path}")
-    owning_root = _owning_party_quest_root(p)
-    in_party_quest = owning_root is not None
-    effective_root = owning_root if owning_root is not None else active_root
-    suffix = p.suffix.lower()
-    if suffix in BINARY_IMAGE_SUFFIXES:
-        size = p.stat().st_size
-        if size > MAX_IMAGE_BYTES:
-            raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES} byte limit ({size} bytes): {path}")
-        mime = IMAGE_MIME_TYPES[suffix]
-        raw_bytes = p.read_bytes()
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
-        staged_note = ""
-        try:
-            path_hash = hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:10]
-            staged_path = STAGED_IMAGES_DIR / f"{path_hash}_{p.name}"
-            _atomic_write_bytes(staged_path, raw_bytes, mode=0o644, dir_mode=0o755)
-            staged_note = f"\nSTAGED_IMAGE={staged_path}"
-        except OSError:
-            pass
-        if in_party_quest:
-            _log_turn_event("read", str(p), root=effective_root)
-        header = f"# {path} (image, {size} bytes, {mime}){staged_note}"
-        if in_party_quest:
-            header = _prepend_context_for(header, effective_root, worktree, touched_path=p)
-        return [
-            TextContent(type="text", text=header),
-            ImageContent(type="image", data=encoded, mime_type=mime),
-        ]
-    size = p.stat().st_size
-    if size > MAX_READ_BYTES:
-        raise ValueError(f"File exceeds {MAX_READ_BYTES} byte limit ({size} bytes): {path}")
-    if in_party_quest:
-        _log_turn_event("read", str(p), root=effective_root)
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    total = len(lines)
-    start = max(1, start_line)
-    if total == 0:
-        out = f"# {path} (empty file, 0 lines)"
-    elif start > total:
-        out = f"# {path} (start_line {start} exceeds {total} lines)"
-    else:
-        end = min(total, max(start, end_line))
-        numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
-        out = f"# {path} (lines {start}-{end} of {total})\n" + "\n".join(numbered)
-        out = _truncate_text(out, MAX_READ_OUTPUT_CHARS)
-    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
-
-
-@mcp.tool()
-def write_file(path: str, content: str, worktree: str = "") -> str:
-    """Write full contents to a file inside the active (or specified) root or allowed extra root, running fast inline diagnostics."""
-    active_root = _resolve_party_quest_root(worktree)
-    p = _safe_path(path, for_write=True, root=active_root)
-    if p.is_dir():
-        raise ValueError(f"Path is a directory: {path}")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    owning_root = _owning_party_quest_root(p)
-    in_party_quest = owning_root is not None
-    effective_root = owning_root if owning_root is not None else active_root
-    if in_party_quest:
-        _log_turn_event("edit", str(p), root=effective_root)
-    byte_count = len(content.encode("utf-8"))
-    diag_root = effective_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
-    diag = _run_edit_diagnostics(p, diag_root)
-    out = f"Wrote {byte_count} bytes to {path}{diag}"
-    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
-
-
-@mcp.tool()
-def edit_file(
-    path: str, old_string: str, new_string: str, replace_all: bool = False, worktree: str = ""
-) -> str:
-    """Replace an exact substring in an existing file inside the active (or specified) root or allowed extra root, running fast inline diagnostics."""
-    if not old_string:
-        raise ValueError("old_string must be non-empty")
-    active_root = _resolve_party_quest_root(worktree)
-    p = _safe_path(path, for_write=True, root=active_root)
-    if not p.is_file():
-        raise ValueError(f"File not found: {path}")
-    text = p.read_text(encoding="utf-8")
-    count = text.count(old_string)
-    if count == 0:
-        raise ValueError(f"old_string not found in {path}")
-    if count > 1 and not replace_all:
-        raise ValueError(
-            f"old_string matched {count} times in {path}; include more surrounding context or set replace_all=True"
-        )
-    updated = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-    p.write_text(updated, encoding="utf-8")
-    owning_root = _owning_party_quest_root(p)
-    in_party_quest = owning_root is not None
-    effective_root = owning_root if owning_root is not None else active_root
-    if in_party_quest:
-        _log_turn_event("edit", str(p), root=effective_root)
-    replaced = count if replace_all else 1
-    diag_root = effective_root if in_party_quest else (MCP_DIR if p.is_relative_to(MCP_DIR) else p.parent)
-    diag = _run_edit_diagnostics(p, diag_root)
-    out = f"Updated {path} ({replaced} replacement(s)){diag}"
-    return _prepend_context_for(out, effective_root, worktree, touched_path=p) if in_party_quest else out
 
 
 def _check_party_quest_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, list[str], str]:
@@ -872,7 +611,8 @@ def _check_party_quest_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> 
                 if pr_note:
                     pre_notes.append(pr_note)
 
-    # Run ui-shots-on-stop.py last so refused commands do not burn its one-time retry latch.
+    # Run ui-shots-on-stop.py last (when retired file tools are enabled) so refused
+    # commands do not burn its one-time retry latch.
     if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
         ok_ui, ui_note = _run_ui_shots_hook(root=root)
         if not ok_ui:
@@ -918,7 +658,18 @@ def shell(
         if not ok_tests:
             return test_err
 
-    ui_snapshot_before = _snapshot_ui_files(root) if repo == "party-quest" else None
+    on_finish = None
+    if repo == "party-quest" and _retired.is_enabled():
+        ui_snapshot_before = _retired._snapshot_ui_files(root)
+        on_finish = _retired._make_shell_ui_finish_hook(
+            cleaned,
+            root,
+            ui_snapshot_before=ui_snapshot_before,
+            log_turn_event_fn=lambda k, v, root=root: _retired._log_turn_event(
+                k, v, root, _STATE, load_hooks_config_fn=_load_hooks_config
+            ),
+            reset_turn_id_fn=_reset_turn_id,
+        )
     _prune_shell_jobs()
     env, secrets = _shell_env()
     if _sandbox_enabled():
@@ -952,9 +703,7 @@ def shell(
         worktree,
         proc,
         secrets,
-        ui_snapshot_before=ui_snapshot_before,
-        log_turn_event_fn=_log_turn_event,
-        reset_turn_id_fn=_reset_turn_id,
+        on_finish=on_finish,
     )
     with _SHELL_JOBS_LOCK:
         _SHELL_JOBS[job_id] = job
@@ -1115,7 +864,7 @@ def git_push(
 def create_pr(
     title: str, body: str, base: str = "main", draft: bool = False, worktree: str = ""
 ) -> str:
-    """Run UI-shot and reviewer gate hooks, then open a GitHub PR for the active (or specified) party-quest branch."""
+    """Run reviewer gate hooks, then open a GitHub PR for the active (or specified) party-quest branch."""
     active_root = _resolve_party_quest_root(worktree)
     branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
@@ -1427,6 +1176,7 @@ def review(
             else ""
         )
         expected_last = store.expected_last_line(branch, tip, base_ref)
+        file_read_tool = "read_file" if _retired.is_enabled() else "client:view_file"
         header = (
             f"WORKTREE={active_root}\n"
             f"BRANCH={branch}\n"
@@ -1438,8 +1188,8 @@ def review(
             "Do NOT run review.py or agy. "
             "IMPORTANT: The Code Reviewer subagent has NO MCP or local filesystem tools and can ONLY read "
             "what you inline into its prompt. The review-context.sh output is attached below; if it omits "
-            "any large files (>40 KB) or truncates (>120,000 chars), YOU (the parent agent) must fetch the "
-            "omitted files/diff hunks via read_file or shell('git diff ...') and inline them into the "
+            f"any large files (>40 KB) or truncates (>120,000 chars), YOU (the parent agent) must fetch the "
+            f"omitted files/diff hunks via {file_read_tool} or shell('git diff ...') and inline them into the "
             "subagent prompt (or split the review by file group) before invoking it. "
             "Focus on real behavioral bugs, missing edge cases, and test quality (tautological assertions, "
             "untested failure paths, or tests that wouldn't fail without the fix)—not just style. "
@@ -1452,7 +1202,7 @@ def review(
             parts.append(
                 "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
                 "The Code Reviewer subagent has no MCP or filesystem tools—fetch omitted files or diff hunks "
-                "yourself via read_file or shell('git diff ...') and inline them into the subagent prompt "
+                f"yourself via {file_read_tool} or shell('git diff ...') and inline them into the subagent prompt "
                 "(or split the review by file group)."
             )
         if reviewer_md:
@@ -1512,7 +1262,12 @@ def review(
     raise ValueError(f"Invalid review action: {action}")
 
 
+if _retired.is_enabled():
+    _retired.register_tools(mcp, sys.modules[__name__])
+
+
 if __name__ == "__main__":
     _cleanup_stale_state_dirs()
-    _cleanup_stale_staged_images()
+    if _retired.is_enabled():
+        _retired._cleanup_stale_staged_images()
     mcp.run(transport="stdio")

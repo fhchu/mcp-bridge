@@ -11,9 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Literal
 
-from hooks import _is_ui_turn_event
 from session import _mcp_env, _scrub
-from shell_parser import _shell_invokes_git_commit
 from text_utils import _sbpl_escape, _strip_ansi, _truncate_text
 
 SHELL_MAX_OUTPUT_CHARS = 30_000
@@ -165,60 +163,6 @@ def _sandbox_enabled() -> bool:
     return _SANDBOX_AVAILABLE
 
 
-def _snapshot_ui_files(root: Path) -> dict[str, tuple[int, int]]:
-    """Snapshot (mtime_ns, size) for files under game/client/ui/ to detect shell-based UI edits."""
-    ui_dir = root / "game/client/ui"
-    if not ui_dir.is_dir():
-        return {}
-    snap: dict[str, tuple[int, int]] = {}
-    try:
-        for dirpath, _, filenames in os.walk(ui_dir):
-            for fn in filenames:
-                fpath = Path(dirpath) / fn
-                try:
-                    st = fpath.stat()
-                    snap[str(fpath)] = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    continue
-    except OSError:
-        return {}
-    return snap
-
-
-def _dirty_ui_files(root: Path) -> set[str] | None:
-    """Return paths under game/client/ui/ that are dirty in git status, or None if git fails."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "-z", "-uall", "--", "game/client/ui"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            shell=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    dirty: set[str] = set()
-    entries = proc.stdout.split("\0")
-    i = 0
-    while i < len(entries):
-        rec = entries[i]
-        i += 1
-        if len(rec) < 4:
-            continue
-        status = rec[:2]
-        rel = rec[3:]
-        dirty.add(str(root / rel))
-        if status[0] in ("R", "C") or status[1] in ("R", "C"):
-            if i < len(entries):
-                old_rel = entries[i]
-                i += 1
-                if old_rel:
-                    dirty.add(str(root / old_rel))
-    return dirty
-
-
 class _ShellJob:
     """Background-capable shell command with non-blocking output capture."""
 
@@ -233,9 +177,7 @@ class _ShellJob:
         proc: subprocess.Popen[str],
         secrets: dict[str, str],
         *,
-        ui_snapshot_before: dict[str, tuple[int, int]] | None = None,
-        log_turn_event_fn: Callable[..., None] | None = None,
-        reset_turn_id_fn: Callable[..., None] | None = None,
+        on_finish: Callable[[int], None] | None = None,
     ) -> None:
         self.job_id = job_id
         self.command = command
@@ -245,9 +187,7 @@ class _ShellJob:
         self.worktree = worktree
         self.proc = proc
         self.secrets = secrets
-        self._ui_snapshot_before = ui_snapshot_before
-        self._log_turn_event_fn = log_turn_event_fn
-        self._reset_turn_id_fn = reset_turn_id_fn
+        self._on_finish = on_finish
         self.started_at = time.time()
         self.finished_at: float | None = None
         self.exit_code: int | None = None
@@ -256,7 +196,6 @@ class _ShellJob:
         self._buf_len = 0
         self._lock = threading.Lock()
         self.done_event = threading.Event()
-        self._ui_logged = False
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self._reader.start()
 
@@ -284,38 +223,11 @@ class _ShellJob:
             with self._lock:
                 self.exit_code = rc
                 self.finished_at = time.time()
-            changed_ui: list[str] = []
-            if self.repo == "party-quest" and self._ui_snapshot_before is not None:
-                after = _snapshot_ui_files(self.root)
-                changed_ui = sorted(
-                    {p for p, meta in after.items() if self._ui_snapshot_before.get(p) != meta}
-                    | {p for p in self._ui_snapshot_before if p not in after}
-                )
-                if changed_ui:
-                    dirty_ui = _dirty_ui_files(self.root)
-                    if dirty_ui is not None:
-                        changed_ui = [p for p in changed_ui if p in dirty_ui]
-                if self._log_turn_event_fn is not None:
-                    for ui_path in changed_ui:
-                        self._log_turn_event_fn("edit", ui_path, root=self.root)
-            if (
-                rc == 0
-                and self.repo == "party-quest"
-                and not self._ui_logged
-                and _is_ui_turn_event("shell", self.command)
-                and self._log_turn_event_fn is not None
-            ):
-                self._ui_logged = True
-                self._log_turn_event_fn("shell", self.command, root=self.root)
-            if (
-                rc == 0
-                and self.repo == "party-quest"
-                and _shell_invokes_git_commit(self.command)
-                and not changed_ui
-                and self._reset_turn_id_fn is not None
-            ):
-                self._reset_turn_id_fn(root=self.root)
-            self.done_event.set()
+            try:
+                if self._on_finish is not None:
+                    self._on_finish(rc)
+            finally:
+                self.done_event.set()
 
     def output(self) -> str:
         with self._lock:
