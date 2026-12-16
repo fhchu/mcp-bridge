@@ -8,10 +8,13 @@ Rather than duplicating capabilities Gemini desktop already has natively (Connec
 
 Verified directly inside Gemini desktop against the live `mcp-bridge` server (2026-12-16):
 
-1. **One persistent stdio process per chat — disk-backed session state leaks across chats.**
-   - Two consecutive `worktree(action="list")` calls ran in the exact same stdio process (`PID=83026`), and `<party_quest_repo_rules>` was injected on call 1 and suppressed on call 2 via in-memory digest state.
-   - Because separate Gemini desktop chats share a parent process (`ppid`), the old file-backed `/tmp/party_quest_mcp_ppid-<ppid>` state directory actively leaked `ACTIVE_ROOT` from an older chat into a brand-new chat.
-   - **Design rule**: Keep `SessionState` (`_active_root`, `_context_digest`) strictly in memory per process (`session.py`). Do not re-introduce `ppid`-keyed or disk-backed session files unless the client lifecycle changes.
+1. **One stdio process per user turn; tool schemas are cached until reconnect.**
+   - Two consecutive `worktree(action="list")` calls in the **same turn** hit the exact same process (`PID=83026`), with `<party_quest_repo_rules>` injected on call 1 and suppressed on call 2.
+   - Calling `worktree(action="list")` on a **later turn** hit a brand-new process (`PID=95660`) running newly edited code automatically — while the tool schemas (names/parameters/enums) stayed cached from when `mcp-bridge` was connected.
+   - **Consequences**:
+     - Code edits auto-update on the next turn; only reconnect `mcp-bridge` when the tool list or parameter schemas change.
+     - In-memory state (`ACTIVE_ROOT`, `_context_digest`, and `shell_job` background processes) only lives for the current turn and resets on the next turn. Always pass `worktree="..."` (or an explicit `repo` path) across turns rather than relying on `worktree(action="use")` sticking between turns.
+     - Disk-backed `ppid-<ppid>` state leaked `ACTIVE_ROOT` across completely different chats because chats share a parent process (`ppid=50467`), so disk-backed session files are worse than in-memory state.
 
 2. **Nested `sandbox-exec` is unavailable (`SANDBOX=disabled`), so parser guards are load-bearing.**
    - Gemini desktop already runs the MCP server inside its own macOS sandbox. Probing `/usr/bin/sandbox-exec` inside `mcp-bridge` fails with `sandbox_apply: Operation not permitted`, so `shell_runner._sandbox_enabled()` auto-disables Seatbelt wrapping (`SANDBOX=disabled` in `worktree(action="list")`).
@@ -25,9 +28,9 @@ Verified directly inside Gemini desktop against the live `mcp-bridge` server (20
    - Under Python 3.15, spawning Python child processes when `fd 0` is closed fails at interpreter startup (`init_sys_streams: OSError: [Errno 9] Bad file descriptor`).
    - **Workaround**: Pass `stdin=subprocess.DEVNULL` (or explicit `input=...`) on `subprocess.run` / `subprocess.Popen` calls in `hooks.py` and `shell_runner.py`.
 
-5. **Connected Folders cover file & image I/O, but `client:run_command` lacks the host dev environment.**
-   - Gemini desktop's Connected Folders (`client:view_file`, `client:grep_search`, `client:find_by_name`, `client:replace_file_content`, `client:write_to_file`) read, search, edit, and visually inspect images directly on disk — which is why all file/image tools were removed from `mcp-bridge`.
-   - However, `client:run_command` runs in a restricted environment without host `~/.gitconfig`/credentials, host Godot / `gdstyle` / Go module caches / Docker access, or repo hooks. `mcp-bridge` provides `shell`, `shell_job`, `worktree`, and `git_*` to fill that exact host-tooling gap.
+5. **Connected Folders cover file & image I/O, while `client:run_command` is sandboxed away from host dev tools.**
+   - Connected Folders (`client:view_file`, `client:grep_search`, `client:find_by_name`, `client:replace_file_content`, `client:write_to_file`) handle all file/image operations directly on disk, which is why all file/image tools were removed from `mcp-bridge`.
+   - Probing `client:run_command` directly confirmed it runs with `HOME=/Users/felicity/.gemini/users/user1`, lacks `go`, `godot`, `gdstyle`, `docker`, and `gh` in `PATH`, and gets `Operation not permitted` on `~/.local/state/party-quest`. `mcp-bridge` remains necessary for host dev tools, worktrees, git remotes/credentials, GitHub APIs, and the shared review store.
 
 6. **Gemini subagents (`invoke_subagent`) do not inherit MCP tools or local filesystem access.**
    - Unlike `agy -p --agent reviewer`, a Gemini subagent cannot run `review-context.sh` or read local worktree files on its own.
