@@ -1,4 +1,4 @@
-"""Unit tests for github_api.py (GitHub REST/GraphQL PR and stack tools) (runnable via pytest or python -m unittest)."""
+"""Unit tests for github_api.py (GitHub REST/GraphQL PR and stack actions) (runnable via pytest or python -m unittest)."""
 
 import tempfile
 import unittest
@@ -10,7 +10,7 @@ import hooks
 import party_quest_mcp as pqm
 
 
-class ViewPrsTests(unittest.TestCase):
+class PrViewTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name).resolve() / "repo"
@@ -18,7 +18,6 @@ class ViewPrsTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             mock.patch.object(github_api, "_github_repo_slug", return_value="owner/party-quest"),
         ]
@@ -30,7 +29,7 @@ class ViewPrsTests(unittest.TestCase):
             p.stop()
         self._tmp.cleanup()
 
-    def test_view_prs_lists_open_prs_and_normalizes_head(self) -> None:
+    def test_pr_view_lists_open_prs_and_normalizes_head(self) -> None:
         sample = [
             {
                 "number": 42,
@@ -45,7 +44,7 @@ class ViewPrsTests(unittest.TestCase):
             }
         ]
         with mock.patch.object(github_api, "_github_api_get", return_value=(True, sample)) as api_mock:
-            out = pqm.view_prs(state="open", head="feat/lobby-chat", base="main", limit=10)
+            out = pqm.pr(action="view", state="open", head="feat/lobby-chat", base="main", limit=10)
         api_mock.assert_called_once_with(
             self.root,
             "pulls",
@@ -54,7 +53,7 @@ class ViewPrsTests(unittest.TestCase):
         self.assertIn("#42 (open [draft]) Add lobby chat", out)
         self.assertIn("feat/lobby-chat -> main | by @felicity", out)
 
-    def test_view_prs_detail_with_files_comments_and_diff(self) -> None:
+    def test_pr_view_detail_with_files_comments_and_diff(self) -> None:
         pr_obj = {
             "number": 7,
             "state": "closed",
@@ -104,7 +103,7 @@ class ViewPrsTests(unittest.TestCase):
             return table[endpoint]
 
         with mock.patch.object(github_api, "_github_api_get", side_effect=fake_get) as api_mock:
-            out = pqm.view_prs(number=7, include_files=True, include_comments=True, include_diff=True)
+            out = pqm.pr(action="view", number=7, include_files=True, include_comments=True, include_diff=True)
         self.assertEqual(api_mock.call_count, 7)
         self.assertIn("PR #7: Fix relay reconnect", out)
         self.assertIn("State: merged", out)
@@ -117,15 +116,15 @@ class ViewPrsTests(unittest.TestCase):
         self.assertIn("ci / tests: completed/success — All 42 passed", out)
         self.assertIn("+retry()", out)
 
-    def test_view_prs_validates_args_and_handles_missing_token(self) -> None:
+    def test_pr_view_validates_args_and_handles_missing_token(self) -> None:
         with self.assertRaises(ValueError):
-            pqm.view_prs(number=-1)
+            pqm.pr(action="view", number=-1)
         with self.assertRaises(ValueError):
-            pqm.view_prs(limit=0)
+            pqm.pr(action="view", limit=0)
         with self.assertRaises(ValueError):
-            pqm.view_prs(limit=101)
+            pqm.pr(action="view", limit=101)
         with mock.patch.object(github_api, "_mcp_env", return_value=({}, {})):
-            out = pqm.view_prs()
+            out = pqm.pr(action="view")
         self.assertIn("GH_TOKEN is not configured", out)
 
 
@@ -137,7 +136,6 @@ class GitHubRestToolsTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             mock.patch.object(github_api, "_github_repo_slug", return_value="owner/party-quest"),
         ]
@@ -154,14 +152,40 @@ class GitHubRestToolsTests(unittest.TestCase):
         self.assertEqual(github_api._github_token({"GITHUB_TOKEN": "b"}), "b")
         self.assertEqual(github_api._github_token({}), "")
 
-    def test_create_pr_uses_rest_api_only_and_never_falls_back_to_gh_cli(self) -> None:
+    def test_github_api_request_sets_mcp_bridge_user_agent(self) -> None:
+        captured_req = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def fake_urlopen(req, **_kwargs):
+            captured_req["user_agent"] = req.get_header("User-agent")
+            return _FakeResp()
+
+        with (
+            mock.patch.object(github_api, "_mcp_env", return_value=({"GH_TOKEN": "ghp_tok"}, {"GH_TOKEN": "ghp_tok"})),
+            mock.patch.object(github_api.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            ok, data = github_api._github_api_request(self.root, "GET", "pulls", slug="owner/repo")
+        self.assertTrue(ok)
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(captured_req["user_agent"], "mcp-bridge")
+
+    def test_pr_create_uses_rest_api_only_and_never_falls_back_to_gh_cli(self) -> None:
         with (
             mock.patch.object(pqm, "_current_branch", return_value="feat/rest-only"),
             mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(github_api, "_mcp_env", return_value=({}, {})),
             mock.patch.object(pqm, "_run") as run_mock,
         ):
-            out = pqm.create_pr(title="Test PR", body="Body", base="main")
+            out = pqm.pr(action="create", title="Test PR", body="Body", base="main")
         self.assertIn("GH_TOKEN is not configured", out)
         run_mock.assert_not_called()
 
@@ -175,7 +199,7 @@ class GitHubRestToolsTests(unittest.TestCase):
             ) as req_mock,
             mock.patch.object(pqm, "_run") as run_mock,
         ):
-            out = pqm.create_pr(title="Test PR", body="Body", base="main", draft=True)
+            out = pqm.pr(action="create", title="Test PR", body="Body", base="main", draft=True)
         self.assertEqual(out, "exit_code=0\nhttps://example.com/pull/99")
         req_mock.assert_called_once_with(
             self.root,
@@ -192,7 +216,7 @@ class GitHubRestToolsTests(unittest.TestCase):
         )
         run_mock.assert_not_called()
 
-    def test_stack_link_creates_new_stack_bottom_to_top_via_rest(self) -> None:
+    def test_pr_stack_link_creates_new_stack_bottom_to_top_via_rest(self) -> None:
         def fake_get(cwd, endpoint, *, params=None, **kwargs):
             if endpoint == "pulls":
                 head = (params or {}).get("head", "")
@@ -213,7 +237,7 @@ class GitHubRestToolsTests(unittest.TestCase):
             ) as req_mock,
             mock.patch.object(pqm, "_run") as run_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/top")
+            out = pqm.pr(action="stack_link", top_branch="feat/top")
 
         self.assertEqual(out, "exit_code=0\nLinked stack #7 with PRs #101 #102 #103 (bottom to top).")
         req_mock.assert_called_once_with(
@@ -226,7 +250,7 @@ class GitHubRestToolsTests(unittest.TestCase):
         )
         run_mock.assert_not_called()
 
-    def test_stack_link_appends_to_existing_stack_and_is_idempotent(self) -> None:
+    def test_pr_stack_link_appends_to_existing_stack_and_is_idempotent(self) -> None:
         def fake_get_with_existing(existing_prs):
             def _get(cwd, endpoint, *, params=None, **kwargs):
                 if endpoint == "pulls":
@@ -249,7 +273,7 @@ class GitHubRestToolsTests(unittest.TestCase):
                 github_api, "_github_api_request", return_value=(True, {"number": 7})
             ) as req_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/top")
+            out = pqm.pr(action="stack_link", top_branch="feat/top")
         self.assertIn("Appended PRs #103 to stack #7", out)
         req_mock.assert_called_once_with(
             self.root,
@@ -266,7 +290,7 @@ class GitHubRestToolsTests(unittest.TestCase):
             ),
             mock.patch.object(github_api, "_github_api_request") as req_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/top")
+            out = pqm.pr(action="stack_link", top_branch="feat/top")
         self.assertEqual(
             out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
         )
@@ -278,13 +302,13 @@ class GitHubRestToolsTests(unittest.TestCase):
             ),
             mock.patch.object(github_api, "_github_api_request") as req_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/mid")
+            out = pqm.pr(action="stack_link", top_branch="feat/mid")
         self.assertEqual(
             out, "exit_code=0\nStack #7 already links PRs #101 #102 (bottom to top)."
         )
         req_mock.assert_not_called()
 
-    def test_stack_link_unstacks_divergent_stack_and_recreates_or_reappends(self) -> None:
+    def test_pr_stack_link_unstacks_divergent_stack_and_recreates_or_reappends(self) -> None:
         def fake_get(cwd, endpoint, *, params=None, **kwargs):
             if endpoint == "pulls":
                 head = (params or {}).get("head", "")
@@ -304,7 +328,7 @@ class GitHubRestToolsTests(unittest.TestCase):
                 side_effect=[(True, {}), (True, {"number": 8})],
             ) as req_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/top")
+            out = pqm.pr(action="stack_link", top_branch="feat/top")
         self.assertEqual(
             out,
             "exit_code=0\nUnstacked stale stack #7 and linked stack #8 with PRs #101 #103 (bottom to top).",
@@ -343,7 +367,7 @@ class GitHubRestToolsTests(unittest.TestCase):
                 ],
             ) as req_mock,
         ):
-            out = pqm.stack_link(top_branch="feat/top")
+            out = pqm.pr(action="stack_link", top_branch="feat/top")
         self.assertIn("Unstacked stale PRs from stack #7 and appended PRs #103", out)
         self.assertEqual(req_mock.call_count, 2)
         self.assertEqual(
@@ -358,15 +382,15 @@ class GitHubRestToolsTests(unittest.TestCase):
             ),
         )
 
-    def test_stack_link_errors_on_single_pr_missing_pr_and_cycle(self) -> None:
+    def test_pr_stack_link_errors_on_single_pr_missing_pr_and_cycle(self) -> None:
         with mock.patch.object(
             github_api, "_github_api_get", return_value=(True, [{"number": 101, "base": {"ref": "main"}}])
         ):
-            out = pqm.stack_link(top_branch="feat/solo")
+            out = pqm.pr(action="stack_link", top_branch="feat/solo")
         self.assertIn("no stack to link", out)
 
         with mock.patch.object(github_api, "_github_api_get", return_value=(True, [])):
-            out = pqm.stack_link(top_branch="feat/missing")
+            out = pqm.pr(action="stack_link", top_branch="feat/missing")
         self.assertIn("feat/missing has no open PR", out)
 
         def fake_cycle(cwd, endpoint, *, params=None, **kwargs):
@@ -376,7 +400,7 @@ class GitHubRestToolsTests(unittest.TestCase):
             return True, [{"number": 2, "base": {"ref": "feat/a"}}]
 
         with mock.patch.object(github_api, "_github_api_get", side_effect=fake_cycle):
-            out = pqm.stack_link(top_branch="feat/a")
+            out = pqm.pr(action="stack_link", top_branch="feat/a")
         self.assertIn("Cycle detected", out)
 
 

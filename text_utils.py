@@ -20,8 +20,6 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= len(marker):
         return text[:max_chars]
     budget = max_chars - len(marker)
-    # Keep slightly more tail than head when max_chars is large (matching historical behavior),
-    # while staying strictly bounded for small max_chars.
     if budget > 2_000:
         head = budget // 2 - 1_000
     else:
@@ -30,10 +28,6 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if tail <= 0:
         return text[:head] + marker
     return text[:head] + marker + text[-tail:]
-
-
-def _sbpl_escape(path_str: str) -> str:
-    return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False) -> str:
@@ -69,30 +63,6 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
                 val = val[1:-1]
             meta[km.group(1)] = val
     return meta
-
-
-def _rewrite_workflow_for_mcp(text: str) -> str:
-    """Replace Antigravity-specific review.py bullet in workflow.md with MCP review guidance."""
-    replacement = (
-        "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or touching "
-        "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`), call "
-        "`review(action='context', base=...)`, delegate the review to an independent "
-        "`invoke_subagent` (role `Code Reviewer`) with the full context inlined, fix "
-        "blocking findings, and record its report via "
-        "`review(action='record', report=..., base=...)` before pushing. "
-        "Do NOT run `.agents/bin/review.py` or `agy`."
-    )
-
-    def _replace_bullet(match: re.Match[str]) -> str:
-        block = match.group(0)
-        return replacement if ".agents/bin/review.py" in block else block
-
-    return re.sub(
-        r"^- [^\n]*(?:\n  [^\n]*)*$",
-        _replace_bullet,
-        text,
-        flags=re.MULTILINE,
-    )
 
 
 def _strip_frontmatter_tools(text: str) -> str:

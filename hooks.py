@@ -1,4 +1,4 @@
-"""Repo hook runners (.githooks/, no-pkill.py) and always-on rules injection."""
+"""Repo hook runners (.githooks/, no-pkill.py) and compact rules pointer injection."""
 
 import datetime
 import importlib.util
@@ -10,11 +10,7 @@ from pathlib import Path
 
 import github_api as _gh
 from session import _scrub, _shell_env
-from text_utils import (
-    _parse_frontmatter,
-    _rewrite_workflow_for_mcp,
-    _strip_ansi,
-)
+from text_utils import _parse_frontmatter, _strip_ansi
 
 _MCP_REVIEW_HINT = (
     "\n\nMCP workflow: Do NOT run review.py or agy. Instead call "
@@ -262,19 +258,19 @@ def _run_pre_push_hook(
     return True, combined
 
 
-def _load_always_on_context(target_root: Path) -> str:
-    sections: list[str] = []
+def _load_always_on_context(target_root: Path, *, is_party_quest: bool = False) -> str:
+    """Return a compact rules pointer for repos with .agents/ files (read via client:view_file once per chat).
+
+    Because Gemini desktop spawns a fresh stdio process per turn, emitting a compact pointer
+    instead of inlining full rule bodies avoids re-dumping ~5 KB on every turn.
+    """
+    always_on_paths: list[str] = []
     agents_md = target_root / ".agents/AGENTS.md"
     if agents_md.is_file():
-        try:
-            sections.append(
-                f"## .agents/AGENTS.md\n{agents_md.read_text(encoding='utf-8', errors='replace').strip()}"
-            )
-        except OSError:
-            pass
+        always_on_paths.append(".agents/AGENTS.md")
 
+    conditional_paths: list[str] = []
     rules_dir = target_root / ".agents/rules"
-    other_rules: list[str] = []
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
             try:
@@ -282,63 +278,39 @@ def _load_always_on_context(target_root: Path) -> str:
             except OSError:
                 continue
             rel = rule_file.relative_to(target_root).as_posix()
-            meta = _parse_frontmatter(text)
-            if meta.get("trigger") == "always_on":
-                if rule_file.name == "workflow.md":
-                    text = _rewrite_workflow_for_mcp(text)
-                sections.append(f"## {rel}\n{text}")
+            if _parse_frontmatter(text).get("trigger") == "always_on":
+                always_on_paths.append(rel)
             else:
-                desc = meta.get("description", "")
-                other_rules.append(f"- {rel}: {desc}" if desc else f"- {rel}")
+                conditional_paths.append(rel)
 
+    skill_paths: list[str] = []
     skills_dir = target_root / ".agents/skills"
-    skill_entries: list[str] = []
     if skills_dir.is_dir():
         for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
-            try:
-                text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            rel = skill_file.relative_to(target_root).as_posix()
-            meta = _parse_frontmatter(text)
-            desc = meta.get("description", "")
-            skill_entries.append(f"- {rel}: {desc}" if desc else f"- {rel}")
+            if skill_file.is_file():
+                skill_paths.append(skill_file.relative_to(target_root).as_posix())
 
-    if not sections:
+    if not always_on_paths:
         return ""
 
-    if other_rules:
-        sections.append(
-            "## Conditional rules (read via client:view_file when touching matching files)\n"
-            + "\n".join(other_rules)
+    lines = [
+        f"<repo_rules root=\"{target_root}\">",
+        f"- Read once via client:view_file (if not yet read in this chat): {', '.join(always_on_paths)}",
+    ]
+    if conditional_paths:
+        lines.append(f"- Conditional rules (read when touching matching files): {', '.join(conditional_paths)}")
+    if skill_paths:
+        lines.append(f"- Repo skills: {', '.join(skill_paths)}")
+    lines.append("- Link files as bare Markdown `[path](file:///abs/path)` (never in backticks); pass `worktree=...` explicitly across turns.")
+    if (target_root / ".agents/bin/review.py").is_file() or is_party_quest:
+        lines.append(
+            "- Reviews: NEVER run `.agents/bin/review.py` or `agy`; use `review(action='context')` -> "
+            "`invoke_subagent(role='Code Reviewer')` -> `review(action='record')`."
         )
-
-    if skill_entries:
-        sections.append("## Repo skills (read via client:view_file when relevant)\n" + "\n".join(skill_entries))
-
-    sections.append(
-        "## MCP notes\n"
-        "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
-        "(never wrapped in backticks).\n"
-        "- Use connected-folder tools (`client:view_file`, `client:grep_search`, `client:find_by_name`, "
-        "`client:replace_file_content`, `client:write_to_file`) to browse, search, and edit files.\n"
-        "- Use `shell` (and `shell_job` if a command backgrounds) for running tests "
-        "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
-        "`./ui-gallery.sh`, and host-tool commands. `shell` strips `GH_TOKEN` and enforces repo hooks "
-        "(`no-pkill.py`, `.githooks/pre-commit`, `.githooks/pre-push`); use `worktree`, `git_commit`, "
-        "`git_fetch`, `git_push` (supports `force_with_lease=True` on feature branches), `create_pr`, "
-        "`update_pr`, `view_prs`, and `stack_link` for worktrees, commits, remotes, and GitHub operations.\n"
-        "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
-        "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`) or calling `create_pr`, call "
-        "`review(action='context', ...)`, "
-        "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
-        "returned instructions and context, and record its exact report via `review(action='record', ...)` "
-        "(never self-review, and never invoke `review.py` or `agy`).\n"
-        "- When editing `mcp-bridge` itself, always run `.venv/bin/python -m unittest discover -s tests`, "
-        "commit via `git_commit(repo='mcp-bridge', ...)`, and push via `git_push(repo='mcp-bridge')`.\n"
-        "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')`, inspect "
-        "`game/build/ui_gallery/contact_sheet.png` directly with `client:view_file`, and link the "
-        "contact sheet for the owner."
-    )
-
-    return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"
+    if is_party_quest:
+        lines.append(
+            "- UI edits (`game/client/ui/`): run `shell('./ui-gallery.sh', cwd='game')` and inspect "
+            "`game/build/ui_gallery/contact_sheet.png` via `client:view_file`."
+        )
+    lines.append("</repo_rules>\n\n")
+    return "\n".join(lines)

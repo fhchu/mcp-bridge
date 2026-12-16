@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guardrailed local stdio MCP server for local git repos (with Antigravity parity for party-quest)."""
+"""Local stdio MCP server for git repos, GitHub PRs, and host tooling (with Antigravity parity for party-quest)."""
 
 import concurrent.futures
 import hashlib
@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -48,15 +49,16 @@ BLOCKED_PREFIXES = (".git",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 
-_STATE = _session.SessionState(lambda: REPO_ROOT, lambda: WORKTREES_DIR)
+_SENT_RULE_DIGESTS: set[str] = set()
+_SENT_RULE_LOCK = threading.Lock()
 
 
-def _active_repo_root() -> Path:
-    return _STATE.active_repo_root()
-
-
-def _set_active_repo_root(path: Path) -> None:
-    _STATE.set_active_repo_root(path)
+def _claim_rule_digest(digest: str) -> bool:
+    with _SENT_RULE_LOCK:
+        if digest in _SENT_RULE_DIGESTS:
+            return False
+        _SENT_RULE_DIGESTS.add(digest)
+        return True
 
 
 def _is_party_quest_root(root: Path) -> bool:
@@ -77,25 +79,19 @@ def _repo_has_agent_rules(root: Path) -> bool:
 
 
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
-    target_root = root if root is not None else _active_repo_root()
-    ctx = _hooks._load_always_on_context(target_root)
+    target_root = root if root is not None else REPO_ROOT
+    ctx = _hooks._load_always_on_context(target_root, is_party_quest=_is_party_quest_root(target_root))
     if not ctx:
         return result
     digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
-    if not _STATE.claim_context_digest(digest):
+    if not _claim_rule_digest(digest):
         return result
     return ctx + result
 
 
-def _prepend_context_for(result: str, root: Path, worktree: str) -> str:
-    if worktree.strip() or root != _active_repo_root():
-        return _maybe_prepend_context(result, root=root)
-    return _maybe_prepend_context(result)
-
-
-def _maybe_attach_rules(result: str, repo: str, root: Path, worktree: str = "") -> str:
+def _maybe_attach_rules(result: str, repo: str, root: Path) -> str:
     if _is_party_quest(repo, root) or _repo_has_agent_rules(root):
-        return _prepend_context_for(result, root, worktree)
+        return _maybe_prepend_context(result, root=root)
     return result
 
 
@@ -152,10 +148,17 @@ def _run(
     timeout: int = 180,
     max_chars: int = 20_000,
     extra_env: dict[str, str] | None = None,
+    use_git_auth: bool = False,
 ) -> str:
-    run_cwd = cwd if cwd is not None else _active_repo_root()
+    run_cwd = cwd if cwd is not None else REPO_ROOT
     return _runner._run_subprocess(
-        cmd, run_cwd, MCP_DIR, timeout=timeout, max_chars=max_chars, extra_env=extra_env
+        cmd,
+        run_cwd,
+        MCP_DIR,
+        timeout=timeout,
+        max_chars=max_chars,
+        extra_env=extra_env,
+        use_git_auth=use_git_auth,
     )
 
 
@@ -173,11 +176,10 @@ def _current_branch(cwd: Path) -> str:
 
 
 def _resolve_party_quest_root(worktree: str = "") -> Path:
-    """Resolve an explicit worktree override (branch name, 'main', or absolute path)
-    or fall back to the session's active party-quest root."""
+    """Resolve an explicit worktree override (branch name, 'main', or absolute path), defaulting to REPO_ROOT."""
     cleaned = worktree.strip()
-    if not cleaned:
-        return _active_repo_root()
+    if not cleaned or cleaned == "main":
+        return REPO_ROOT
     raw_path = Path(cleaned).expanduser()
     if raw_path.is_absolute():
         resolved = raw_path.resolve()
@@ -190,8 +192,6 @@ def _resolve_party_quest_root(worktree: str = "") -> Path:
         raise ValueError(
             f"Worktree path must be REPO_ROOT or inside an existing worktree under .claude/worktrees: {worktree}"
         )
-    if cleaned == "main":
-        return REPO_ROOT
     target = _validate_ref(cleaned, "worktree name")
     wt_path = (WORKTREES_DIR / target).resolve()
     if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
@@ -226,7 +226,7 @@ def _resolve_git_root(
     """Resolve `repo` to a local directory.
 
     Accepts:
-    - 'party-quest' (or empty): active party-quest root / worktree
+    - 'party-quest' (or empty): REPO_ROOT (or explicit worktree under .claude/worktrees/)
     - 'mcp-bridge': MCP_DIR
     - Any existing absolute / '~' / relative path (resolved to git toplevel when require_git=True)
     - Any directory name found under REPOS_SEARCH_DIRS (default ~/Documents/GitHub, ~/Documents)
@@ -342,12 +342,12 @@ def _stage_paths(
         raw = Path(raw_path).expanduser()
         target = (raw if raw.is_absolute() else base_dir / raw).resolve()
         if not target.is_relative_to(base_dir):
-            label = "MCP_DIR" if _is_mcp_bridge(repo, root) else "active repo root"
+            label = "MCP_DIR" if _is_mcp_bridge(repo, root) else "repo root"
             raise ValueError(f"Path escapes {label}: {raw_path}")
         if is_pq:
             owning_pq = _owning_party_quest_root(target)
             if owning_pq is not None and owning_pq != root:
-                raise ValueError(f"Path is outside active repo root: {raw_path}")
+                raise ValueError(f"Path is outside repo root: {raw_path}")
         rel_path = target.relative_to(base_dir)
         reason = _check_blocked_path(rel_path, target.suffix)
         if reason:
@@ -415,19 +415,20 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
     return True, ""
 
 
-mcp = MCPServer("party-quest-local")
+mcp = MCPServer("mcp-bridge")
 
 
 @mcp.tool()
 def worktree(
-    action: Literal["list", "new", "use", "done"] = "list",
+    action: Literal["list", "new", "done"] = "list",
     branch: str = "",
     base: str = "origin/main",
     repo: str = "party-quest",
 ) -> str:
-    """Manage git worktrees: list, new, use (party-quest active root), or done.
+    """Manage git worktrees: list, new, or done.
 
-    Defaults to party-quest; pass any local repo name or path in `repo` to manage its worktrees.
+    Defaults to party-quest; pass any local repo name or path in `repo`.
+    Stateless across turns: pass `worktree='<branch>'` (or `repo='<worktree_path>'`) on follow-up calls.
     """
     is_pq = repo.strip() in {"", "party-quest"}
     target_root = REPO_ROOT if is_pq else _resolve_git_root(repo)
@@ -435,94 +436,61 @@ def worktree(
         is_pq = True
         target_root = REPO_ROOT
 
-    if not is_pq:
-        wt_dir = (target_root / ".claude/worktrees").resolve()
-        wt_script = target_root / ".agents/bin/worktree.sh"
-        if action == "list":
-            sandbox_desc = "enabled" if _runner._sandbox_enabled() else "disabled"
-            lines = [
-                f"TARGET_ROOT={target_root}",
-                f"ACTIVE_ROOT={_active_repo_root()}",
-                f"MCP_FILE={Path(__file__).resolve()}",
-                f"SANDBOX={sandbox_desc}",
-                f"PID={os.getpid()}",
-                _run(["git", "worktree", "list"], cwd=target_root),
-            ]
-            return _maybe_attach_rules("\n".join(lines), repo, target_root)
-        if action == "new":
-            target = _validate_ref(branch, "branch name", disallow_main=True)
-            base_ref = _validate_ref(base, "base ref")
-            if wt_script.is_file():
-                out = _run(["./.agents/bin/worktree.sh", "new", target, base_ref], cwd=target_root, timeout=120)
-            else:
-                wt_dir.mkdir(parents=True, exist_ok=True)
-                wt_path = (wt_dir / target).resolve()
-                out = _run(["git", "worktree", "add", "-b", target, str(wt_path), base_ref], cwd=target_root, timeout=120)
-            return _maybe_attach_rules(out, repo, target_root)
-        if action == "done":
-            target = _validate_ref(branch, "branch name")
-            if wt_script.is_file():
-                out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=target_root, timeout=120)
-            else:
-                wt_path = (wt_dir / target).resolve()
-                out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120)
-            return _maybe_attach_rules(out, repo, target_root)
-        if action == "use":
-            raise ValueError(
-                "worktree(action='use') sets the default party-quest active worktree; "
-                f"for '{repo}', pass repo='{repo}' (and optional worktree=...) directly to tools."
-            )
-        raise ValueError(f"Invalid worktree action: {action}")
+    wt_dir = WORKTREES_DIR if is_pq else (target_root / ".claude/worktrees").resolve()
+    wt_script = target_root / ".agents/bin/worktree.sh"
 
     if action == "list":
-        sandbox_desc = "enabled" if _runner._sandbox_enabled() else "disabled"
+        root_label = f"REPO_ROOT={REPO_ROOT}" if is_pq else f"TARGET_ROOT={target_root}"
         lines = [
-            f"ACTIVE_ROOT={_active_repo_root()}",
-            f"REPO_ROOT={REPO_ROOT}",
+            root_label,
             f"MCP_FILE={Path(__file__).resolve()}",
-            f"SANDBOX={sandbox_desc}",
             f"PID={os.getpid()}",
-            _run(["git", "worktree", "list"], cwd=REPO_ROOT),
+            _run(["git", "worktree", "list"], cwd=target_root),
         ]
-        return _maybe_prepend_context("\n".join(lines))
+        return _maybe_attach_rules("\n".join(lines), repo, target_root)
 
     if action == "new":
         target = _validate_ref(branch, "branch name", disallow_main=True)
         base_ref = _validate_ref(base, "base ref")
-        out = _run(["./.agents/bin/worktree.sh", "new", target, base_ref], cwd=REPO_ROOT, timeout=120)
-        if out.startswith("exit_code=0\n"):
-            wt_path = (WORKTREES_DIR / target).resolve()
-            if wt_path.is_dir():
-                _set_active_repo_root(wt_path)
-                _STATE.reset_sent_rules()
-                return _maybe_prepend_context(f"{out}\nACTIVE_ROOT={wt_path}")
-        return _maybe_prepend_context(out)
-
-    if action == "use":
-        if not branch.strip() or branch.strip() == "main":
-            _set_active_repo_root(REPO_ROOT)
-            return _maybe_prepend_context(f"ACTIVE_ROOT={REPO_ROOT}")
-        target = _validate_ref(branch, "branch name")
-        wt_path = (WORKTREES_DIR / target).resolve()
-        if not wt_path.is_dir() or not wt_path.is_relative_to(WORKTREES_DIR):
-            raise ValueError(f"Worktree not found: {wt_path}")
-        _set_active_repo_root(wt_path)
-        wt_script = wt_path / ".agents/bin/worktree.sh"
-        if wt_script.is_file():
-            inc_out = _run(["./.agents/bin/worktree.sh", "include"], cwd=wt_path, timeout=30)
-            if not inc_out.startswith("exit_code=0\n"):
-                return _maybe_prepend_context(f"ACTIVE_ROOT={wt_path}\nWARNING: worktree.sh include failed:\n{inc_out}")
-        return _maybe_prepend_context(f"ACTIVE_ROOT={wt_path}")
+        if is_pq or wt_script.is_file():
+            out = _run(
+                ["./.agents/bin/worktree.sh", "new", target, base_ref],
+                cwd=target_root,
+                timeout=120,
+                use_git_auth=True,
+            )
+        else:
+            wt_dir.mkdir(parents=True, exist_ok=True)
+            wt_path = (wt_dir / target).resolve()
+            out = _run(
+                ["git", "worktree", "add", "-b", target, str(wt_path), base_ref],
+                cwd=target_root,
+                timeout=120,
+                use_git_auth=True,
+            )
+        wt_path = (wt_dir / target).resolve()
+        if out.startswith("exit_code=0\n") and wt_path.is_dir():
+            hint = (
+                f"Pass worktree='{target}' (or repo='{wt_path}') on follow-up calls."
+                if is_pq
+                else f"Pass repo='{repo}', worktree='{target}' (or repo='{wt_path}') on follow-up calls."
+            )
+            return _maybe_attach_rules(f"{out}\nWORKTREE_PATH={wt_path}\n{hint}", repo, wt_path)
+        return _maybe_attach_rules(out, repo, target_root)
 
     if action == "done":
         target = _validate_ref(branch, "branch name")
-        wt_path = (WORKTREES_DIR / target).resolve()
-        was_active = _active_repo_root() == wt_path
-        out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=REPO_ROOT, timeout=120)
-        if out.startswith("exit_code=0\n") and was_active:
-            _set_active_repo_root(REPO_ROOT)
-            return _maybe_prepend_context(f"{out}\nACTIVE_ROOT={REPO_ROOT}")
-        return _maybe_prepend_context(out)
+        if is_pq or wt_script.is_file():
+            out = _run(
+                ["./.agents/bin/worktree.sh", "done", target],
+                cwd=target_root,
+                timeout=120,
+                use_git_auth=True,
+            )
+        else:
+            wt_path = (wt_dir / target).resolve()
+            out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
+        return _maybe_attach_rules(out, repo, target_root)
 
     raise ValueError(f"Invalid worktree action: {action}")
 
@@ -583,10 +551,9 @@ def shell(
     """Run a bash command in any local repo/directory (defaults to party-quest).
 
     Pass a repo name (e.g. 'party-quest', 'mcp-bridge', 'felichu.dev') or any local path in `repo`.
-    Strips GH_TOKEN, wraps in macOS sandbox-exec when available, blocks review.py/agy, and enforces
-    repo hooks (.agents/hooks/no-pkill.py, .githooks/) when present in the target repo.
-    If the command is still running after wait_seconds (or background=True), returns a job_id to poll
-    or kill via shell_job so long commands never hit MCP timeouts.
+    Strips GH_TOKEN, blocks review.py/agy, and enforces repo hooks (.agents/hooks/no-pkill.py,
+    .githooks/) when present in the target repo. If the command is still running after wait_seconds
+    (or background=True), returns a job_id to poll or kill via shell_job within the same turn.
     """
     cleaned = command.strip()
     if not cleaned:
@@ -597,15 +564,11 @@ def shell(
 
     allowed, pre_notes, block_reason = _check_shell_guards(cleaned, run_cwd, root, repo)
     if not allowed:
-        return _maybe_attach_rules(block_reason, repo, root, worktree)
+        return _maybe_attach_rules(block_reason, repo, root)
 
     _runner._prune_shell_jobs()
     env, secrets = _session._shell_env(MCP_DIR)
-    if _runner._sandbox_enabled():
-        profile = _runner._build_sandbox_profile(root, repo, repo_root=REPO_ROOT, mcp_dir=MCP_DIR)
-        argv = ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", cleaned]
-    else:
-        argv = ["/bin/bash", "-lc", cleaned]
+    argv = ["/bin/bash", "-lc", cleaned]
 
     try:
         proc = subprocess.Popen(
@@ -621,7 +584,7 @@ def shell(
         )
     except OSError as err:
         out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
-        return _maybe_attach_rules(out, repo, root, worktree)
+        return _maybe_attach_rules(out, repo, root)
 
     job_id = uuid.uuid4().hex[:10]
     job = _runner._ShellJob(job_id, cleaned, run_cwd, repo, root, worktree, proc, secrets)
@@ -637,7 +600,7 @@ def shell(
     if done:
         with _runner._SHELL_JOBS_LOCK:
             _runner._SHELL_JOBS.pop(job_id, None)
-    return _maybe_attach_rules(res, repo, root, worktree)
+    return _maybe_attach_rules(res, repo, root)
 
 
 @mcp.tool()
@@ -646,7 +609,7 @@ def shell_job(
     action: Literal["poll", "kill"] = "poll",
     wait_seconds: int = 25,
 ) -> str:
-    """Poll output/completion of a background shell job or kill it."""
+    """Poll output/completion of a background shell job or kill it (within the same turn)."""
     jid = job_id.strip()
     with _runner._SHELL_JOBS_LOCK:
         job = _runner._SHELL_JOBS.get(jid)
@@ -697,15 +660,15 @@ def git_commit(
     has_pre_commit = (root / ".githooks/pre-commit").is_file()
     ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR)
     if not ok_hook:
-        return _maybe_attach_rules(hook_note, repo, root, worktree)
+        return _maybe_attach_rules(hook_note, repo, root)
     add_out = _stage_paths(root, repo, paths)
     if not add_out.startswith("exit_code=0\n"):
-        return _maybe_attach_rules(f"Refused: git add failed:\n{add_out}", repo, root, worktree)
+        return _maybe_attach_rules(f"Refused: git add failed:\n{add_out}", repo, root)
     # Skip re-running .githooks/pre-commit inside git commit when we just ran it above.
     commit_cmd = ["git", "commit", "--no-verify", "-m", message] if has_pre_commit else ["git", "commit", "-m", message]
     out = _run(commit_cmd, cwd=root)
     res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
-    return _maybe_attach_rules(res, repo, root, worktree)
+    return _maybe_attach_rules(res, repo, root)
 
 
 @mcp.tool()
@@ -716,7 +679,7 @@ def git_fetch(
     repo: str = "party-quest",
     worktree: str = "",
 ) -> str:
-    """Fetch remote refs from a git remote without modifying the working tree in any local git repo."""
+    """Fetch remote refs from a git remote (authenticating github.com HTTPS via GH_TOKEN) in any local git repo."""
     root = _resolve_git_root(repo, worktree=worktree)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
@@ -727,8 +690,8 @@ def git_fetch(
     target_ref = ref.strip()
     if target_ref:
         cmd.append(_validate_ref(target_ref, "ref"))
-    out = _run(cmd, cwd=root, timeout=60)
-    return _maybe_attach_rules(out, repo, root, worktree)
+    out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
+    return _maybe_attach_rules(out, repo, root)
 
 
 @mcp.tool()
@@ -739,7 +702,7 @@ def git_push(
     repo: str = "party-quest",
     worktree: str = "",
 ) -> str:
-    """Run repo pre-push hooks (when configured), then push the current (or specified) branch in any local git repo."""
+    """Run repo pre-push hooks (when configured), then push the current (or specified) branch (using GH_TOKEN for github.com HTTPS)."""
     root = _resolve_git_root(repo, worktree=worktree)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
@@ -761,17 +724,15 @@ def git_push(
         if force_with_lease:
             cmd.append("--force-with-lease")
         cmd.extend(["--", remote, target_branch])
-        out = _run(cmd, cwd=MCP_DIR if is_mcp else root, timeout=60)
-        return _maybe_attach_rules(out, repo, root, worktree)
+        out = _run(cmd, cwd=MCP_DIR if is_mcp else root, timeout=60, use_git_auth=True)
+        return _maybe_attach_rules(out, repo, root)
 
     if target_branch in {"main", "master", "HEAD"}:
-        return _maybe_attach_rules(
-            f"Refused: cannot push '{target_branch}'. Use a feature branch.", repo, root, worktree
-        )
+        return _maybe_attach_rules(f"Refused: cannot push '{target_branch}'. Use a feature branch.", repo, root)
     target_branch = _validate_ref(target_branch, "branch name")
     ok_hook, hook_note = _hooks._run_pre_push_hook(target_branch, root, MCP_DIR)
     if not ok_hook:
-        return _maybe_attach_rules(hook_note, repo, root, worktree)
+        return _maybe_attach_rules(hook_note, repo, root)
     # Skip re-running .githooks/pre-push inside git push when we just ran it above.
     push_cmd = ["git", "push", "-u"]
     if has_pre_push:
@@ -779,188 +740,31 @@ def git_push(
     if force_with_lease:
         push_cmd.append("--force-with-lease")
     push_cmd.extend(["--", remote, target_branch])
-    out = _run(push_cmd, cwd=root, timeout=60)
+    out = _run(push_cmd, cwd=root, timeout=60, use_git_auth=True)
     if not out.startswith("exit_code=0\n"):
         out = _hooks._append_mcp_review_hint(out)
     res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
-    return _maybe_attach_rules(res, repo, root, worktree)
+    return _maybe_attach_rules(res, repo, root)
 
 
-@mcp.tool()
-def create_pr(
-    title: str,
-    body: str,
-    base: str = "main",
-    draft: bool = False,
-    head: str = "",
-    repo: str = "party-quest",
-    worktree: str = "",
-) -> str:
-    """Open a GitHub PR via the REST API for any local repo or 'owner/repo' slug (runs pre-push gate when configured)."""
-    root, slug = _resolve_github_target(repo, worktree=worktree)
-
-    def _finish(text: str) -> str:
-        return _maybe_attach_rules(text, repo, root, worktree) if root is not None else text
-
-    if head.strip():
-        raw_head = head.strip()
-        if raw_head.startswith("refs/heads/"):
-            raw_head = raw_head[len("refs/heads/") :]
-        branch = _validate_ref(raw_head, "head branch")
-    elif root is not None:
-        branch = _current_branch(root)
-    else:
-        raise ValueError("head branch is required when creating a PR with a remote 'owner/repo' slug")
-
-    if branch in {"main", "master", "HEAD"}:
-        return _finish(f"Refused: currently on '{branch}'. Switch to a feature branch first.")
-    base_ref = _validate_ref(base, "base branch")
-
-    hook_note = ""
-    if root is not None and not draft and (_is_party_quest(repo, root) or (root / ".githooks/pre-push").is_file()):
-        ok_hook, hook_note = _hooks._run_pre_push_hook(branch, root, MCP_DIR)
-        if not ok_hook:
-            return _finish(hook_note)
-
-    out = (
-        _gh._create_github_pr_api(root, branch, base_ref, title, body, draft, slug=slug)
-        if slug is not None
-        else _gh._create_github_pr_api(root, branch, base_ref, title, body, draft)
-    )
-    res = f"{hook_note}\n{out}".strip() if hook_note else out
-    return _finish(res)
-
-
-@mcp.tool()
-def update_pr(
+def _pr_view(
+    root: Path | None,
+    slug: str | None,
+    *,
     number: int,
-    title: str = "",
-    body: str | None = None,
-    base: str = "",
-    draft: bool | None = None,
-    repo: str = "party-quest",
-    worktree: str = "",
+    state: Literal["open", "closed", "all"],
+    base: str,
+    head: str,
+    limit: int,
+    include_files: bool,
+    include_comments: bool,
+    include_diff: bool,
 ) -> str:
-    """Update an existing GitHub PR's title, body, base branch, or draft status for any local repo or 'owner/repo' slug."""
-    if number <= 0:
-        raise ValueError("number must be > 0")
-    root, slug = _resolve_github_target(repo, worktree=worktree)
-    slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
-
-    patch_payload: dict[str, object] = {}
-    if title.strip():
-        patch_payload["title"] = title
-    if body is not None:
-        patch_payload["body"] = body
-    if base.strip():
-        patch_payload["base"] = _validate_ref(base, "base branch")
-    if not patch_payload and draft is None:
-        raise ValueError("Provide at least one of title, body, base, or draft to update")
-
-    def _finish(text: str) -> str:
-        return _maybe_attach_rules(text, repo, root, worktree) if root is not None else text
-
-    pr_dict: dict = {}
-    pre_notes: list[str] = []
-    has_review_gate = root is not None and (_is_party_quest(repo, root) or (root / ".githooks/pre-push").is_file())
-    needs_pr_gate_check = has_review_gate and (draft is False or "base" in patch_payload)
-    if needs_pr_gate_check:
-        ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}", **slug_kw)
-        if not ok_get:
-            return _finish(str(get_data))
-        if isinstance(get_data, dict):
-            pr_dict = get_data
-        current_draft = bool(pr_dict.get("draft"))
-        head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
-        current_base = ((pr_dict.get("base") or {}).get("ref") or "").strip()
-        effective_base = str(patch_payload.get("base") or current_base)
-        transitioning_ready = draft is False and current_draft
-        effective_draft = current_draft if draft is None else draft
-        retargeting_non_draft = (
-            "base" in patch_payload
-            and str(patch_payload["base"]) != current_base
-            and not effective_draft
-        )
-        if transitioning_ready or retargeting_non_draft:
-            if not head_ref or not effective_base:
-                return _finish(f"Refused: PR #{number} response missing head/base ref for review gate.")
-            assert root is not None
-            ok_hook, hook_note = _hooks._run_pre_push_hook(head_ref, root, MCP_DIR)
-            if not ok_hook:
-                return _finish(hook_note)
-            if hook_note:
-                pre_notes.append(hook_note)
-
-    rest_patched = False
-    if patch_payload:
-        ok, data = _gh._github_api_request(
-            root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30, **slug_kw
-        )
-        if not ok:
-            return _finish(str(data))
-        rest_patched = True
-        if isinstance(data, dict):
-            pr_dict = data
-
-    if draft is not None:
-        if not pr_dict:
-            ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}", **slug_kw)
-            if not ok_get:
-                return _finish(str(get_data))
-            if isinstance(get_data, dict):
-                pr_dict = get_data
-        current_draft = pr_dict.get("draft")
-        node_id = (pr_dict.get("node_id") or "").strip()
-        if current_draft is not draft:
-            prefix = (
-                "Note: PR metadata (title/body/base) was updated via REST PATCH, "
-                "but the draft status toggle failed.\n"
-                if rest_patched
-                else ""
-            )
-            if not node_id:
-                return _finish(f"{prefix}exit_code=1\nPR #{number} response missing node_id for draft status update.")
-            mutation = (
-                "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
-                "{ pullRequest { isDraft url } } }"
-                if draft
-                else "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
-                "{ pullRequest { isDraft url } } }"
-            )
-            ok_gql, gql_data = _gh._github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
-            if not ok_gql:
-                return _finish(f"{prefix}{gql_data}")
-
-    url = (pr_dict.get("html_url") or "").strip()
-    out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
-    if pre_notes:
-        out = "\n".join(pre_notes + [out]).strip()
-    return _finish(out)
-
-
-@mcp.tool()
-def view_prs(
-    number: int = 0,
-    state: Literal["open", "closed", "all"] = "open",
-    base: str = "",
-    head: str = "",
-    limit: int = 20,
-    include_files: bool = False,
-    include_comments: bool = False,
-    include_diff: bool = False,
-    repo: str = "party-quest",
-    worktree: str = "",
-) -> str:
-    """List GitHub PRs (number=0) or view details for a specific PR (number>0) for any local repo or 'owner/repo' slug."""
     if number < 0:
         raise ValueError("number must be >= 0")
     if limit < 1 or limit > 100:
         raise ValueError("limit must be between 1 and 100")
-    root, slug = _resolve_github_target(repo, worktree=worktree)
     slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
-
-    def _finish(text: str) -> str:
-        return _maybe_attach_rules(text, repo, root, worktree) if root is not None else text
 
     if number == 0:
         params: dict[str, str | int] = {"state": state, "per_page": limit}
@@ -979,12 +783,11 @@ def view_prs(
                 owner_part = resolved_slug.split("/", 1)[0] if resolved_slug and "/" in resolved_slug else ""
                 params["head"] = f"{owner_part}:{branch_part}" if owner_part else branch_part
         ok, data = _gh._github_api_get(root, "pulls", params=params, **slug_kw)
-        out = str(data) if not ok else _format_pr_list(data if isinstance(data, list) else [], state)
-        return _finish(out)
+        return str(data) if not ok else _format_pr_list(data if isinstance(data, list) else [], state)
 
     ok, pr_data = _gh._github_api_get(root, f"pulls/{number}", **slug_kw)
     if not ok:
-        return _finish(str(pr_data))
+        return str(pr_data)
     pr_dict = pr_data if isinstance(pr_data, dict) else {}
 
     full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
@@ -1018,7 +821,7 @@ def view_prs(
     if include_files:
         ok_f, f_data = fetched["files"]
         if not ok_f:
-            return _finish(str(f_data))
+            return str(f_data)
         files = f_data if isinstance(f_data, list) else []
 
     reviews: list[dict] | None = None
@@ -1028,7 +831,7 @@ def view_prs(
         for req_key in ("reviews", "review_comments", "issue_comments"):
             ok_c, c_data = fetched[req_key]
             if not ok_c:
-                return _finish(str(c_data))
+                return str(c_data)
         reviews = fetched["reviews"][1] if isinstance(fetched["reviews"][1], list) else []
         review_comments = fetched["review_comments"][1] if isinstance(fetched["review_comments"][1], list) else []
         issue_comments = fetched["issue_comments"][1] if isinstance(fetched["issue_comments"][1], list) else []
@@ -1043,41 +846,238 @@ def view_prs(
     if include_diff:
         ok_d, d_data = fetched["diff"]
         if not ok_d:
-            return _finish(str(d_data))
+            return str(d_data)
         diff = str(d_data)
 
-    return _finish(
-        _format_pr_detail(
-            pr_dict,
-            files=files,
-            reviews=reviews,
-            review_comments=review_comments,
-            issue_comments=issue_comments,
-            check_runs=check_runs,
-            diff=diff,
-        )
+    return _format_pr_detail(
+        pr_dict,
+        files=files,
+        reviews=reviews,
+        review_comments=review_comments,
+        issue_comments=issue_comments,
+        check_runs=check_runs,
+        diff=diff,
     )
 
 
-@mcp.tool()
-def stack_link(top_branch: str = "", repo: str = "party-quest", worktree: str = "") -> str:
-    """Link a stack of open GitHub PRs bottom-to-top via the GitHub REST API for any local repo or 'owner/repo' slug."""
-    root, slug = _resolve_github_target(repo, worktree=worktree)
-    if top_branch.strip():
-        raw_branch = top_branch.strip()
+def _pr_create(
+    root: Path | None,
+    slug: str | None,
+    repo: str,
+    *,
+    title: str,
+    body: str | None,
+    base: str,
+    head: str,
+    draft: bool | None,
+) -> str:
+    if not title.strip():
+        raise ValueError("title is required when action='create'")
+    if head.strip():
+        raw_head = head.strip()
+        if raw_head.startswith("refs/heads/"):
+            raw_head = raw_head[len("refs/heads/") :]
+        branch = _validate_ref(raw_head, "head branch")
     elif root is not None:
-        raw_branch = _current_branch(root)
+        branch = _current_branch(root)
     else:
-        raise ValueError("top_branch is required when linking a stack with a remote 'owner/repo' slug")
+        raise ValueError("head branch is required when creating a PR with a remote 'owner/repo' slug")
+
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+    base_ref = _validate_ref(base.strip() or "main", "base branch")
+    is_draft = bool(draft) if draft is not None else False
+    body_text = "" if body is None else body
+
+    hook_note = ""
+    if root is not None and not is_draft and (_is_party_quest(repo, root) or (root / ".githooks/pre-push").is_file()):
+        ok_hook, hook_note = _hooks._run_pre_push_hook(branch, root, MCP_DIR)
+        if not ok_hook:
+            return hook_note
+
+    out = (
+        _gh._create_github_pr_api(root, branch, base_ref, title, body_text, is_draft, slug=slug)
+        if slug is not None
+        else _gh._create_github_pr_api(root, branch, base_ref, title, body_text, is_draft)
+    )
+    return f"{hook_note}\n{out}".strip() if hook_note else out
+
+
+def _pr_update(
+    root: Path | None,
+    slug: str | None,
+    repo: str,
+    *,
+    number: int,
+    title: str,
+    body: str | None,
+    base: str,
+    draft: bool | None,
+) -> str:
+    if number <= 0:
+        raise ValueError("number must be > 0 when action='update'")
+    slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
+
+    patch_payload: dict[str, object] = {}
+    if title.strip():
+        patch_payload["title"] = title
+    if body is not None:
+        patch_payload["body"] = body
+    if base.strip():
+        patch_payload["base"] = _validate_ref(base, "base branch")
+    if not patch_payload and draft is None:
+        raise ValueError("Provide at least one of title, body, base, or draft to update")
+
+    pr_dict: dict = {}
+    pre_notes: list[str] = []
+    has_review_gate = root is not None and (_is_party_quest(repo, root) or (root / ".githooks/pre-push").is_file())
+    needs_pr_gate_check = has_review_gate and (draft is False or "base" in patch_payload)
+    if needs_pr_gate_check:
+        ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}", **slug_kw)
+        if not ok_get:
+            return str(get_data)
+        if isinstance(get_data, dict):
+            pr_dict = get_data
+        current_draft = bool(pr_dict.get("draft"))
+        head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
+        current_base = ((pr_dict.get("base") or {}).get("ref") or "").strip()
+        effective_base = str(patch_payload.get("base") or current_base)
+        transitioning_ready = draft is False and current_draft
+        effective_draft = current_draft if draft is None else draft
+        retargeting_non_draft = (
+            "base" in patch_payload
+            and str(patch_payload["base"]) != current_base
+            and not effective_draft
+        )
+        if transitioning_ready or retargeting_non_draft:
+            if not head_ref or not effective_base:
+                return f"Refused: PR #{number} response missing head/base ref for review gate."
+            assert root is not None
+            ok_hook, hook_note = _hooks._run_pre_push_hook(head_ref, root, MCP_DIR)
+            if not ok_hook:
+                return hook_note
+            if hook_note:
+                pre_notes.append(hook_note)
+
+    rest_patched = False
+    if patch_payload:
+        ok, data = _gh._github_api_request(
+            root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30, **slug_kw
+        )
+        if not ok:
+            return str(data)
+        rest_patched = True
+        if isinstance(data, dict):
+            pr_dict = data
+
+    if draft is not None:
+        if not pr_dict:
+            ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}", **slug_kw)
+            if not ok_get:
+                return str(get_data)
+            if isinstance(get_data, dict):
+                pr_dict = get_data
+        current_draft = pr_dict.get("draft")
+        node_id = (pr_dict.get("node_id") or "").strip()
+        if current_draft is not draft:
+            prefix = (
+                "Note: PR metadata (title/body/base) was updated via REST PATCH, "
+                "but the draft status toggle failed.\n"
+                if rest_patched
+                else ""
+            )
+            if not node_id:
+                return f"{prefix}exit_code=1\nPR #{number} response missing node_id for draft status update."
+            mutation = (
+                "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+                "{ pullRequest { isDraft url } } }"
+                if draft
+                else "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+                "{ pullRequest { isDraft url } } }"
+            )
+            ok_gql, gql_data = _gh._github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
+            if not ok_gql:
+                return f"{prefix}{gql_data}"
+
+    url = (pr_dict.get("html_url") or "").strip()
+    out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
+    if pre_notes:
+        out = "\n".join(pre_notes + [out]).strip()
+    return out
+
+
+def _pr_stack_link(root: Path | None, slug: str | None, *, top_branch: str, head: str) -> str:
+    raw_branch = top_branch.strip() or head.strip()
+    if not raw_branch:
+        if root is not None:
+            raw_branch = _current_branch(root)
+        else:
+            raise ValueError("top_branch is required when linking a stack with a remote 'owner/repo' slug")
     if raw_branch.startswith("refs/heads/"):
         raw_branch = raw_branch[len("refs/heads/") :]
     branch = _validate_ref(raw_branch, "top branch", disallow_main=True)
-    out = (
+    return (
         _gh._link_pr_stack_api(root, branch, slug=slug)
         if slug is not None
         else _gh._link_pr_stack_api(root, branch)
     )
-    return _maybe_attach_rules(out, repo, root, worktree) if root is not None else out
+
+
+@mcp.tool()
+def pr(
+    action: Literal["view", "create", "update", "stack_link"] = "view",
+    number: int = 0,
+    title: str = "",
+    body: str | None = None,
+    base: str = "",
+    head: str = "",
+    draft: bool | None = None,
+    state: Literal["open", "closed", "all"] = "open",
+    limit: int = 20,
+    include_files: bool = False,
+    include_comments: bool = False,
+    include_diff: bool = False,
+    top_branch: str = "",
+    repo: str = "party-quest",
+    worktree: str = "",
+) -> str:
+    """Manage GitHub PRs via REST/GraphQL for any local repo or remote 'owner/repo' slug.
+
+    Actions:
+    - 'view': list PRs (number=0) or inspect a PR (number>0) with optional files/comments/diff + CI checks.
+    - 'create': open a PR (title required; base defaults to 'main'; runs pre-push gate when non-draft & configured).
+    - 'update': edit title/body/base/draft on PR `number` (runs pre-push gate when marking ready or retargeting).
+    - 'stack_link': link a stack of open PRs bottom-to-top from `top_branch` (or current branch).
+    """
+    root, slug = _resolve_github_target(repo, worktree=worktree)
+
+    def _finish(text: str) -> str:
+        return _maybe_attach_rules(text, repo, root) if root is not None else text
+
+    if action == "view":
+        out = _pr_view(
+            root,
+            slug,
+            number=number,
+            state=state,
+            base=base,
+            head=head,
+            limit=limit,
+            include_files=include_files,
+            include_comments=include_comments,
+            include_diff=include_diff,
+        )
+        return _finish(out)
+    if action == "create":
+        out = _pr_create(root, slug, repo, title=title, body=body, base=base, head=head, draft=draft)
+        return _finish(out)
+    if action == "update":
+        out = _pr_update(root, slug, repo, number=number, title=title, body=body, base=base, draft=draft)
+        return _finish(out)
+    if action == "stack_link":
+        out = _pr_stack_link(root, slug, top_branch=top_branch, head=head)
+        return _finish(out)
+    raise ValueError(f"Invalid pr action: {action}")
 
 
 @mcp.tool()
@@ -1094,7 +1094,7 @@ def review(
     branch = _current_branch(active_root)
     if branch in {"main", "master", "HEAD"}:
         return _maybe_attach_rules(
-            f"Refused: currently on '{branch}'. Switch to a feature branch first.", repo, active_root, worktree
+            f"Refused: currently on '{branch}'. Switch to a feature branch first.", repo, active_root
         )
     base_ref = _validate_ref(base, "base ref")
     try:
@@ -1105,7 +1105,6 @@ def review(
             f"Refused: {active_root} does not configure .agents/ review scripts (config.py / review_store.py).",
             repo,
             active_root,
-            worktree,
         )
     try:
         tip = subprocess.check_output(
@@ -1126,9 +1125,7 @@ def review(
             cmd.extend([prev, os.path.join(cfg.REVIEWED_DIR, prev + cfg.REPORT_SUFFIX)])
         ctx_out = _run(cmd, cwd=active_root, timeout=120, max_chars=120_000)
         if not ctx_out.startswith("exit_code=0\n"):
-            return _maybe_attach_rules(
-                f"Refused: review-context.sh failed:\n{ctx_out}", repo, active_root, worktree
-            )
+            return _maybe_attach_rules(f"Refused: review-context.sh failed:\n{ctx_out}", repo, active_root)
         reviewer_md_path = active_root / ".agents/agents/reviewer.md"
         reviewer_md = (
             _strip_frontmatter_tools(
@@ -1189,7 +1186,7 @@ def review(
             rel_rule = rule_path.relative_to(active_root).as_posix()
             parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
         parts.append(f"== review-context.sh ==\n{ctx_out}")
-        return _maybe_attach_rules("\n\n".join(parts), repo, active_root, worktree)
+        return _maybe_attach_rules("\n\n".join(parts), repo, active_root)
 
     if action == "record":
         cleaned = report.strip()
@@ -1197,12 +1194,12 @@ def review(
             raise ValueError("report must be non-empty when action='record'")
         ok, msg = store.record_review_report(str(active_root), branch, base_ref, cleaned, expected_sha=tip)
         if not ok:
-            return _maybe_attach_rules(f"Refused: {msg}", repo, active_root, worktree)
+            return _maybe_attach_rules(f"Refused: {msg}", repo, active_root)
         has_blocking_fn = getattr(cfg, "has_blocking_findings", lambda t: cfg.BLOCKING_TAG in t)
         blocking = has_blocking_fn(cleaned)
         status = "has blocking findings" if blocking else "clean (no blocking findings)"
         return _maybe_attach_rules(
-            f"Recorded review for {branch}@{tip} against {base_ref} ({status}).", repo, active_root, worktree
+            f"Recorded review for {branch}@{tip} against {base_ref} ({status}).", repo, active_root
         )
 
     raise ValueError(f"Invalid review action: {action}")

@@ -1,5 +1,6 @@
-"""Unit tests for session.py (in-memory session state, env scrubbing, worktree isolation) (runnable via pytest or python -m unittest)."""
+"""Unit tests for session.py (git HTTPS auth env, secret scrubbing, stateless worktree resolution) (runnable via pytest or python -m unittest)."""
 
+import base64
 import concurrent.futures
 import os
 import tempfile
@@ -9,7 +10,6 @@ from unittest import mock
 
 import party_quest_mcp as pqm
 import session
-import shell_runner
 import text_utils
 
 
@@ -42,7 +42,7 @@ class RefAndScrubTests(unittest.TestCase):
             self.assertEqual(scrubbed, "fatal: auth failed for [REDACTED]")
 
 
-class SessionStateAndWorktreeTests(unittest.TestCase):
+class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
@@ -52,11 +52,9 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
         self.wt_b = self.worktrees / "feat-b"
         for d in (self.root, self.wt_a, self.wt_b):
             d.mkdir(parents=True)
-        self.state = session.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.worktrees),
-            mock.patch.object(pqm, "_STATE", self.state),
         ]
         for p in self._patches:
             p.start()
@@ -66,56 +64,76 @@ class SessionStateAndWorktreeTests(unittest.TestCase):
             p.stop()
         self._tmp.cleanup()
 
-    def test_in_memory_active_worktree_is_thread_safe_and_isolated_per_instance(self) -> None:
-        pqm._set_active_repo_root(self.wt_a)
-        valid_roots = {self.wt_a, self.wt_b}
-        seen_invalid: list[Path] = []
+    def test_git_auth_env_injects_extra_header_preserves_count_and_scrubs_b64(self) -> None:
+        token = "ghp_test_token_12345"
+        expected_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
 
-        def writer() -> None:
-            for i in range(40):
-                pqm._set_active_repo_root(self.wt_a if i % 2 == 0 else self.wt_b)
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": token}, clear=True),
+            mock.patch.object(session, "_load_mcp_env", return_value={}),
+        ):
+            env, secrets = session._git_auth_env(pqm.MCP_DIR)
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraHeader")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], f"Authorization: Basic {expected_b64}")
+        self.assertEqual(secrets["_GH_BASIC_AUTH_B64"], expected_b64)
+        self.assertEqual(
+            session._scrub(f"Authorization: Basic {expected_b64} ({token})", secrets),
+            "Authorization: Basic [REDACTED] ([REDACTED])",
+        )
 
-        def reader() -> None:
-            for _ in range(80):
-                got = pqm._active_repo_root()
-                if got not in valid_roots:
-                    seen_invalid.append(got)
+        # Appends after existing GIT_CONFIG_COUNT without clobbering prior entries
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "foo.bar"},
+                clear=True,
+            ),
+            mock.patch.object(session, "_load_mcp_env", return_value={}),
+        ):
+            env2, _ = session._git_auth_env(pqm.MCP_DIR)
+        self.assertEqual(env2["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(env2["GIT_CONFIG_KEY_0"], "foo.bar")
+        self.assertEqual(env2["GIT_CONFIG_KEY_2"], "http.https://github.com/.extraHeader")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futs = [pool.submit(writer), pool.submit(reader), pool.submit(reader)]
-            for f in futs:
-                f.result()
+        # Without a token, still sets GIT_TERMINAL_PROMPT=0 and adds no extraHeader
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(session, "_load_mcp_env", return_value={}),
+        ):
+            env3, secrets3 = session._git_auth_env(pqm.MCP_DIR)
+        self.assertEqual(env3["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotIn("GIT_CONFIG_COUNT", env3)
+        self.assertNotIn("_GH_BASIC_AUTH_B64", secrets3)
 
-        self.assertEqual(seen_invalid, [])
+    def test_in_turn_rule_digest_dedup_is_thread_safe(self) -> None:
+        with mock.patch.object(pqm, "_SENT_RULE_DIGESTS", set()):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(lambda _: pqm._claim_rule_digest("same-digest"), range(24)))
+            self.assertEqual(results.count(True), 1)
+            self.assertEqual(results.count(False), 23)
+            self.assertTrue(pqm._claim_rule_digest("other-digest"))
 
-        # A fresh SessionState (new chat/server process) starts at REPO_ROOT and gets fresh rules
-        other = session.SessionState(lambda: pqm.REPO_ROOT, lambda: pqm.WORKTREES_DIR)
-        self.assertEqual(other.active_repo_root(), self.root)
-        self.assertTrue(self.state.claim_context_digest("d1"))
-        self.assertFalse(self.state.claim_context_digest("d1"))
-        self.assertTrue(other.claim_context_digest("d1"))
-        self.state.reset_sent_rules()
-        self.assertTrue(self.state.claim_context_digest("d1"))
-
-    def test_worktree_override_isolates_shell_without_mutating_active_root(self) -> None:
+    def test_stateless_worktree_resolution_defaults_to_repo_root_and_accepts_overrides(self) -> None:
         (self.root / "f.txt").write_text("main-content\n", encoding="utf-8")
         (self.wt_a / "f.txt").write_text("wt-a-content\n", encoding="utf-8")
         (self.wt_b / "f.txt").write_text("wt-b-content\n", encoding="utf-8")
-        pqm._set_active_repo_root(self.wt_a)
 
-        with (
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
-        ):
+        self.assertEqual(pqm._resolve_party_quest_root(""), self.root)
+        self.assertEqual(pqm._resolve_party_quest_root("main"), self.root)
+        self.assertEqual(pqm._resolve_party_quest_root("feat-a"), self.wt_a)
+        self.assertEqual(pqm._resolve_party_quest_root(str(self.wt_b)), self.wt_b)
+
+        with mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s):
             out_b = pqm.shell("cat f.txt", worktree="feat-b")
             self.assertIn("wt-b-content", out_b)
-            self.assertEqual(pqm._active_repo_root(), self.wt_a)
 
-            out_main = pqm.shell("cat f.txt", worktree="main")
-            self.assertIn("main-content", out_main)
+            out_default = pqm.shell("cat f.txt")
+            self.assertIn("main-content", out_default)
 
-            out_abs = pqm.shell("cat f.txt", worktree=str(self.wt_b))
-            self.assertIn("wt-b-content", out_abs)
+            out_abs = pqm.shell("cat f.txt", worktree=str(self.wt_a))
+            self.assertIn("wt-a-content", out_abs)
 
         with self.assertRaises(ValueError):
             pqm._resolve_party_quest_root("does-not-exist")

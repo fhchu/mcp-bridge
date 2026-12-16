@@ -74,7 +74,7 @@ def _github_http_json(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": accept,
-        "User-Agent": "party-quest-mcp",
+        "User-Agent": "mcp-bridge",
     }
     if extra_headers:
         headers.update(extra_headers)

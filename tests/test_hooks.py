@@ -1,4 +1,4 @@
-"""Unit tests for hooks.py (git hooks, always-on context, review hooks) (runnable via pytest or python -m unittest)."""
+"""Unit tests for hooks.py (git hooks, compact rules pointer, review hooks) (runnable via pytest or python -m unittest)."""
 
 import tempfile
 import unittest
@@ -9,28 +9,48 @@ import github_api
 import hooks
 import party_quest_mcp as pqm
 import shell_parser
-import shell_runner
-import text_utils
 
 
 class AlwaysOnContextTests(unittest.TestCase):
-    def test_always_on_context_uses_connected_folders_notes_and_skips_broken_symlinks(self) -> None:
+    def test_compact_repo_rules_pointer_and_party_quest_scoping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".agents/rules").mkdir(parents=True)
             (root / ".agents/skills/s1").mkdir(parents=True)
-            (root / ".agents/AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / ".agents/AGENTS.md").write_text("# Agents\nHuge body text should not be inlined.\n", encoding="utf-8")
+            (root / ".agents/rules/workflow.md").write_text(
+                "---\ntrigger: always_on\n---\n# Workflow body\n", encoding="utf-8"
+            )
             (root / ".agents/rules/ui.md").write_text(
                 '---\ntrigger: model_decision\ndescription: "UI rules"\n---\n# UI\n', encoding="utf-8"
             )
+            (root / ".agents/skills/s1/SKILL.md").write_text("# Skill\n", encoding="utf-8")
             (root / ".agents/rules/broken.md").symlink_to(root / "nonexistent.md")
-            (root / ".agents/skills/s1/SKILL.md").symlink_to(root / "nonexistent2.md")
-            ctx = hooks._load_always_on_context(root)
-        self.assertIn("# Agents", ctx)
-        self.assertIn("client:view_file", ctx)
-        self.assertIn("client:replace_file_content", ctx)
-        self.assertNotIn("STAGED_IMAGE", ctx)
-        self.assertNotIn("blocked by client policy", ctx)
+
+            ctx_pq = hooks._load_always_on_context(root, is_party_quest=True)
+            ctx_other = hooks._load_always_on_context(root, is_party_quest=False)
+
+            (root / ".agents/bin").mkdir(parents=True)
+            (root / ".agents/bin/review.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            ctx_other_with_rev = hooks._load_always_on_context(root, is_party_quest=False)
+
+        self.assertTrue(ctx_pq.startswith(f'<repo_rules root="{root}">\n'))
+        self.assertTrue(ctx_pq.endswith("</repo_rules>\n\n"))
+        self.assertNotIn("<party_quest_repo_rules>", ctx_pq)
+        self.assertNotIn("Huge body text should not be inlined.", ctx_pq)
+        self.assertIn(".agents/AGENTS.md", ctx_pq)
+        self.assertIn(".agents/rules/workflow.md", ctx_pq)
+        self.assertIn(".agents/rules/ui.md", ctx_pq)
+        self.assertIn(".agents/skills/s1/SKILL.md", ctx_pq)
+        self.assertIn("client:view_file", ctx_pq)
+        self.assertIn("review(action='context')", ctx_pq)
+        self.assertIn("ui-gallery.sh", ctx_pq)
+
+        # Non-party-quest repos omit Godot UI gallery instructions and only mention review() if review.py exists
+        self.assertNotIn("ui-gallery.sh", ctx_other)
+        self.assertNotIn("review(action='context')", ctx_other)
+        self.assertNotIn("ui-gallery.sh", ctx_other_with_rev)
+        self.assertIn("review(action='context')", ctx_other_with_rev)
 
 
 class GitHooksWorkflowTests(unittest.TestCase):
@@ -52,7 +72,6 @@ class GitHooksWorkflowTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
             ):
                 blocked = pqm.shell("pkill -f dev.sh")
                 self.assertEqual(blocked, "Blocked: no pkill")
@@ -114,10 +133,10 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(pqm, "_run") as run_mock,
             ):
                 out_push = pqm.git_push(remote="origin", branch="feat/demo")
-                out_pr = pqm.create_pr("Title", "Body", base="main", draft=False)
+                out_pr = pqm.pr(action="create", title="Title", body="Body", base="main", draft=False)
                 draft_pr = {"draft": True, "head": {"ref": "feat/demo"}, "base": {"ref": "main"}}
                 with mock.patch.object(github_api, "_github_api_get", return_value=(True, draft_pr)):
-                    out_upd = pqm.update_pr(number=7, draft=False)
+                    out_upd = pqm.pr(action="update", number=7, draft=False)
 
             for out in (out_push, out_pr, out_upd):
                 self.assertIn(f"refs/heads/feat/demo {sha}", out)
@@ -125,7 +144,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
             self.assertEqual(drop_mock.call_count, 3)
             run_mock.assert_not_called()
 
-            # Draft create_pr skips pre-push gate
+            # Draft pr(action="create") skips pre-push gate
             with (
                 mock.patch.object(pqm, "_resolve_party_quest_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
@@ -133,7 +152,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(hooks, "_run_pre_push_hook") as push_hook_mock,
                 mock.patch.object(github_api, "_create_github_pr_api", return_value="exit_code=0\nhttps://example/1"),
             ):
-                out_draft = pqm.create_pr("WIP", "Body", draft=True)
+                out_draft = pqm.pr(action="create", title="WIP", body="Body", draft=True)
             self.assertIn("exit_code=0", out_draft)
             push_hook_mock.assert_not_called()
 
@@ -148,18 +167,6 @@ class GitHooksWorkflowTests(unittest.TestCase):
         self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git push -n origin feat/x"))
         self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git commit -m -n"))
         self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git commit -m 'fix bug'"))
-
-    def test_workflow_rewrite_mentions_githooks_and_before_pushing(self) -> None:
-        wf = (
-            "- For non-trivial PRs (over 120 non-test lines, over 300 total lines, or\n"
-            "  touching `.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`), run\n"
-            "  `python3 .agents/bin/review.py <worktree> <branch> <base>` in the background\n"
-            "  and fix blocking findings before pushing.\n"
-        )
-        rewritten = text_utils._rewrite_workflow_for_mcp(wf)
-        self.assertIn("`.githooks/`", rewritten)
-        self.assertIn("before pushing.", rewritten)
-        self.assertIn("review(action='context', base=...)", rewritten)
 
 
 if __name__ == "__main__":

@@ -1,24 +1,20 @@
-"""Sandboxed subprocess runner, Seatbelt profile builder, and async shell job manager."""
+"""Subprocess runner and async in-turn background shell job manager."""
 
 import atexit
 import os
 import signal
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
-from session import _mcp_env, _scrub
-from text_utils import _sbpl_escape, _strip_ansi, _truncate_text
+from session import _git_auth_env, _mcp_env, _scrub
+from text_utils import _strip_ansi, _truncate_text
 
 SHELL_MAX_OUTPUT_CHARS = 30_000
 SHELL_MAX_WAIT_SECONDS = 60
 SHELL_JOB_TTL_SECONDS = 600
 SHELL_MAX_JOBS = 32
-
-_SANDBOX_AVAILABLE: bool | None = None
 
 
 def _run_subprocess(
@@ -29,8 +25,9 @@ def _run_subprocess(
     timeout: int = 180,
     max_chars: int = 20_000,
     extra_env: dict[str, str] | None = None,
+    use_git_auth: bool = False,
 ) -> str:
-    env, secrets = _mcp_env(mcp_dir)
+    env, secrets = _git_auth_env(mcp_dir) if use_git_auth else _mcp_env(mcp_dir)
     if extra_env:
         env.update(extra_env)
     try:
@@ -65,119 +62,8 @@ def _run_subprocess(
     return f"exit_code={proc.returncode}\n{out}"
 
 
-def _build_sandbox_profile(
-    root: Path,
-    repo: str = "",
-    *,
-    repo_root: Path,
-    mcp_dir: Path,
-) -> str:
-    """Build a macOS Seatbelt (sandbox-exec) profile for `shell`.
-
-    Blocks outbound non-localhost network access, writes outside the active
-    repo/tmp/caches, and reads of credential directories and .env/build.env files.
-    """
-    home = Path.home().resolve()
-    resolved_root = root.resolve()
-    write_paths: list[Path] = [
-        resolved_root,
-        Path("/dev"),
-        Path("/tmp"),
-        Path("/private/tmp"),
-        Path(tempfile.gettempdir()).resolve(),
-        home / "Library/Caches",
-        home / "Library/Application Support/Godot",
-        home / "go/pkg",
-        home / ".cache",
-        home / ".local/state/party-quest",
-    ]
-    if repo == "party-quest" and resolved_root != repo_root:
-        write_paths.append((repo_root / ".git").resolve())
-    elif (resolved_root / ".git").is_file():
-        # Linked git worktree: allow writes to its shared git common dir.
-        try:
-            common = subprocess.check_output(
-                ["git", "-C", str(resolved_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                stdin=subprocess.DEVNULL,
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-            if common:
-                write_paths.append(Path(common).resolve())
-        except (subprocess.CalledProcessError, OSError):
-            pass
-
-    seen: set[str] = set()
-    unique_writes: list[str] = []
-    for p in write_paths:
-        s = str(p)
-        if s not in seen:
-            seen.add(s)
-            unique_writes.append(s)
-
-    deny_read_subpaths = [
-        home / ".ssh",
-        home / ".aws",
-        home / ".gnupg",
-        home / ".kube",
-        home / ".config/gh",
-        home / "Library/Keychains",
-    ]
-    deny_read_literals_raw = [
-        home / ".netrc",
-        (mcp_dir / ".env").resolve(),
-        (resolved_root / ".env").resolve(),
-        (resolved_root / "build.env").resolve(),
-        (repo_root / ".env").resolve(),
-        (repo_root / "build.env").resolve(),
-    ]
-    deny_seen: set[str] = set()
-    deny_read_literals: list[str] = []
-    for dl in deny_read_literals_raw:
-        s = str(dl)
-        if s not in deny_seen:
-            deny_seen.add(s)
-            deny_read_literals.append(s)
-
-    lines = [
-        "(version 1)",
-        "(allow default)",
-        "(deny network-outbound (remote ip))",
-        '(allow network-outbound (remote ip "localhost:*"))',
-        "(deny file-write*)",
-    ]
-    for wp in unique_writes:
-        lines.append(f'(allow file-write* (subpath "{_sbpl_escape(wp)}"))')
-    for dp in deny_read_subpaths:
-        lines.append(f'(deny file-read* (subpath "{_sbpl_escape(str(dp))}"))')
-    for dl in deny_read_literals:
-        lines.append(f'(deny file-read* (literal "{_sbpl_escape(dl)}"))')
-        lines.append(f'(deny file-write* (literal "{_sbpl_escape(dl)}"))')
-    return "\n".join(lines) + "\n"
-
-
-def _sandbox_enabled() -> bool:
-    global _SANDBOX_AVAILABLE
-    if os.environ.get("MCP_DISABLE_SANDBOX", "").strip() == "1":
-        return False
-    if sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
-        return False
-    if _SANDBOX_AVAILABLE is None:
-        try:
-            probe = subprocess.run(
-                ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
-                capture_output=True,
-                timeout=5,
-                shell=False,
-            )
-            _SANDBOX_AVAILABLE = probe.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            _SANDBOX_AVAILABLE = False
-    return _SANDBOX_AVAILABLE
-
-
 class _ShellJob:
-    """Background-capable shell command with non-blocking output capture."""
+    """Background-capable shell command with non-blocking output capture (in-turn lifetime)."""
 
     def __init__(
         self,

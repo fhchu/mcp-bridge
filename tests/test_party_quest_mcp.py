@@ -2,7 +2,6 @@
 
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -29,8 +28,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(pqm, "REPO_ROOT", self.root),
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
-            mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
-            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s: s),
+            mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
         ]
         for p in self._patches:
             p.start()
@@ -69,6 +67,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertIn("exit_code=0", out)
         hook_mock.assert_called_once_with("feat/x", self.root, pqm.MCP_DIR)
         self.assertEqual(run_mock.call_args.args[0], ["git", "push", "-u", "--", "origin", "feat/x"])
+        self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
 
         with (
             mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Blocked")) as hook_mock,
@@ -97,22 +96,7 @@ class GitAndSubprocessTests(unittest.TestCase):
 
 
 class ParityFixesTests(unittest.TestCase):
-    def test_workflow_md_rewrite_and_reviewer_tools_stripping(self) -> None:
-        wf = (
-            "---\ntrigger: always_on\n---\n"
-            "- Keep commits clean.\n"
-            "- For non-trivial PRs (over 120 non-test lines),\n"
-            "  run `python3 .agents/bin/review.py <wt> <branch> <base>`\n"
-            "  in the background.\n"
-            "- Merge when green.\n"
-        )
-        rewritten = text_utils._rewrite_workflow_for_mcp(wf)
-        self.assertIn("review(action='context'", rewritten)
-        self.assertIn("Do NOT run `.agents/bin/review.py` or `agy`", rewritten)
-        self.assertNotIn("python3 .agents/bin/review.py", rewritten)
-        self.assertIn("- Keep commits clean.", rewritten)
-        self.assertIn("- Merge when green.", rewritten)
-
+    def test_reviewer_tools_stripping(self) -> None:
         rev_md = "---\nname: reviewer\ntools: [Read, Grep, Glob, Bash]\nmodel: sonnet\n---\n# Reviewer\nCheck bugs."
         stripped = text_utils._strip_frontmatter_tools(rev_md)
         self.assertNotIn("tools:", stripped)
@@ -130,7 +114,6 @@ class ParityFixesTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
             ):
                 out_main = pqm.shell("git push origin main")
                 self.assertIn("Refused: cannot push 'main'", out_main)
@@ -169,7 +152,6 @@ class ParityFixesTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
             ):
                 out_all = pqm.shell("git push --all")
                 self.assertIn("Refused: git push --all is blocked", out_all)
@@ -179,29 +161,51 @@ class ParityFixesTests(unittest.TestCase):
                 self.assertIn("exit_code=0", out_pr)
                 hook_mock.assert_called_once_with("feat/x", root, pqm.MCP_DIR)
 
-    def test_worktree_done_resets_active_root_after_directory_deleted(self) -> None:
+    def test_worktree_new_done_and_list_are_stateless_and_use_git_auth(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve() / "repo"
-            wt_dir = root / ".claude/worktrees/feat-del"
-            wt_dir.mkdir(parents=True)
+            wt_dir = root / ".claude/worktrees"
+            wt = wt_dir / "feat-new"
+            root.mkdir(parents=True)
 
-            def fake_run(cmd, cwd=None, timeout=180, **kwargs):
-                shutil.rmtree(wt_dir)
-                return "exit_code=0\nRemoved worktree"
+            def fake_new(cmd, cwd=None, timeout=180, use_git_auth=False, **kwargs):
+                wt.mkdir(parents=True, exist_ok=True)
+                return "exit_code=0\nCreated worktree"
 
             with (
                 mock.patch.object(pqm, "REPO_ROOT", root),
-                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_run", side_effect=fake_run),
-                mock.patch.object(pqm, "_active_repo_root", side_effect=lambda: wt_dir if wt_dir.is_dir() else root),
-                mock.patch.object(pqm, "_set_active_repo_root") as set_root_mock,
+                mock.patch.object(pqm, "_run", side_effect=fake_new) as run_mock,
             ):
-                out = pqm.worktree(action="done", branch="feat-del")
-            self.assertIn(f"ACTIVE_ROOT={root}", out)
-            set_root_mock.assert_called_once_with(root)
+                out_new = pqm.worktree(action="new", branch="feat-new")
+            self.assertIn(f"WORKTREE_PATH={wt}", out_new)
+            self.assertIn("Pass worktree='feat-new'", out_new)
+            self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
 
-    def test_update_pr_rest_and_graphql_draft_toggle(self) -> None:
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\nRemoved worktree") as done_mock,
+            ):
+                out_done = pqm.worktree(action="done", branch="feat-new")
+            self.assertIn("Removed worktree", out_done)
+            self.assertTrue(done_mock.call_args.kwargs.get("use_git_auth"))
+
+            with (
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
+                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\n"),
+            ):
+                out_list = pqm.worktree(action="list")
+            self.assertIn(f"REPO_ROOT={root}", out_list)
+            self.assertNotIn("ACTIVE_ROOT=", out_list)
+            self.assertNotIn("SANDBOX=", out_list)
+            self.assertNotIn("STATE_DIR=", out_list)
+
+    def test_pr_update_rest_and_graphql_draft_toggle(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             pr_meta = {
@@ -209,7 +213,7 @@ class ParityFixesTests(unittest.TestCase):
                 "draft": True,
                 "head": {"ref": "feat/x"},
                 "base": {"ref": "dev"},
-                "html_url": "https://github.com/o/r/pull/42",
+                "html_url": "https://example.com/pull/42",
             }
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
@@ -219,16 +223,27 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(github_api, "_github_api_request", return_value=(True, pr_meta)) as api_mock,
                 mock.patch.object(github_api, "_github_graphql_request", return_value=(True, {"data": {}})) as gql_mock,
             ):
-                out = pqm.update_pr(number=42, title="New title", base="main", draft=False)
+                out = pqm.pr(action="update", number=42, title="New title", base="main", draft=False)
             self.assertIn("exit_code=0", out)
             self.assertIn("Updated PR #42", out)
-            self.assertIn("https://github.com/o/r/pull/42", out)
+            self.assertIn("https://example.com/pull/42", out)
             hook_mock.assert_called_once_with("feat/x", root, pqm.MCP_DIR)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
             gql_mock.assert_called_once()
             self.assertIn("markPullRequestReadyForReview", gql_mock.call_args.args[1])
+
+    def test_pr_action_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            with mock.patch.object(pqm, "_resolve_git_root", return_value=root):
+                with self.assertRaisesRegex(ValueError, "title is required"):
+                    pqm.pr(action="create", title="   ", head="feat/x")
+                with self.assertRaisesRegex(ValueError, "number must be > 0"):
+                    pqm.pr(action="update", number=0, title="x")
+                with self.assertRaisesRegex(ValueError, "Invalid pr action"):
+                    pqm.pr(action="nope")  # type: ignore[arg-type]
 
     def test_review_context_refuses_when_script_fails_and_appends_always_on_rules(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -280,7 +295,7 @@ class ParityFixesTests(unittest.TestCase):
             root = Path(td).resolve()
             self.assertEqual(shell_parser._shell_git_push_targets("echo ok;\ngit push origin main", root, lambda _: "feat"), ["main"])
 
-    def test_update_pr_gates_ready_for_review_and_base_retarget(self) -> None:
+    def test_pr_update_gates_ready_for_review_and_base_retarget(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             open_pr = {
@@ -288,7 +303,7 @@ class ParityFixesTests(unittest.TestCase):
                 "draft": False,
                 "head": {"ref": "feat/ui"},
                 "base": {"ref": "main"},
-                "html_url": "https://github.com/o/r/pull/7",
+                "html_url": "https://example.com/pull/7",
             }
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
@@ -297,7 +312,7 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Review new base")) as hook_mock,
                 mock.patch.object(github_api, "_github_api_request") as patch_mock,
             ):
-                out_base = pqm.update_pr(number=7, base="feat/parent")
+                out_base = pqm.pr(action="update", number=7, base="feat/parent")
             self.assertEqual(out_base, "Review new base")
             hook_mock.assert_called_once_with("feat/ui", root, pqm.MCP_DIR)
             patch_mock.assert_not_called()
@@ -312,7 +327,7 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "REPO_ROOT", repo),
                 mock.patch.object(pqm, "WORKTREES_DIR", repo / ".claude/worktrees"),
             ):
-                with self.assertRaisesRegex(ValueError, "outside active repo root"):
+                with self.assertRaisesRegex(ValueError, "outside repo root"):
                     pqm._stage_paths(repo, "party-quest", [".claude/worktrees/feat-a/src.txt"])
                 with self.assertRaisesRegex(ValueError, "Access blocked for .git"):
                     pqm._stage_paths(wt, "party-quest", [".git/HEAD"])
@@ -342,20 +357,6 @@ class ParityFixesTests(unittest.TestCase):
         finally:
             with shell_runner._SHELL_JOBS_LOCK:
                 shell_runner._SHELL_JOBS.pop("race123", None)
-
-    def test_worktree_use_accepts_main(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve() / "repo"
-            root.mkdir()
-            with (
-                mock.patch.object(pqm, "REPO_ROOT", root),
-                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(pqm, "_set_active_repo_root") as set_root_mock,
-            ):
-                out = pqm.worktree(action="use", branch="main")
-            self.assertEqual(out, f"ACTIVE_ROOT={root}")
-            set_root_mock.assert_called_once_with(root)
 
 
 class AuditFixesTests(unittest.TestCase):
@@ -411,26 +412,6 @@ class AuditFixesTests(unittest.TestCase):
         self.assertNotIn("ghp_supersecret123", err)
         self.assertIn("[REDACTED]", err)
 
-    def test_sandbox_profile_denies_repo_env_and_worktree_list_reports_sandbox(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            profile = shell_runner._build_sandbox_profile(
-                root, "party-quest", repo_root=root, mcp_dir=pqm.MCP_DIR
-            )
-            self.assertIn(f'(deny file-read* (literal "{root / ".env"}"))', profile)
-            self.assertIn(f'(deny file-read* (literal "{root / "build.env"}"))', profile)
-
-            with (
-                mock.patch.object(pqm, "REPO_ROOT", root),
-                mock.patch.object(pqm, "_active_repo_root", return_value=root),
-                mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
-                mock.patch.object(pqm, "_run", return_value="exit_code=0\n"),
-            ):
-                out = pqm.worktree(action="list")
-            self.assertIn("SANDBOX=disabled", out)
-            self.assertNotIn("STATE_DIR=", out)
-
     def test_shell_job_kill_keeps_job_if_not_done_and_cleanup_kills_active(self) -> None:
         class _StubJob:
             def __init__(self) -> None:
@@ -459,7 +440,7 @@ class AuditFixesTests(unittest.TestCase):
             with shell_runner._SHELL_JOBS_LOCK:
                 shell_runner._SHELL_JOBS.pop("stub_kill", None)
 
-    def test_update_pr_reports_partial_mutation_when_graphql_fails(self) -> None:
+    def test_pr_update_reports_partial_mutation_when_graphql_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             pr_meta = {
@@ -478,7 +459,7 @@ class AuditFixesTests(unittest.TestCase):
                 mock.patch.object(github_api, "_github_api_request", return_value=(True, pr_meta)),
                 mock.patch.object(github_api, "_github_graphql_request", return_value=(False, "exit_code=1\nGraphQL boom")),
             ):
-                out = pqm.update_pr(number=9, title="New Title", draft=False)
+                out = pqm.pr(action="update", number=9, title="New Title", draft=False)
             self.assertIn("was updated via REST PATCH, but the draft status toggle failed", out)
             self.assertIn("GraphQL boom", out)
 
@@ -509,7 +490,6 @@ class AuditFixesTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "REPO_ROOT", root),
                 mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
-                mock.patch.object(pqm, "_active_repo_root", return_value=root),
             ):
                 with self.assertRaises(ValueError) as ctx_sub:
                     pqm._stage_paths(root, "party-quest", ["sub"])
@@ -570,7 +550,6 @@ class AuditFixesTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "REPO_ROOT", root),
                 mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
-                mock.patch.object(pqm, "_active_repo_root", return_value=root),
             ):
                 self.assertEqual(pqm._owning_party_quest_root(nested_wt / "src.txt"), nested_wt)
                 with self.assertRaises(ValueError):
@@ -621,7 +600,7 @@ class AuditFixesTests(unittest.TestCase):
                 mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(github_api, "_link_pr_stack_api", return_value="exit_code=0\nLinked") as link_mock,
             ):
-                pqm.stack_link(top_branch="refs/heads/feat-2")
+                pqm.pr(action="stack_link", top_branch="refs/heads/feat-2")
             link_mock.assert_called_once_with(root, "feat-2")
 
 
@@ -707,41 +686,34 @@ class AuditPass3Tests(unittest.TestCase):
             self.assertTrue((reviewed / new_sha).exists())
             self.assertTrue((reviewed / f"{new_sha}.md").exists())
 
-    def test_worktree_use_runs_worktree_include_and_resolves_subdirs(self):
+    def test_resolve_party_quest_root_handles_worktree_subdirs_and_rejects_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             wt_dir = root / ".claude/worktrees"
             wt = (wt_dir / "feat-x").resolve()
             sub = wt / "game"
-            (wt / ".agents/bin").mkdir(parents=True)
             sub.mkdir(parents=True)
             (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-x\n", encoding="utf-8")
-            (wt / ".agents/bin/worktree.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
             with (
                 mock.patch.object(pqm, "REPO_ROOT", root),
                 mock.patch.object(pqm, "WORKTREES_DIR", wt_dir),
-                mock.patch.object(pqm, "_set_active_repo_root"),
-                mock.patch.object(pqm, "_run", return_value="exit_code=0\n") as run_mock,
             ):
-                out = pqm.worktree(action="use", branch="feat-x")
-                self.assertEqual(out, f"ACTIVE_ROOT={wt}")
-                run_mock.assert_called_once_with(["./.agents/bin/worktree.sh", "include"], cwd=wt, timeout=30)
-
                 self.assertEqual(pqm._resolve_party_quest_root(str(sub)), wt)
                 with self.assertRaises(ValueError):
                     pqm._resolve_party_quest_root(str(wt_dir))
 
-    def test_prepend_context_for_uses_effective_root_on_cross_worktree_call(self):
+    def test_maybe_attach_rules_uses_effective_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             wt = (root / ".claude/worktrees/feat-x").resolve()
             wt.mkdir(parents=True)
             with (
-                mock.patch.object(pqm, "_active_repo_root", return_value=root),
+                mock.patch.object(pqm, "REPO_ROOT", root),
+                mock.patch.object(pqm, "WORKTREES_DIR", root / ".claude/worktrees"),
                 mock.patch.object(pqm, "_maybe_prepend_context", return_value="ok") as ctx_mock,
             ):
-                pqm._prepend_context_for("body", wt, "")
+                pqm._maybe_attach_rules("body", "party-quest", wt)
             ctx_mock.assert_called_once_with("body", root=wt)
 
 
@@ -768,11 +740,11 @@ class MultiRepoTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Repository 'nonexistent' not found"):
                     pqm._resolve_git_root("nonexistent")
 
-    def test_remote_github_slug_works_across_pr_and_stack_tools(self) -> None:
+    def test_remote_github_slug_works_across_pr_actions(self) -> None:
         self.assertEqual(pqm._resolve_github_target("owner/other-repo"), (None, "owner/other-repo"))
 
         with mock.patch.object(github_api, "_github_api_get", return_value=(True, [])) as get_mock:
-            out = pqm.view_prs(repo="owner/other-repo", head="feat/blog")
+            out = pqm.pr(action="view", repo="owner/other-repo", head="feat/blog")
         self.assertIn("No open pull requests found", out)
         get_mock.assert_called_once_with(
             None,
@@ -784,7 +756,7 @@ class MultiRepoTests(unittest.TestCase):
         with mock.patch.object(
             github_api, "_github_api_request", return_value=(True, {"html_url": "https://example.com/pull/1"})
         ) as req_mock:
-            out_pr = pqm.create_pr(title="Update site", body="Body", head="feat/blog", repo="owner/other-repo")
+            out_pr = pqm.pr(action="create", title="Update site", body="Body", head="feat/blog", repo="owner/other-repo")
         self.assertEqual(out_pr, "exit_code=0\nhttps://example.com/pull/1")
         req_mock.assert_called_once_with(
             None,
@@ -796,12 +768,12 @@ class MultiRepoTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(ValueError, "head branch is required"):
-            pqm.create_pr(title="Missing head", body="Body", repo="owner/other-repo")
+            pqm.pr(action="create", title="Missing head", body="Body", repo="owner/other-repo")
 
         with mock.patch.object(
             github_api, "_github_api_request", return_value=(True, {"html_url": "https://example.com/pull/1"})
         ) as upd_mock:
-            out_upd = pqm.update_pr(number=1, title="Renamed", repo="owner/other-repo")
+            out_upd = pqm.pr(action="update", number=1, title="Renamed", repo="owner/other-repo")
         self.assertIn("Updated PR #1", out_upd)
         upd_mock.assert_called_once_with(
             None,
@@ -813,7 +785,7 @@ class MultiRepoTests(unittest.TestCase):
         )
 
         with mock.patch.object(github_api, "_link_pr_stack_api", return_value="exit_code=0\nLinked") as link_mock:
-            out_stack = pqm.stack_link(top_branch="feat/top", repo="owner/other-repo")
+            out_stack = pqm.pr(action="stack_link", top_branch="feat/top", repo="owner/other-repo")
         self.assertIn("Linked", out_stack)
         link_mock.assert_called_once_with(None, "feat/top", slug="owner/other-repo")
 
@@ -831,7 +803,9 @@ class MultiRepoTests(unittest.TestCase):
             ):
                 out = pqm.git_push(repo="chess")
             self.assertEqual(out, "exit_code=0\npushed")
-            run_mock.assert_called_once_with(["git", "push", "-u", "--", "origin", "main"], cwd=other_repo, timeout=60)
+            run_mock.assert_called_once_with(
+                ["git", "push", "-u", "--", "origin", "main"], cwd=other_repo, timeout=60, use_git_auth=True
+            )
 
             with (
                 mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
@@ -842,13 +816,10 @@ class MultiRepoTests(unittest.TestCase):
             self.assertIn("Refused: cannot force-push 'main'", refused)
             run_mock2.assert_not_called()
 
-            with (
-                mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]),
-                mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
-            ):
+            with mock.patch.object(pqm, "REPOS_SEARCH_DIRS", [base]):
                 out_ok = pqm.shell("echo hello-chess", repo="chess")
                 self.assertIn("hello-chess", out_ok)
-                self.assertNotIn("<party_quest_repo_rules>", out_ok)
+                self.assertNotIn("<repo_rules", out_ok)
 
                 out_agy = pqm.shell("agy chat", repo="chess")
                 self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)

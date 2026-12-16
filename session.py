@@ -1,9 +1,8 @@
-"""In-memory session state and environment/secret scrubbing."""
+"""Environment loading, git HTTPS token auth, and secret scrubbing."""
 
+import base64
 import os
-import threading
 from pathlib import Path
-from typing import Callable
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
 
@@ -45,10 +44,28 @@ def _mcp_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
 
 
 def _shell_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Build subprocess environment for local/sandboxed commands, stripping GitHub tokens."""
+    """Build subprocess environment for local shell commands, stripping GitHub tokens."""
     env, secrets = _mcp_env(mcp_dir)
     for key in SECRET_ENV_KEYS:
         env.pop(key, None)
+    return env, secrets
+
+
+def _git_auth_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Build subprocess env for git network commands using GH_TOKEN for https://github.com/."""
+    env, secrets = _mcp_env(mcp_dir)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    token = (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        secrets["_GH_BASIC_AUTH_B64"] = b64
+        try:
+            idx = int(env.get("GIT_CONFIG_COUNT", "0"))
+        except ValueError:
+            idx = 0
+        env[f"GIT_CONFIG_KEY_{idx}"] = "http.https://github.com/.extraHeader"
+        env[f"GIT_CONFIG_VALUE_{idx}"] = f"Authorization: Basic {b64}"
+        env["GIT_CONFIG_COUNT"] = str(idx + 1)
     return env, secrets
 
 
@@ -57,45 +74,3 @@ def _scrub(text: str, secrets: dict[str, str]) -> str:
         if secret:
             text = text.replace(secret, "[REDACTED]")
     return text
-
-
-class SessionState:
-    """Thread-safe in-memory session state for active worktree and once-per-session rules injection."""
-
-    def __init__(
-        self,
-        repo_root_fn: Callable[[], Path],
-        worktrees_dir_fn: Callable[[], Path],
-    ) -> None:
-        self._repo_root_fn = repo_root_fn
-        self._worktrees_dir_fn = worktrees_dir_fn
-        self._lock = threading.RLock()
-        self._active_root: Path | None = None
-        self._context_digest: str | None = None
-
-    def active_repo_root(self) -> Path:
-        with self._lock:
-            if self._active_root and self._active_root.is_dir():
-                return self._active_root
-            return self._repo_root_fn()
-
-    def set_active_repo_root(self, path: Path) -> None:
-        repo_root = self._repo_root_fn()
-        worktrees_dir = self._worktrees_dir_fn()
-        resolved = path.resolve()
-        if resolved != repo_root and not resolved.is_relative_to(worktrees_dir):
-            raise ValueError("Active root must be REPO_ROOT or inside .claude/worktrees")
-        with self._lock:
-            self._active_root = resolved
-
-    def reset_sent_rules(self) -> None:
-        with self._lock:
-            self._context_digest = None
-
-    def claim_context_digest(self, digest: str) -> bool:
-        """Return True if digest has not been sent yet in this session (and record it)."""
-        with self._lock:
-            if self._context_digest == digest:
-                return False
-            self._context_digest = digest
-            return True
