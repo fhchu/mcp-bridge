@@ -1,6 +1,6 @@
 # Antigravity (`agy`) vs. Gemini Desktop + `mcp-bridge`: Parity Benchmark
 
-**Date:** 2026-12-16 · **Target:** `party-quest` · **Review corpus:** 164 saved reviews (35 blocking, 129 clean)
+**Date:** 2026-12-16 · **Reference repo tested:** `party-quest` · **Review corpus:** 164 saved reviews (35 blocking, 129 clean)
 
 ## Summary
 
@@ -17,24 +17,24 @@
    - Even when full source was present, it missed subtle shell exit-code swallowing, regex boundary false positives, and detached-`HEAD` hook bypasses that `agy` caught.
 2. **Rules & skills auto-loading:**
    - No native Turn-1 auto-inject or `paths`-glob auto-trigger. Mitigated via `<repo_rules>` pointer on the first MCP call per turn and a Turn-1 cue in `worktree`'s docstring.
-3. **UI gallery `Stop` hook:**
-   - MCP cannot block the end of an uncommitted turn or verify `client:view_file`. Mitigated at commit time via `hooks._check_ui_gallery_freshness()` (blocks commits touching `game/client/ui/` when `contact_sheet.png` is missing or stale).
+3. **Turn-end `Stop` hooks:**
+   - MCP cannot block the end of an uncommitted turn or verify `client:view_file`. On the tested repo, this is partially mitigated at commit time via `hooks._check_ui_gallery_freshness()`.
 
-## 1. Mechanism Scorecard (`party-quest`)
+## 1. Mechanism Scorecard (Reference Repo)
 
 | # | Mechanism | Parity | Notes |
 | --- | --- | --- | --- |
 | 1 | File & image I/O | **Exact** | Native Connected Folders (`client:*`) |
-| 2 | Host dev tools (`godot`, `gdstyle`, `go`, `docker`, `check.sh`) | **Exact** | `shell` with 25s async `poll`/`kill` |
-| 3 | `PreToolUse` (`no-pkill.py`) | **Exact** | Exact `agy` JSON stdin/stdout contract |
-| 4 | `.githooks/pre-commit` | **Exact** | Runs before staging in `git(action="commit")` |
-| 5 | `.githooks/pre-push` + stale review pruning | **Exact** | OpenSSL GraphQL prune + pre-push in `git(action="push")` |
-| 6 | Worktrees + `.worktreeinclude` | **Exact** | `worktree` wraps `.agents/bin/worktree.sh` |
+| 2 | Host dev tools (compilers, linters, Docker, tests) | **Exact** | `shell` with 25s async `poll`/`kill` |
+| 3 | `PreToolUse` hooks (`.agents/hooks.json`) | **Exact** | Dynamic command hooks via `agy`'s JSON stdin/stdout contract |
+| 4 | `pre-commit` git hook | **Exact** | Resolved dynamically (`core.hooksPath`/`.githooks/`/`.git/hooks/`); runs after staging |
+| 5 | `pre-push` git hook + stale review pruning | **Exact** | Resolved dynamically + OpenSSL GraphQL prune when configured |
+| 6 | Worktrees | **Exact** | `worktree` wraps `.agents/bin/worktree.sh` (when present) or native `git worktree` |
 | 7 | GitHub PRs, draft toggles & stack links | **Exact** | `pr` over Python OpenSSL (no `gh` CLI) |
-| 8 | Shared review store & delta re-reviews | **Exact** | `review` writes via `review_store.py` (0 `agy` quota) |
+| 8 | Shared review store & delta re-reviews | **Exact** | `review` writes via repo's `review_store.py` (0 `agy` quota) |
 | 9 | `.agents/` rules & skills loading | **Partial** | Pointer on first tool call; assistant reads via `client:view_file` |
 | 10 | Independent code reviewer | **Partial** | Single-pass `invoke_subagent`, no local tools; lower recall in dry run |
-| 11 | `Stop` hook (`ui-shots-on-stop.py`) | **Partial** | Commit-time mtime check on `contact_sheet.png` only |
+| 11 | Turn-end `Stop` hooks | **Partial** | No MCP turn-end hook; commit-time artifact freshness check only |
 
 *Excluded: `log-turn.py` (`agy`-only session/model telemetry).*
 

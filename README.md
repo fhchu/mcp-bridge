@@ -2,26 +2,26 @@
 
 Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
 
-Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` only fills the host-environment, git/GitHub, hook, and code-review gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for live Gemini desktop quirks and the `agy` parity matrix, and [docs/agy-parity-benchmark.md](docs/agy-parity-benchmark.md) for the quantified scorecard and blind code-review dry run.
+Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, hook, and code-review gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and the `agy` parity matrix, and [docs/agy-parity-benchmark.md](docs/agy-parity-benchmark.md) for the quantified scorecard and blind code-review dry run.
 
 ## Tools (5)
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Host Godot/`gdstyle`/Go/Docker; strips `GH_TOKEN`, blocks `agy`/`review.py`, runs `.agents/hooks.json` `PreToolUse` hooks, handles slow builds via 25s poll handoff |
-| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), UI gallery mtime gate |
-| `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` or `git worktree` (stateless — pass `worktree=...` explicitly) |
+| `shell` | `run`, `poll`, `kill` | Host dev tools (compilers, linters, Docker, test suites); strips `GH_TOKEN`, blocks `agy`/`review.py`, runs `.agents/hooks.json` `PreToolUse` hooks, handles slow builds via 25s poll handoff |
+| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
+| `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` (when present) or native `git worktree` (stateless — pass `worktree=...` explicitly) |
 | `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
-| `review` | `context`, `record` | `context` → Gemini `invoke_subagent` → `record` (shared `~/.local/state/party-quest/reviewed`) |
+| `review` | `context`, `record` | `context` → Gemini `invoke_subagent` → `record` (for repos with `.agents/` review scripts) |
 
 ## Repo Targeting
 
-All tools default to `REPO_ROOT` (`repo=""`, defaulting to `~/Documents/party-quest`) and accept:
+Set `REPO_ROOT` in your environment to choose the default repo when `repo=""`, or target any repo explicitly:
 - **Short name**: any folder in `~/Documents/GitHub/` or `~/Documents/` (override with `MCP_REPOS_DIRS`).
 - **Local path**: any git repo path (or any directory for `shell`).
 - **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
 
-All hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), matching `PreToolUse` entries from `.agents/hooks.json` (with `.agents/hooks/no-pkill.py` fallback), executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), `.agents/bin/worktree.sh`, and `game/ui-gallery.sh` freshness checks run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
+All repo hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), matching `PreToolUse` entries from `.agents/hooks.json`, executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), and `.agents/bin/worktree.sh` run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
 
 ## Setup
 
