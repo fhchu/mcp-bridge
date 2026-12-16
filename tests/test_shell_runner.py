@@ -1,13 +1,16 @@
-"""Unit tests for shell_runner.py (sandboxed shell execution, jobs, parser) (runnable via pytest or python -m unittest)."""
+"""Unit tests for shell_runner.py (sandboxed shell execution, jobs, tool surface) (runnable via pytest or python -m unittest)."""
 
 import os
+import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import hooks
 import party_quest_mcp as pqm
 import shell_runner
 
@@ -23,18 +26,17 @@ class ShellToolTests(unittest.TestCase):
             mock.patch.object(pqm, "WORKTREES_DIR", self.root / ".claude/worktrees"),
             mock.patch.object(pqm, "_active_repo_root", return_value=self.root),
             mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(pqm, "_run_no_pkill_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")),
-            mock.patch.object(pqm, "_sandbox_enabled", return_value=False),
+            mock.patch.object(hooks, "_run_no_pkill_hook", return_value=(True, "")),
+            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
+            mock.patch.object(shell_runner, "_sandbox_enabled", return_value=False),
         ]
         for p in self._patches:
             p.start()
 
     def tearDown(self) -> None:
-        with pqm._SHELL_JOBS_LOCK:
-            jobs = list(pqm._SHELL_JOBS.values())
-            pqm._SHELL_JOBS.clear()
+        with shell_runner._SHELL_JOBS_LOCK:
+            jobs = list(shell_runner._SHELL_JOBS.values())
+            shell_runner._SHELL_JOBS.clear()
         for job in jobs:
             if not job.done_event.is_set():
                 job.kill()
@@ -53,15 +55,10 @@ class ShellToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cwd escapes repo root"):
             pqm.shell("pwd", cwd="..")
 
-    def test_shell_enforces_pre_commit_hook(self) -> None:
-        with mock.patch.object(pqm, "_run_pre_commit_hook", return_value=(False, "Denied by hook")):
-            out = pqm.shell("git commit -m test")
-        self.assertEqual(out, "Denied by hook")
-
     def test_shell_background_poll_and_kill(self) -> None:
         started = pqm.shell("sleep 0.2 && echo done_bg", background=True)
         self.assertIn("status=running", started)
-        m = pqm.re.search(r"job_id=([0-9a-f]+)", started)
+        m = re.search(r"job_id=([0-9a-f]+)", started)
         self.assertIsNotNone(m)
         jid = m.group(1)
         finished = pqm.shell_job(jid, action="poll", wait_seconds=5)
@@ -69,13 +66,15 @@ class ShellToolTests(unittest.TestCase):
         self.assertIn("done_bg", finished)
 
         long_started = pqm.shell("sleep 30", background=True)
-        m2 = pqm.re.search(r"job_id=([0-9a-f]+)", long_started)
+        m2 = re.search(r"job_id=([0-9a-f]+)", long_started)
         self.assertIsNotNone(m2)
         killed = pqm.shell_job(m2.group(1), action="kill")
         self.assertIn("status=killed", killed)
 
     def test_sandbox_profile_blocks_secrets_writes_and_outbound_net(self) -> None:
-        profile = pqm._build_sandbox_profile(self.root, "party-quest")
+        profile = shell_runner._build_sandbox_profile(
+            self.root, "party-quest", repo_root=self.root, mcp_dir=pqm.MCP_DIR
+        )
         self.assertIn("(deny network-outbound (remote ip))", profile)
         self.assertIn('(allow network-outbound (remote ip "localhost:*"))', profile)
         self.assertIn("(deny file-write*)", profile)
@@ -84,7 +83,7 @@ class ShellToolTests(unittest.TestCase):
         self.assertIn(".env", profile)
 
     def test_sandbox_exec_live_enforcement_on_macos(self) -> None:
-        if pqm.sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
+        if sys.platform != "darwin" or not os.path.isfile("/usr/bin/sandbox-exec"):
             self.skipTest("macOS sandbox-exec not available")
         probe = subprocess.run(
             ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default)", "/usr/bin/true"],
@@ -93,12 +92,13 @@ class ShellToolTests(unittest.TestCase):
             timeout=5,
         )
         if probe.returncode != 0:
-            # Inside an already-sandboxed host (e.g. Gemini desktop), macOS rejects nested sandbox_apply
             with mock.patch.object(shell_runner, "_SANDBOX_AVAILABLE", None):
-                self.assertFalse(pqm._sandbox_enabled())
+                self.assertFalse(shell_runner._sandbox_enabled())
             self.skipTest(f"Nested sandbox-exec not permitted in host sandbox: {probe.stderr.strip()}")
 
-        profile = pqm._build_sandbox_profile(self.root, "party-quest")
+        profile = shell_runner._build_sandbox_profile(
+            self.root, "party-quest", repo_root=self.root, mcp_dir=pqm.MCP_DIR
+        )
         ok_proc = subprocess.run(
             ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", f"echo hi > {shlex.quote(str(self.root / 'ok.txt'))}"],
             capture_output=True,
@@ -164,17 +164,6 @@ class ShellToolTests(unittest.TestCase):
         out_agy = pqm.shell("FOO=1 agy chat --prompt hi")
         self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
 
-    def test_shell_invokes_ui_shots_hook_on_commit_and_pr_create(self) -> None:
-        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked by UI shots")) as ui_mock:
-            out = pqm.shell("git commit -m 'msg'")
-        self.assertEqual(out, "Blocked by UI shots")
-        ui_mock.assert_called_once()
-
-        with mock.patch.object(pqm, "_run_ui_shots_hook", return_value=(False, "Blocked PR by UI shots")) as ui_mock:
-            out_pr = pqm.shell("gh pr create --title x --body y")
-        self.assertEqual(out_pr, "Blocked PR by UI shots")
-        ui_mock.assert_called_once()
-
 
 class SandboxErgonomicsTests(unittest.TestCase):
     def test_git_push_force_with_lease_and_protections(self) -> None:
@@ -183,15 +172,32 @@ class SandboxErgonomicsTests(unittest.TestCase):
             with (
                 mock.patch.object(pqm, "_resolve_git_root", return_value=root),
                 mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
-                mock.patch.object(pqm, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
+                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
                 mock.patch.object(pqm, "_run", return_value="exit_code=0\nforced") as run_mock,
                 mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
             ):
                 out = pqm.git_push(force_with_lease=True)
             self.assertIn("exit_code=0", out)
-            hook_mock.assert_called_once()
+            hook_mock.assert_called_once_with("feat-branch", root, pqm.MCP_DIR)
             run_mock.assert_called_once_with(
                 ["git", "push", "-u", "--force-with-lease", "--", "origin", "feat-branch"],
+                cwd=root,
+                timeout=60,
+            )
+
+            # When .githooks/pre-push exists and passes, git_push passes --no-verify to avoid running it twice
+            (root / ".githooks").mkdir()
+            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with (
+                mock.patch.object(pqm, "_resolve_git_root", return_value=root),
+                mock.patch.object(pqm, "_current_branch", return_value="feat-branch"),
+                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
+                mock.patch.object(pqm, "_run", return_value="exit_code=0\nforced") as run_mock_nv,
+                mock.patch.object(pqm, "_prepend_context_for", side_effect=lambda s, *_, **__: s),
+            ):
+                pqm.git_push(force_with_lease=True)
+            run_mock_nv.assert_called_once_with(
+                ["git", "push", "-u", "--no-verify", "--force-with-lease", "--", "origin", "feat-branch"],
                 cwd=root,
                 timeout=60,
             )

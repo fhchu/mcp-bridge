@@ -1,4 +1,4 @@
-"""Pure text, frontmatter, glob, ref validation, and PR formatting helpers for mcp-bridge."""
+"""Pure text, frontmatter, ref validation, and PR formatting helpers for mcp-bridge."""
 
 import re
 
@@ -69,64 +69,6 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
                 val = val[1:-1]
             meta[km.group(1)] = val
     return meta
-
-
-def _parse_rule_paths(text: str) -> list[str]:
-    """Extract YAML `paths:` glob patterns from rule frontmatter."""
-    m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
-    if not m:
-        return []
-    paths: list[str] = []
-    in_paths = False
-    for line in m.group(1).splitlines():
-        if not in_paths:
-            pm = re.match(r"^\s*paths\s*:\s*(.*)\s*$", line)
-            if not pm:
-                continue
-            inline = pm.group(1).strip()
-            if inline.startswith("[") and inline.endswith("]"):
-                for item in inline[1:-1].split(","):
-                    cleaned = item.strip().strip("\"'")
-                    if cleaned:
-                        paths.append(cleaned)
-                break
-            in_paths = True
-            continue
-        item_match = re.match(r"^\s*-\s+(.+?)\s*$", line)
-        if item_match:
-            cleaned = item_match.group(1).strip().strip("\"'")
-            if cleaned:
-                paths.append(cleaned)
-        elif line.strip() and not line.lstrip().startswith("#"):
-            break
-    return paths
-
-
-def _match_rule_glob(rel_posix: str, pattern: str) -> bool:
-    """Match a repo-relative POSIX path against a rule glob supporting `**`, `*`, `?`."""
-    norm_path = re.sub(r"^(?:\./)+", "", rel_posix).lstrip("/")
-    norm_pat = re.sub(r"^(?:\./)+", "", pattern).lstrip("/")
-    regex_parts = ["^"]
-    i = 0
-    n = len(norm_pat)
-    while i < n:
-        if norm_pat[i : i + 3] == "**/":
-            regex_parts.append("(?:.*/)?")
-            i += 3
-        elif norm_pat[i : i + 2] == "**":
-            regex_parts.append(".*")
-            i += 2
-        elif norm_pat[i] == "*":
-            regex_parts.append("[^/]*")
-            i += 1
-        elif norm_pat[i] == "?":
-            regex_parts.append("[^/]")
-            i += 1
-        else:
-            regex_parts.append(re.escape(norm_pat[i]))
-            i += 1
-    regex_parts.append("$")
-    return re.match("".join(regex_parts), norm_path) is not None
 
 
 def _rewrite_workflow_for_mcp(text: str) -> str:

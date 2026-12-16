@@ -7,9 +7,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
 
-from github_api import _LAST_PR_CLOSES_QUERY, _github_graphql_request, _github_repo_slug
+import github_api as _gh
 from session import _scrub, _shell_env
 from text_utils import (
     _parse_frontmatter,
@@ -109,7 +108,7 @@ def _run_no_pkill_hook(
 
 
 def _run_pre_commit_hook(target_root: Path, mcp_dir: Path) -> tuple[bool, str]:
-    """Run .githooks/pre-commit directly so commits fail before staging or burning the UI latch."""
+    """Run .githooks/pre-commit directly so commits fail before staging."""
     hook = target_root / ".githooks/pre-commit"
     if not hook.is_file():
         return True, ""
@@ -119,6 +118,7 @@ def _run_pre_commit_hook(target_root: Path, mcp_dir: Path) -> tuple[bool, str]:
             ["/bin/bash", str(hook)],
             cwd=target_root,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=60,
@@ -142,6 +142,7 @@ def _resolve_branch_tip(root: Path, branch: str) -> str | None:
     for ref in (f"refs/heads/{branch}^{{commit}}", f"refs/remotes/origin/{branch}^{{commit}}"):
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "-q", ref],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             shell=False,
@@ -153,13 +154,7 @@ def _resolve_branch_tip(root: Path, branch: str) -> str | None:
     return None
 
 
-def _drop_stale_review_records(
-    root: Path,
-    branch: str,
-    *,
-    load_hooks_config_fn: Callable[[Path], object] = _load_hooks_config,
-    graphql_fn: Callable[..., tuple[bool, object]] = _github_graphql_request,
-) -> None:
+def _drop_stale_review_records(root: Path, branch: str) -> None:
     """Prune review records for `branch` written before its last closed PR via GraphQL.
 
     .githooks/pre-push's own drop_stale_records() calls `gh api graphql`, which fails
@@ -168,7 +163,7 @@ def _drop_stale_review_records(
     if not branch or not (root / ".agents/hooks/config.py").is_file():
         return
     try:
-        cfg = load_hooks_config_fn(root)
+        cfg = _load_hooks_config(root)
     except (RuntimeError, OSError):
         return
     reviewed_dir = Path(cfg.REVIEWED_DIR)
@@ -186,13 +181,13 @@ def _drop_stale_review_records(
             matching_shas.append(entry.name)
     if not matching_shas:
         return
-    slug = _github_repo_slug(root)
+    slug = _gh._github_repo_slug(root)
     if not slug or "/" not in slug:
         return
     owner, name = slug.split("/", 1)
-    ok, data = graphql_fn(
+    ok, data = _gh._github_graphql_request(
         root,
-        _LAST_PR_CLOSES_QUERY,
+        _gh._LAST_PR_CLOSES_QUERY,
         variables={"owner": owner, "name": name, "branch": branch},
         timeout=15,
     )
@@ -227,21 +222,19 @@ def _run_pre_push_hook(
     mcp_dir: Path,
     *,
     tip: str = "",
-    resolve_tip_fn: Callable[[Path, str], str | None] = _resolve_branch_tip,
-    drop_stale_fn: Callable[[Path, str], None] = _drop_stale_review_records,
 ) -> tuple[bool, str]:
     """Run .githooks/pre-push for a branch, pruning stale review records via GraphQL first."""
     hook = target_root / ".githooks/pre-push"
     if not hook.is_file():
         return True, ""
-    resolved_tip = tip.strip() or resolve_tip_fn(target_root, branch)
+    resolved_tip = tip.strip() or _resolve_branch_tip(target_root, branch)
     if not resolved_tip:
         return (
             False,
             f"Blocked: could not resolve commit SHA for branch '{branch}' before running .githooks/pre-push. "
             "Run git_fetch first if the branch only exists on origin.",
         )
-    drop_stale_fn(target_root, branch)
+    _drop_stale_review_records(target_root, branch)
     env, secrets = _shell_env(mcp_dir)
     stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {'0' * 40}\n"
     try:
@@ -269,12 +262,7 @@ def _run_pre_push_hook(
     return True, combined
 
 
-def _load_always_on_context(
-    target_root: Path,
-    *,
-    retired_tools_enabled: bool = False,
-    staged_images_dir: Path | None = None,
-) -> str:
+def _load_always_on_context(target_root: Path) -> str:
     sections: list[str] = []
     agents_md = target_root / ".agents/AGENTS.md"
     if agents_md.is_file():
@@ -320,68 +308,37 @@ def _load_always_on_context(
         return ""
 
     if other_rules:
-        if retired_tools_enabled:
-            cond_heading = "## Conditional rules (auto-injected when reading/editing matching files; also readable via read_file)\n"
-        else:
-            cond_heading = "## Conditional rules (read via client:view_file when touching matching files)\n"
-        sections.append(cond_heading + "\n".join(other_rules))
+        sections.append(
+            "## Conditional rules (read via client:view_file when touching matching files)\n"
+            + "\n".join(other_rules)
+        )
 
     if skill_entries:
-        skill_tool = "read_file" if retired_tools_enabled else "client:view_file"
-        sections.append(f"## Repo skills (read via {skill_tool} when relevant)\n" + "\n".join(skill_entries))
-
-    if retired_tools_enabled:
-        ui_note = (
-            "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')` and call "
-            "`read_file('game/build/ui_gallery/contact_sheet.png')` to satisfy `ui-shots-on-stop.py`. "
-            "The Gemini desktop client strips MCP `ImageContent` blocks, so `read_file` stages a copy at "
-            f"`STAGED_IMAGE` under `{staged_images_dir}` (configurable via `MCP_IMAGE_STAGE_DIR` to point "
-            "directly inside a connected folder so `client:view_file` can open it without a copy step; "
-            "otherwise copy `STAGED_IMAGE` into `$GEMINI_WORKSPACE_DIR` via `client:run_command` and open it "
-            "with `client:view_file`, and still link the contact sheet for the owner)."
-        )
-        shell_note = (
-            "- Use `shell` (and `shell_job` if a command backgrounds) for running single tests "
-            "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
-            "`git status`, `git diff`, `git log`, `git grep`, `git commit`, and file listing. `shell` runs in a "
-            "sandbox without outbound internet or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, "
-            "`.githooks/pre-commit`, `.githooks/pre-push`) plus the UI-shots gate on commits; use `git_fetch`, "
-            "`git_push` (supports `force_with_lease=True` on feature branches), "
-            "`create_pr`, `update_pr`, `view_prs`, and `stack_link` for remote git and GitHub operations.\n"
-        )
-    else:
-        ui_note = (
-            "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')`, inspect "
-            "`game/build/ui_gallery/contact_sheet.png` directly with `client:view_file`, and link the "
-            "contact sheet for the owner."
-        )
-        shell_note = (
-            "- Use connected-folder tools (`client:view_file`, `client:grep_search`, `client:find_by_name`, "
-            "`client:replace_file_content`, `client:write_to_file`) to browse, search, and edit files.\n"
-            "- Use `shell` (and `shell_job` if a command backgrounds) for running tests "
-            "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
-            "`./ui-gallery.sh`, and host-tool commands. `shell` runs in a sandbox without outbound internet "
-            "or `GH_TOKEN` and enforces repo hooks (`no-pkill.py`, `.githooks/pre-commit`, `.githooks/pre-push`); "
-            "use `worktree`, `git_commit`, `git_fetch`, `git_push` (supports `force_with_lease=True` on feature "
-            "branches), `create_pr`, `update_pr`, `view_prs`, and `stack_link` for worktrees, commits, remotes, "
-            "and GitHub operations.\n"
-        )
+        sections.append("## Repo skills (read via client:view_file when relevant)\n" + "\n".join(skill_entries))
 
     sections.append(
         "## MCP notes\n"
         "- Format clickable file links as bare Markdown `[path](file:///abs/path)` "
         "(never wrapped in backticks).\n"
-        + shell_note
-        + "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
+        "- Use connected-folder tools (`client:view_file`, `client:grep_search`, `client:find_by_name`, "
+        "`client:replace_file_content`, `client:write_to_file`) to browse, search, and edit files.\n"
+        "- Use `shell` (and `shell_job` if a command backgrounds) for running tests "
+        "(`./run-tests.sh res://tests/...` in `cwd='game'`, `go test ./...`), `./scripts/check.sh`, "
+        "`./ui-gallery.sh`, and host-tool commands. `shell` strips `GH_TOKEN` and enforces repo hooks "
+        "(`no-pkill.py`, `.githooks/pre-commit`, `.githooks/pre-push`); use `worktree`, `git_commit`, "
+        "`git_fetch`, `git_push` (supports `force_with_lease=True` on feature branches), `create_pr`, "
+        "`update_pr`, `view_prs`, and `stack_link` for worktrees, commits, remotes, and GitHub operations.\n"
+        "- Before pushing a non-trivial branch (over 120 non-test lines, over 300 total lines, or touching "
         "`.agents/`, `.claude/`, `.github/`, `.githooks/`, or `scripts/`) or calling `create_pr`, call "
         "`review(action='context', ...)`, "
         "delegate the review to an independent `invoke_subagent` (role `Code Reviewer`) using the "
         "returned instructions and context, and record its exact report via `review(action='record', ...)` "
         "(never self-review, and never invoke `review.py` or `agy`).\n"
         "- When editing `mcp-bridge` itself, always run `.venv/bin/python -m unittest discover -s tests`, "
-        "commit (`git_commit(repo='mcp-bridge', ...)` or `shell('git add ... && git commit -m ...', repo='mcp-bridge')` "
-        "if `git_commit` is blocked by client policy), and push (`git_push(repo='mcp-bridge')`).\n"
-        + ui_note
+        "commit via `git_commit(repo='mcp-bridge', ...)`, and push via `git_push(repo='mcp-bridge')`.\n"
+        "- After editing `game/client/ui/`, run `shell('./ui-gallery.sh', cwd='game')`, inspect "
+        "`game/build/ui_gallery/contact_sheet.png` directly with `client:view_file`, and link the "
+        "contact sheet for the owner."
     )
 
     return "<party_quest_repo_rules>\n" + "\n\n".join(sections) + "\n</party_quest_repo_rules>\n\n"

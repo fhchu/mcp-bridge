@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,69 +17,14 @@ from mcp.server.mcpserver import MCPServer
 
 import github_api as _gh
 import hooks as _hooks
-import retired as _retired
 import session as _session
+import shell_parser as _parser
 import shell_runner as _runner
-from github_api import (
-    GITHUB_API_VERSION,
-    GITHUB_STACKS_API_VERSION,
-    _github_repo_slug,
-    _github_token,
-    _ssl_context,
-)
-from hooks import (
-    _append_mcp_review_hint,
-    _load_hooks_config,
-    _load_review_store,
-    _resolve_branch_tip,
-)
-from session import (
-    NAMED_STALE_TTL_SECONDS,
-    PPID_STALE_TTL_SECONDS,
-    SECRET_ENV_KEYS,
-    STATE_DIR_PREFIX,
-    SessionState,
-    _atomic_write_bytes,
-    _atomic_write_text,
-    _pid_is_dead,
-    _scrub,
-)
-from shell_parser import (
-    _parse_shell_commands,
-    _shell_bypasses_git_hooks,
-    _shell_git_push_has_bulk_flag,
-    _shell_git_push_targets as _shell_parser_git_push_targets,
-    _shell_invokes_blocked_review,
-    _shell_invokes_gh_pr_create,
-    _shell_invokes_git_commit,
-)
-from shell_runner import (
-    SHELL_JOB_TTL_SECONDS,
-    SHELL_MAX_JOBS,
-    SHELL_MAX_OUTPUT_CHARS,
-    SHELL_MAX_WAIT_SECONDS,
-    _SHELL_JOBS,
-    _SHELL_JOBS_LOCK,
-    _ShellJob,
-    _cleanup_shell_jobs,
-    _format_shell_result,
-    _prune_shell_jobs,
-    _resolve_shell_cwd,
-    _sandbox_enabled,
-)
 from text_utils import (
-    _ANSI_RE,
-    MAX_PR_SECTION_CHARS,
     _format_pr_detail,
     _format_pr_list,
-    _match_rule_glob,
     _parse_frontmatter,
-    _parse_rule_paths,
-    _rewrite_workflow_for_mcp,
-    _sbpl_escape,
-    _strip_ansi,
     _strip_frontmatter_tools,
-    _truncate_text,
     _validate_ref,
 )
 
@@ -92,7 +36,7 @@ BLOCKED_PREFIXES = (".git",)
 BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 
-_STATE = SessionState(lambda: REPO_ROOT, lambda: WORKTREES_DIR)
+_STATE = _session.SessionState(lambda: REPO_ROOT, lambda: WORKTREES_DIR)
 
 
 def _active_repo_root() -> Path:
@@ -103,49 +47,9 @@ def _set_active_repo_root(path: Path) -> None:
     _STATE.set_active_repo_root(path)
 
 
-def _reset_turn_id(root: Path | None = None) -> None:
-    _STATE.reset_turn_id(root=root)
-
-
-def _load_mcp_env() -> dict[str, str]:
-    return _session._load_mcp_env(MCP_DIR)
-
-
-def _mcp_env() -> tuple[dict[str, str], dict[str, str]]:
-    return _session._mcp_env(MCP_DIR)
-
-
-def _shell_env() -> tuple[dict[str, str], dict[str, str]]:
-    return _session._shell_env(MCP_DIR)
-
-
-def _cleanup_stale_state_dirs(
-    base_dir: Path | None = None,
-    *,
-    ppid_ttl_seconds: float = PPID_STALE_TTL_SECONDS,
-    named_ttl_seconds: float = NAMED_STALE_TTL_SECONDS,
-) -> int:
-    return _session._cleanup_stale_state_dirs(
-        _STATE.state_dir(),
-        base_dir=base_dir,
-        ppid_ttl_seconds=ppid_ttl_seconds,
-        named_ttl_seconds=named_ttl_seconds,
-    )
-
-
-def _load_always_on_context(root: Path | None = None) -> str:
-    target_root = root if root is not None else _active_repo_root()
-    retired_on = _retired.is_enabled()
-    return _hooks._load_always_on_context(
-        target_root,
-        retired_tools_enabled=retired_on,
-        staged_images_dir=_retired.STAGED_IMAGES_DIR if retired_on else None,
-    )
-
-
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
     target_root = root if root is not None else _active_repo_root()
-    ctx = _load_always_on_context(target_root)
+    ctx = _hooks._load_always_on_context(target_root)
     if not ctx:
         return result
     digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
@@ -190,83 +94,6 @@ def _owning_party_quest_root(p: Path) -> Path | None:
     return None
 
 
-def _github_api_request(
-    cwd: Path,
-    method: str,
-    endpoint: str,
-    *,
-    params: dict[str, str | int] | None = None,
-    payload: dict | list | None = None,
-    accept: str = "application/vnd.github+json",
-    api_version: str = GITHUB_API_VERSION,
-    timeout: int = 20,
-) -> tuple[bool, object]:
-    return _gh._github_api_request(
-        cwd,
-        method,
-        endpoint,
-        params=params,
-        payload=payload,
-        accept=accept,
-        api_version=api_version,
-        timeout=timeout,
-        env_fn=_mcp_env,
-    )
-
-
-def _github_api_get(
-    cwd: Path,
-    endpoint: str,
-    *,
-    params: dict[str, str | int] | None = None,
-    accept: str = "application/vnd.github+json",
-    api_version: str = GITHUB_API_VERSION,
-    timeout: int = 20,
-) -> tuple[bool, object]:
-    return _github_api_request(
-        cwd,
-        "GET",
-        endpoint,
-        params=params,
-        accept=accept,
-        api_version=api_version,
-        timeout=timeout,
-    )
-
-
-def _github_graphql_request(
-    cwd: Path,
-    query: str,
-    variables: dict | None = None,
-    *,
-    timeout: int = 30,
-) -> tuple[bool, object]:
-    return _gh._github_graphql_request(cwd, query, variables, timeout=timeout, env_fn=_mcp_env)
-
-
-def _create_github_pr_api(
-    cwd: Path, head: str, base: str, title: str, body: str, draft: bool
-) -> str:
-    return _gh._create_github_pr_api(
-        cwd, head, base, title, body, draft, api_request_fn=_github_api_request
-    )
-
-
-def _link_pr_stack_api(cwd: Path, top_branch: str) -> str:
-    return _gh._link_pr_stack_api(
-        cwd, top_branch, api_get_fn=_github_api_get, api_request_fn=_github_api_request
-    )
-
-
-def _drop_stale_review_records(root: Path, branch: str) -> None:
-    _hooks._drop_stale_review_records(
-        root,
-        branch,
-        load_hooks_config_fn=_load_hooks_config,
-        graphql_fn=_github_graphql_request,
-    )
-
-
 def _run(
     cmd: list[str],
     cwd: Path | None = None,
@@ -280,41 +107,6 @@ def _run(
     )
 
 
-def _run_no_pkill_hook(command_line: str, cwd: Path, root: Path | None = None) -> tuple[bool, str]:
-    target_root = root if root is not None else _active_repo_root()
-    return _hooks._run_no_pkill_hook(command_line, cwd, target_root, MCP_DIR)
-
-
-def _run_pre_commit_hook(root: Path | None = None) -> tuple[bool, str]:
-    target_root = root if root is not None else _active_repo_root()
-    return _hooks._run_pre_commit_hook(target_root, MCP_DIR)
-
-
-def _run_pre_push_hook(branch: str, root: Path | None = None, tip: str = "") -> tuple[bool, str]:
-    target_root = root if root is not None else _active_repo_root()
-    return _hooks._run_pre_push_hook(
-        branch,
-        target_root,
-        MCP_DIR,
-        tip=tip,
-        resolve_tip_fn=_resolve_branch_tip,
-        drop_stale_fn=_drop_stale_review_records,
-    )
-
-
-def _run_ui_shots_hook(root: Path | None = None) -> tuple[bool, str]:
-    if not _retired.is_enabled():
-        return True, ""
-    target_root = root if root is not None else _active_repo_root()
-    return _retired._run_ui_shots_hook(
-        target_root, _STATE, MCP_DIR, load_hooks_config_fn=_load_hooks_config
-    )
-
-
-def _build_sandbox_profile(root: Path, repo: Literal["party-quest", "mcp-bridge"]) -> str:
-    return _runner._build_sandbox_profile(root, repo, repo_root=REPO_ROOT, mcp_dir=MCP_DIR)
-
-
 def _current_branch(cwd: Path) -> str:
     try:
         return subprocess.check_output(
@@ -322,11 +114,6 @@ def _current_branch(cwd: Path) -> str:
         ).strip()
     except (subprocess.CalledProcessError, OSError) as err:
         raise ValueError(f"Failed to determine current git branch in {cwd}: {err}") from err
-
-
-def _shell_git_push_targets(command: str, root: Path) -> list[str] | None:
-    """If any command segment runs `git ... push`, return target branch names (or None)."""
-    return _shell_parser_git_push_targets(command, root, _current_branch)
 
 
 def _resolve_party_quest_root(worktree: str = "") -> Path:
@@ -373,7 +160,7 @@ def _check_staging_secrets(root: Path, rels: list[str] | None = None) -> None:
         cmd.extend(["--", *rels])
     action_label = "git add" if rels else "git add -A"
     try:
-        st = subprocess.run(cmd, cwd=root, capture_output=True, text=True, shell=False)
+        st = subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, shell=False)
     except OSError as err:
         raise ValueError(f"Failed to inspect working tree before {action_label}: {err}") from err
     if st.returncode != 0:
@@ -434,7 +221,7 @@ def _py_compile_mcp_bridge() -> tuple[bool, str]:
     py_files = sorted(str(p) for p in MCP_DIR.glob("*.py") if p.is_file())
     if not py_files:
         return True, ""
-    env, secrets = _shell_env()
+    env, secrets = _session._shell_env(MCP_DIR)
     with tempfile.TemporaryDirectory(prefix="mcp_pyc_") as tmp_pycache:
         env["PYTHONPYCACHEPREFIX"] = tmp_pycache
         try:
@@ -448,9 +235,9 @@ def _py_compile_mcp_bridge() -> tuple[bool, str]:
                 shell=False,
             )
         except OSError as err:
-            return False, _scrub(f"Refused: failed to run py_compile: {err}", secrets)
+            return False, _session._scrub(f"Refused: failed to run py_compile: {err}", secrets)
     if check.returncode != 0:
-        out = _scrub(f"{check.stdout}{check.stderr}".strip(), secrets)
+        out = _session._scrub(f"{check.stdout}{check.stderr}".strip(), secrets)
         return False, f"Refused: py_compile failed:\n{out}"
     return True, ""
 
@@ -459,7 +246,7 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
     tests_dir = MCP_DIR / "tests"
     if not tests_dir.is_dir():
         return True, ""
-    env, secrets = _shell_env()
+    env, secrets = _session._shell_env(MCP_DIR)
     has_pytest = importlib.util.find_spec("pytest") is not None
     cmd = (
         [sys.executable, "-m", "pytest", "-q"]
@@ -480,9 +267,9 @@ def _run_mcp_bridge_tests() -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, "Refused: mcp-bridge tests timed out after 120s"
     except OSError as err:
-        return False, _scrub(f"Refused: failed to run mcp-bridge tests: {err}", secrets)
+        return False, _session._scrub(f"Refused: failed to run mcp-bridge tests: {err}", secrets)
     if proc.returncode != 0:
-        out = _scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
+        out = _session._scrub((proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(), secrets)
         return False, f"Refused: mcp-bridge tests failed:\n{out}"
     return True, ""
 
@@ -498,19 +285,15 @@ def worktree(
 ) -> str:
     """Manage party-quest git worktrees and roots: list, new, use, or done."""
     if action == "list":
-        state_desc = "in-memory" if _STATE.use_in_memory() else str(_STATE.state_dir())
-        sandbox_desc = "enabled" if _sandbox_enabled() else "disabled"
+        sandbox_desc = "enabled" if _runner._sandbox_enabled() else "disabled"
         lines = [
             f"ACTIVE_ROOT={_active_repo_root()}",
             f"REPO_ROOT={REPO_ROOT}",
             f"MCP_FILE={Path(__file__).resolve()}",
-            f"STATE_DIR={state_desc}",
             f"SANDBOX={sandbox_desc}",
             f"PID={os.getpid()}",
+            _run(["git", "worktree", "list"], cwd=REPO_ROOT),
         ]
-        if _retired.is_enabled():
-            lines.extend(f"EXTRA_ROOT={r}" for r in _retired._extra_roots(MCP_DIR))
-        lines.append(_run(["git", "worktree", "list"], cwd=REPO_ROOT))
         return _maybe_prepend_context("\n".join(lines))
 
     if action == "new":
@@ -521,7 +304,6 @@ def worktree(
             wt_path = (WORKTREES_DIR / target).resolve()
             if wt_path.is_dir():
                 _set_active_repo_root(wt_path)
-                _reset_turn_id(root=wt_path)
                 _STATE.reset_sent_rules()
                 return _maybe_prepend_context(f"{out}\nACTIVE_ROOT={wt_path}")
         return _maybe_prepend_context(out)
@@ -547,12 +329,9 @@ def worktree(
         wt_path = (WORKTREES_DIR / target).resolve()
         was_active = _active_repo_root() == wt_path
         out = _run(["./.agents/bin/worktree.sh", "done", target], cwd=REPO_ROOT, timeout=120)
-        if out.startswith("exit_code=0\n"):
-            _reset_turn_id(root=wt_path)
-            if was_active:
-                _set_active_repo_root(REPO_ROOT)
-                _reset_turn_id(root=REPO_ROOT)
-                return _maybe_prepend_context(f"{out}\nACTIVE_ROOT={REPO_ROOT}")
+        if out.startswith("exit_code=0\n") and was_active:
+            _set_active_repo_root(REPO_ROOT)
+            return _maybe_prepend_context(f"{out}\nACTIVE_ROOT={REPO_ROOT}")
         return _maybe_prepend_context(out)
 
     raise ValueError(f"Invalid worktree action: {action}")
@@ -561,18 +340,18 @@ def worktree(
 def _check_party_quest_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, list[str], str]:
     """Run party-quest shell guardrails and hooks. Returns (allowed, pre_notes, block_reason)."""
     pre_notes: list[str] = []
-    blocked_review = _shell_invokes_blocked_review(cleaned)
+    blocked_review = _parser._shell_invokes_blocked_review(cleaned)
     if blocked_review:
         return False, pre_notes, blocked_review
-    hook_bypass = _shell_bypasses_git_hooks(cleaned)
+    hook_bypass = _parser._shell_bypasses_git_hooks(cleaned)
     if hook_bypass:
         return False, pre_notes, hook_bypass
-    bulk_push_flag = _shell_git_push_has_bulk_flag(cleaned)
+    bulk_push_flag = _parser._shell_git_push_has_bulk_flag(cleaned)
     if bulk_push_flag:
         return False, pre_notes, f"Refused: git push {bulk_push_flag} is blocked. Push a single feature branch."
 
-    push_targets = _shell_git_push_targets(cleaned, run_cwd)
-    ok_pkill, pkill_note = _run_no_pkill_hook(cleaned, run_cwd, root=root)
+    push_targets = _parser._shell_git_push_targets(cleaned, run_cwd, _current_branch)
+    ok_pkill, pkill_note = _hooks._run_no_pkill_hook(cleaned, run_cwd, root, MCP_DIR)
     if not ok_pkill:
         return False, pre_notes, pkill_note
     if pkill_note:
@@ -581,44 +360,11 @@ def _check_party_quest_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> 
         for target_branch in push_targets:
             if target_branch in {"main", "master", "HEAD"}:
                 return False, pre_notes, f"Refused: cannot push '{target_branch}'. Use a feature branch."
-            ok_push, push_note = _run_pre_push_hook(target_branch, root=root)
+            ok_push, push_note = _hooks._run_pre_push_hook(target_branch, root, MCP_DIR)
             if not ok_push:
                 return False, pre_notes, push_note
             if push_note:
                 pre_notes.append(push_note)
-    if _shell_invokes_git_commit(cleaned):
-        ok_commit, commit_note = _run_pre_commit_hook(root=root)
-        if not ok_commit:
-            return False, pre_notes, commit_note
-        if commit_note:
-            pre_notes.append(commit_note)
-    if _shell_invokes_gh_pr_create(cleaned):
-        is_draft_pr = any(
-            tok in {"--draft", "-d"}
-            for seg in _parse_shell_commands(cleaned)
-            if Path(seg[0]).name == "gh"
-            for tok in seg[1:]
-        )
-        if not is_draft_pr:
-            try:
-                pr_branch = _current_branch(run_cwd)
-            except ValueError:
-                pr_branch = ""
-            if pr_branch and pr_branch not in {"main", "master", "HEAD"}:
-                ok_pr, pr_note = _run_pre_push_hook(pr_branch, root=root)
-                if not ok_pr:
-                    return False, pre_notes, pr_note
-                if pr_note:
-                    pre_notes.append(pr_note)
-
-    # Run ui-shots-on-stop.py last (when retired file tools are enabled) so refused
-    # commands do not burn its one-time retry latch.
-    if _shell_invokes_git_commit(cleaned) or _shell_invokes_gh_pr_create(cleaned):
-        ok_ui, ui_note = _run_ui_shots_hook(root=root)
-        if not ok_ui:
-            return False, pre_notes, ui_note
-        if ui_note:
-            pre_notes.append(ui_note)
     return True, pre_notes, ""
 
 
@@ -633,47 +379,28 @@ def shell(
 ) -> str:
     """Run a sandboxed bash command in party-quest (active/specified worktree) or mcp-bridge.
 
-    Runs inside a macOS sandbox (no outbound internet, writes restricted to the active repo/tmp/caches,
-    credentials and GH_TOKEN blocked) and enforces .agents/hooks/no-pkill.py and .githooks/ for party-quest.
+    Strips GH_TOKEN, wraps in macOS sandbox-exec when available, and enforces
+    .agents/hooks/no-pkill.py and .githooks/ guards for party-quest.
     If the command is still running after wait_seconds (or background=True), returns a job_id to poll
     or kill via shell_job so long commands like check.sh or ui-gallery.sh never hit MCP timeouts.
     """
     cleaned = command.strip()
     if not cleaned:
         raise ValueError("command must be non-empty")
-    wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
+    wait = max(0, min(_runner.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
     root = _resolve_git_root(repo, worktree=worktree)
-    run_cwd = _resolve_shell_cwd(root, cwd)
+    run_cwd = _runner._resolve_shell_cwd(root, cwd)
 
     pre_notes: list[str] = []
     if repo == "party-quest":
         allowed, pre_notes, block_reason = _check_party_quest_shell_guards(cleaned, run_cwd, root)
         if not allowed:
             return _prepend_context_for(block_reason, root, worktree)
-    elif repo == "mcp-bridge" and _shell_invokes_git_commit(cleaned):
-        ok_compile, compile_err = _py_compile_mcp_bridge()
-        if not ok_compile:
-            return compile_err
-        ok_tests, test_err = _run_mcp_bridge_tests()
-        if not ok_tests:
-            return test_err
 
-    on_finish = None
-    if repo == "party-quest" and _retired.is_enabled():
-        ui_snapshot_before = _retired._snapshot_ui_files(root)
-        on_finish = _retired._make_shell_ui_finish_hook(
-            cleaned,
-            root,
-            ui_snapshot_before=ui_snapshot_before,
-            log_turn_event_fn=lambda k, v, root=root: _retired._log_turn_event(
-                k, v, root, _STATE, load_hooks_config_fn=_load_hooks_config
-            ),
-            reset_turn_id_fn=_reset_turn_id,
-        )
-    _prune_shell_jobs()
-    env, secrets = _shell_env()
-    if _sandbox_enabled():
-        profile = _build_sandbox_profile(root, repo)
+    _runner._prune_shell_jobs()
+    env, secrets = _session._shell_env(MCP_DIR)
+    if _runner._sandbox_enabled():
+        profile = _runner._build_sandbox_profile(root, repo, repo_root=REPO_ROOT, mcp_dir=MCP_DIR)
         argv = ["/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-lc", cleaned]
     else:
         argv = ["/bin/bash", "-lc", cleaned]
@@ -683,6 +410,7 @@ def shell(
             argv,
             cwd=run_cwd,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -690,33 +418,23 @@ def shell(
             start_new_session=True,
         )
     except OSError as err:
-        out = _scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
+        out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
         return _prepend_context_for(out, root, worktree) if repo == "party-quest" else out
 
     job_id = uuid.uuid4().hex[:10]
-    job = _ShellJob(
-        job_id,
-        cleaned,
-        run_cwd,
-        repo,
-        root,
-        worktree,
-        proc,
-        secrets,
-        on_finish=on_finish,
-    )
-    with _SHELL_JOBS_LOCK:
-        _SHELL_JOBS[job_id] = job
+    job = _runner._ShellJob(job_id, cleaned, run_cwd, repo, root, worktree, proc, secrets)
+    with _runner._SHELL_JOBS_LOCK:
+        _runner._SHELL_JOBS[job_id] = job
 
     if not background and wait > 0:
         job.done_event.wait(timeout=wait)
 
-    res, done = _format_shell_result(job)
+    res, done = _runner._format_shell_result(job)
     if pre_notes:
         res = "\n".join(pre_notes + [res]).strip()
     if done:
-        with _SHELL_JOBS_LOCK:
-            _SHELL_JOBS.pop(job_id, None)
+        with _runner._SHELL_JOBS_LOCK:
+            _runner._SHELL_JOBS.pop(job_id, None)
     return _prepend_context_for(res, root, worktree) if repo == "party-quest" else res
 
 
@@ -728,25 +446,25 @@ def shell_job(
 ) -> str:
     """Poll output/completion of a background shell job or kill it."""
     jid = job_id.strip()
-    with _SHELL_JOBS_LOCK:
-        job = _SHELL_JOBS.get(jid)
+    with _runner._SHELL_JOBS_LOCK:
+        job = _runner._SHELL_JOBS.get(jid)
     if job is None:
         raise ValueError(f"Unknown or expired shell job_id: {job_id}")
     if action == "kill":
         job.kill()
-        res, done = _format_shell_result(job)
+        res, done = _runner._format_shell_result(job)
         if done:
-            with _SHELL_JOBS_LOCK:
-                _SHELL_JOBS.pop(jid, None)
+            with _runner._SHELL_JOBS_LOCK:
+                _runner._SHELL_JOBS.pop(jid, None)
         return res
     if action == "poll":
-        wait = max(0, min(SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
+        wait = max(0, min(_runner.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
         if wait > 0 and not job.done_event.is_set():
             job.done_event.wait(timeout=wait)
-        res, done = _format_shell_result(job)
+        res, done = _runner._format_shell_result(job)
         if done:
-            with _SHELL_JOBS_LOCK:
-                _SHELL_JOBS.pop(jid, None)
+            with _runner._SHELL_JOBS_LOCK:
+                _runner._SHELL_JOBS.pop(jid, None)
         return res
     raise ValueError(f"Invalid shell_job action: {action}")
 
@@ -774,20 +492,17 @@ def git_commit(
             return f"Refused: git add failed:\n{add_out}"
         return _run(["git", "commit", "-m", message], cwd=MCP_DIR)
 
-    ok_hook, hook_note = _run_pre_commit_hook(root=root)
+    has_pre_commit = (root / ".githooks/pre-commit").is_file()
+    ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR)
     if not ok_hook:
         return _prepend_context_for(hook_note, root, worktree)
-    ok_ui, ui_reason = _run_ui_shots_hook(root=root)
-    if not ok_ui:
-        return _prepend_context_for(ui_reason, root, worktree)
     add_out = _stage_paths(root, "party-quest", paths)
     if not add_out.startswith("exit_code=0\n"):
         return _prepend_context_for(f"Refused: git add failed:\n{add_out}", root, worktree)
-    out = _run(["git", "commit", "-m", message], cwd=root)
-    if out.startswith("exit_code=0\n"):
-        _reset_turn_id(root=root)
-    notes = [n for n in (ui_reason, hook_note) if n and n not in out]
-    res = "\n".join(notes + [out]).strip() if notes else out
+    # Skip re-running .githooks/pre-commit inside git commit when we just ran it above.
+    commit_cmd = ["git", "commit", "--no-verify", "-m", message] if has_pre_commit else ["git", "commit", "-m", message]
+    out = _run(commit_cmd, cwd=root)
+    res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
     return _prepend_context_for(res, root, worktree)
 
 
@@ -846,16 +561,20 @@ def git_push(
             f"Refused: cannot push '{target_branch}'. Use a feature branch.", root, worktree
         )
     target_branch = _validate_ref(target_branch, "branch name")
-    ok_hook, hook_note = _run_pre_push_hook(target_branch, root=root)
+    has_pre_push = (root / ".githooks/pre-push").is_file()
+    ok_hook, hook_note = _hooks._run_pre_push_hook(target_branch, root, MCP_DIR)
     if not ok_hook:
         return _prepend_context_for(hook_note, root, worktree)
+    # Skip re-running .githooks/pre-push inside git push when we just ran it above.
     push_cmd = ["git", "push", "-u"]
+    if has_pre_push:
+        push_cmd.append("--no-verify")
     if force_with_lease:
         push_cmd.append("--force-with-lease")
     push_cmd.extend(["--", remote, target_branch])
     out = _run(push_cmd, cwd=root, timeout=60)
     if not out.startswith("exit_code=0\n"):
-        out = _append_mcp_review_hint(out)
+        out = _hooks._append_mcp_review_hint(out)
     res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
     return _prepend_context_for(res, root, worktree)
 
@@ -874,15 +593,11 @@ def create_pr(
     base_ref = _validate_ref(base, "base branch")
     hook_note = ""
     if not draft:
-        ok_hook, hook_note = _run_pre_push_hook(branch, root=active_root)
+        ok_hook, hook_note = _hooks._run_pre_push_hook(branch, active_root, MCP_DIR)
         if not ok_hook:
             return _prepend_context_for(hook_note, active_root, worktree)
-    ok_ui, ui_reason = _run_ui_shots_hook(root=active_root)
-    if not ok_ui:
-        return _prepend_context_for(ui_reason, active_root, worktree)
-    out = _create_github_pr_api(active_root, branch, base_ref, title, body, draft)
-    notes = [n for n in (ui_reason, hook_note) if n]
-    res = "\n".join(notes + [out]).strip() if notes else out
+    out = _gh._create_github_pr_api(active_root, branch, base_ref, title, body, draft)
+    res = f"{hook_note}\n{out}".strip() if hook_note else out
     return _prepend_context_for(res, active_root, worktree)
 
 
@@ -917,7 +632,7 @@ def update_pr(
     pre_notes: list[str] = []
     needs_pr_gate_check = repo == "party-quest" and (draft is False or "base" in patch_payload)
     if needs_pr_gate_check:
-        ok_get, get_data = _github_api_get(root, f"pulls/{number}")
+        ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}")
         if not ok_get:
             return _finish(str(get_data))
         if isinstance(get_data, dict):
@@ -936,30 +651,15 @@ def update_pr(
         if transitioning_ready or retargeting_non_draft:
             if not head_ref or not effective_base:
                 return _finish(f"Refused: PR #{number} response missing head/base ref for review gate.")
-            ok_hook, hook_note = _run_pre_push_hook(head_ref, root=root)
+            ok_hook, hook_note = _hooks._run_pre_push_hook(head_ref, root, MCP_DIR)
             if not ok_hook:
                 return _finish(hook_note)
             if hook_note:
                 pre_notes.append(hook_note)
-        if transitioning_ready:
-            ui_root = root
-            if not worktree.strip() and head_ref:
-                candidate_wt = (WORKTREES_DIR / head_ref).resolve()
-                if (
-                    candidate_wt.is_dir()
-                    and candidate_wt.is_relative_to(WORKTREES_DIR)
-                    and (candidate_wt / ".git").exists()
-                ):
-                    ui_root = candidate_wt
-            ok_ui, ui_note = _run_ui_shots_hook(root=ui_root)
-            if not ok_ui:
-                return _finish(ui_note)
-            if ui_note:
-                pre_notes.append(ui_note)
 
     rest_patched = False
     if patch_payload:
-        ok, data = _github_api_request(root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30)
+        ok, data = _gh._github_api_request(root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30)
         if not ok:
             return _finish(str(data))
         rest_patched = True
@@ -968,7 +668,7 @@ def update_pr(
 
     if draft is not None:
         if not pr_dict:
-            ok_get, get_data = _github_api_get(root, f"pulls/{number}")
+            ok_get, get_data = _gh._github_api_get(root, f"pulls/{number}")
             if not ok_get:
                 return _finish(str(get_data))
             if isinstance(get_data, dict):
@@ -991,7 +691,7 @@ def update_pr(
                 else "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
                 "{ pullRequest { isDraft url } } }"
             )
-            ok_gql, gql_data = _github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
+            ok_gql, gql_data = _gh._github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
             if not ok_gql:
                 return _finish(f"{prefix}{gql_data}")
 
@@ -1038,14 +738,14 @@ def view_prs(
                 params["head"] = f"{owner_part}:{_validate_ref(branch_part, 'head branch')}"
             else:
                 branch_part = _validate_ref(cleaned_head, "head branch")
-                slug = _github_repo_slug(root)
+                slug = _gh._github_repo_slug(root)
                 owner_part = slug.split("/", 1)[0] if slug and "/" in slug else ""
                 params["head"] = f"{owner_part}:{branch_part}" if owner_part else branch_part
-        ok, data = _github_api_get(root, "pulls", params=params)
+        ok, data = _gh._github_api_get(root, "pulls", params=params)
         out = str(data) if not ok else _format_pr_list(data if isinstance(data, list) else [], state)
         return _finish(out)
 
-    ok, pr_data = _github_api_get(root, f"pulls/{number}")
+    ok, pr_data = _gh._github_api_get(root, f"pulls/{number}")
     if not ok:
         return _finish(str(pr_data))
     pr_dict = pr_data if isinstance(pr_data, dict) else {}
@@ -1066,10 +766,10 @@ def view_prs(
     fetched: dict[str, tuple[bool, object]] = {}
     if len(fetch_specs) == 1:
         key, args, kwargs = fetch_specs[0]
-        fetched[key] = _github_api_get(*args, **kwargs)
+        fetched[key] = _gh._github_api_get(*args, **kwargs)
     elif fetch_specs:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_specs)) as pool:
-            futs = {key: pool.submit(_github_api_get, *args, **kwargs) for key, args, kwargs in fetch_specs}
+            futs = {key: pool.submit(_gh._github_api_get, *args, **kwargs) for key, args, kwargs in fetch_specs}
             for key, fut in futs.items():
                 fetched[key] = fut.result()
 
@@ -1126,7 +826,7 @@ def stack_link(top_branch: str = "", worktree: str = "") -> str:
     if raw_branch.startswith("refs/heads/"):
         raw_branch = raw_branch[len("refs/heads/") :]
     branch = _validate_ref(raw_branch, "top branch", disallow_main=True)
-    out = _link_pr_stack_api(active_root, branch)
+    out = _gh._link_pr_stack_api(active_root, branch)
     return _prepend_context_for(out, active_root, worktree)
 
 
@@ -1146,8 +846,8 @@ def review(
             f"Refused: currently on '{branch}'. Switch to a feature branch first.", active_root, worktree
         )
     base_ref = _validate_ref(base, "base ref")
-    cfg = _load_hooks_config(active_root)
-    store = _load_review_store(active_root)
+    cfg = _hooks._load_hooks_config(active_root)
+    store = _hooks._load_review_store(active_root)
     try:
         tip = subprocess.check_output(
             ["git", "-C", str(active_root), "rev-parse", branch], text=True, stderr=subprocess.PIPE
@@ -1176,7 +876,6 @@ def review(
             else ""
         )
         expected_last = store.expected_last_line(branch, tip, base_ref)
-        file_read_tool = "read_file" if _retired.is_enabled() else "client:view_file"
         header = (
             f"WORKTREE={active_root}\n"
             f"BRANCH={branch}\n"
@@ -1188,8 +887,8 @@ def review(
             "Do NOT run review.py or agy. "
             "IMPORTANT: The Code Reviewer subagent has NO MCP or local filesystem tools and can ONLY read "
             "what you inline into its prompt. The review-context.sh output is attached below; if it omits "
-            f"any large files (>40 KB) or truncates (>120,000 chars), YOU (the parent agent) must fetch the "
-            f"omitted files/diff hunks via {file_read_tool} or shell('git diff ...') and inline them into the "
+            "any large files (>40 KB) or truncates (>120,000 chars), YOU (the parent agent) must fetch the "
+            "omitted files/diff hunks via client:view_file or shell('git diff ...') and inline them into the "
             "subagent prompt (or split the review by file group) before invoking it. "
             "Focus on real behavioral bugs, missing edge cases, and test quality (tautological assertions, "
             "untested failure paths, or tests that wouldn't fail without the fix)—not just style. "
@@ -1202,22 +901,13 @@ def review(
             parts.append(
                 "WARNING: review-context.sh output exceeded 120,000 chars and was truncated in the middle. "
                 "The Code Reviewer subagent has no MCP or filesystem tools—fetch omitted files or diff hunks "
-                f"yourself via {file_read_tool} or shell('git diff ...') and inline them into the subagent prompt "
+                "yourself via client:view_file or shell('git diff ...') and inline them into the subagent prompt "
                 "(or split the review by file group)."
             )
         if reviewer_md:
             parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
-        changed_paths: list[str] = []
-        diff_range = f"{prev}..{tip}" if prev else f"{base_ref}...{tip}"
-        try:
-            diff_names = subprocess.check_output(
-                ["git", "-C", str(active_root), "diff", "--name-only", diff_range],
-                text=True,
-                stderr=subprocess.PIPE,
-            )
-            changed_paths = [ln.strip() for ln in diff_names.splitlines() if ln.strip()]
-        except (subprocess.CalledProcessError, OSError):
-            changed_paths = []
+        # review-context.sh already appends all conditional rules (design, style, tests, ui);
+        # add AGENTS.md and always_on rules (except workflow.md) so the reviewer sees them too.
         extra_rules: list[Path] = []
         agents_md = active_root / ".agents/AGENTS.md"
         if agents_md.is_file():
@@ -1233,12 +923,6 @@ def review(
                     continue
                 if _parse_frontmatter(text).get("trigger") == "always_on":
                     extra_rules.append(rule_file)
-                elif changed_paths:
-                    patterns = _parse_rule_paths(text)
-                    if patterns and any(
-                        _match_rule_glob(cp, pat) for cp in changed_paths for pat in patterns
-                    ):
-                        extra_rules.append(rule_file)
         for rule_path in extra_rules:
             rel_rule = rule_path.relative_to(active_root).as_posix()
             parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
@@ -1262,12 +946,5 @@ def review(
     raise ValueError(f"Invalid review action: {action}")
 
 
-if _retired.is_enabled():
-    _retired.register_tools(mcp, sys.modules[__name__])
-
-
 if __name__ == "__main__":
-    _cleanup_stale_state_dirs()
-    if _retired.is_enabled():
-        _retired._cleanup_stale_staged_images()
     mcp.run(transport="stdio")

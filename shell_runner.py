@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
 
 from session import _mcp_env, _scrub
 from text_utils import _sbpl_escape, _strip_ansi, _truncate_text
@@ -39,6 +39,7 @@ def _run_subprocess(
             cmd,
             cwd=cwd,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -176,8 +177,6 @@ class _ShellJob:
         worktree: str,
         proc: subprocess.Popen[str],
         secrets: dict[str, str],
-        *,
-        on_finish: Callable[[int], None] | None = None,
     ) -> None:
         self.job_id = job_id
         self.command = command
@@ -187,7 +186,6 @@ class _ShellJob:
         self.worktree = worktree
         self.proc = proc
         self.secrets = secrets
-        self._on_finish = on_finish
         self.started_at = time.time()
         self.finished_at: float | None = None
         self.exit_code: int | None = None
@@ -223,11 +221,7 @@ class _ShellJob:
             with self._lock:
                 self.exit_code = rc
                 self.finished_at = time.time()
-            try:
-                if self._on_finish is not None:
-                    self._on_finish(rc)
-            finally:
-                self.done_event.set()
+            self.done_event.set()
 
     def output(self) -> str:
         with self._lock:

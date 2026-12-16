@@ -220,26 +220,6 @@ def _git_subcommand_index(seg: list[str]) -> tuple[str, int] | None:
     return None
 
 
-def _shell_invokes_git_commit(command: str) -> bool:
-    """Return True if any command segment runs `git ... commit`."""
-    for seg in _parse_shell_commands(command):
-        sub = _git_subcommand_index(seg)
-        if sub is not None and sub[0] == "commit":
-            return True
-    return False
-
-
-def _shell_invokes_gh_pr_create(command: str) -> bool:
-    """Return True if any command segment runs `gh pr create`."""
-    for seg in _parse_shell_commands(command):
-        if Path(seg[0]).name != "gh":
-            continue
-        non_flags = [tok for tok in seg[1:] if not tok.startswith("-")]
-        if len(non_flags) >= 2 and non_flags[0] == "pr" and non_flags[1] == "create":
-            return True
-    return False
-
-
 def _shell_git_push_has_bulk_flag(command: str) -> str | None:
     """Return the offending flag if any `git push` segment uses --all, --branches, or --mirror."""
     for seg in _parse_shell_commands(command):
