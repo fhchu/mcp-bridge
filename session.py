@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
+CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -50,7 +51,7 @@ def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False
     return cleaned
 
 
-def _load_mcp_env(mcp_dir: Path) -> dict[str, str]:
+def _parse_dotenv(mcp_dir: Path, allowed_keys: tuple[str, ...]) -> dict[str, str]:
     env_file = mcp_dir / ".env"
     if not env_file.is_file():
         return {}
@@ -62,9 +63,17 @@ def _load_mcp_env(mcp_dir: Path) -> dict[str, str]:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip().strip("\"'")
-        if key in SECRET_ENV_KEYS and val:
+        if key in allowed_keys and val:
             loaded[key] = val
     return loaded
+
+
+def _load_mcp_env(mcp_dir: Path) -> dict[str, str]:
+    return _parse_dotenv(mcp_dir, SECRET_ENV_KEYS)
+
+
+def _load_mcp_config(mcp_dir: Path) -> dict[str, str]:
+    return _parse_dotenv(mcp_dir, CONFIG_ENV_KEYS)
 
 
 def _mcp_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:

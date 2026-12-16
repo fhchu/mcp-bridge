@@ -20,6 +20,9 @@ if [ ! -f "$ENV_FILE" ]; then
   cat > "$ENV_FILE" <<'EOF'
 # GitHub Personal Access Token (never commit this file)
 GH_TOKEN=
+
+# Optional: default repo path when repo="" (defaults to ~/Documents)
+# REPO_ROOT=~/Documents/my-repo
 EOF
   chmod 600 "$ENV_FILE"
   echo "Created $ENV_FILE — add your GitHub PAT to GH_TOKEN= before using PR/git tools."

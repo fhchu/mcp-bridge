@@ -486,6 +486,53 @@ class DynamicHooksTests(unittest.TestCase):
                 use_git_auth=True,
             )
 
+    def test_generic_review_context_works_on_plain_git_repo_and_falls_back_to_main(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "init", "-b", "main"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True)
+
+            # Create feature branch with a commit and optional .agents/AGENTS.md (no review_store.py)
+            subprocess.run(["git", "switch", "-c", "feat/calc"], cwd=root, check=True, capture_output=True)
+            (root / ".agents").mkdir()
+            (root / ".agents/AGENTS.md").write_text("# Repo Guide\nAlways validate input.\n", encoding="utf-8")
+            (root / "app.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "update x"], cwd=root, check=True, capture_output=True)
+
+            with (
+                mock.patch.object(mb, "_resolve_git_root", return_value=root),
+                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            ):
+                ctx = mb.review(action="context")
+                rec = mb.review(action="record", report="No findings.")
+
+            self.assertIn("BRANCH=feat/calc", ctx)
+            self.assertIn("BASE=main", ctx)
+            self.assertIn("REVIEW_MODE=generic", ctx)
+            self.assertIn("== .agents/AGENTS.md ==", ctx)
+            self.assertIn("Always validate input.", ctx)
+            self.assertIn("== Commits (main..HEAD) ==", ctx)
+            self.assertIn("update x", ctx)
+            self.assertIn("== Diff (main...HEAD) ==", ctx)
+            self.assertIn("+x = 2", ctx)
+            self.assertIn("does not configure .agents/ review scripts", rec)
+
+            # Working tree diff fallback when HEAD == base
+            subprocess.run(["git", "switch", "main"], cwd=root, check=True, capture_output=True)
+            (root / "app.py").write_text("x = 99\n", encoding="utf-8")
+            with (
+                mock.patch.object(mb, "_resolve_git_root", return_value=root),
+                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            ):
+                wt_ctx = mb.review(action="context", base="main")
+            self.assertIn("== Working Tree Diff (HEAD) ==", wt_ctx)
+            self.assertIn("+x = 99", wt_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

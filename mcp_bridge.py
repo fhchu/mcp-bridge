@@ -18,17 +18,28 @@ import session as _session
 import shell_parser as _parser
 import shell_runner as _runner
 
-REPO_ROOT = Path(os.environ.get("REPO_ROOT", Path.home() / "Documents/party-quest")).resolve()
 MCP_DIR = Path(__file__).resolve().parent
 
 
+def _default_repo_root() -> Path:
+    raw = (
+        os.environ.get("REPO_ROOT", "").strip()
+        or _session._load_mcp_config(MCP_DIR).get("REPO_ROOT", "").strip()
+    )
+    return Path(raw).expanduser().resolve() if raw else (Path.home() / "Documents").resolve()
+
+
 def _default_repos_search_dirs() -> list[Path]:
-    raw = os.environ.get("MCP_REPOS_DIRS", "").strip()
+    raw = (
+        os.environ.get("MCP_REPOS_DIRS", "").strip()
+        or _session._load_mcp_config(MCP_DIR).get("MCP_REPOS_DIRS", "").strip()
+    )
     if raw:
         return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
     return [(Path.home() / "Documents/GitHub").resolve(), (Path.home() / "Documents").resolve()]
 
 
+REPO_ROOT = _default_repo_root()
 REPOS_SEARCH_DIRS = _default_repos_search_dirs()
 
 _GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")

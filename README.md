@@ -12,11 +12,11 @@ Gemini desktop's **Connected Folders** (`client:*`) already handle reading, sear
 | `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
 | `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` (when present) or native `git worktree` (stateless — pass `worktree=...` explicitly) |
 | `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
-| `review` | `context`, `record` | `context` → Gemini `invoke_subagent` → `record` (for repos with `.agents/` review scripts) |
+| `review` | `context`, `record` | `context` → Gemini `invoke_subagent` (works on any git repo; adds `record` when `.agents/` review scripts exist) |
 
 ## Repo Targeting
 
-Set `REPO_ROOT` in your environment to choose the default repo when `repo=""`, or target any repo explicitly:
+Set `REPO_ROOT` in `.env` or your environment to choose the default repo when `repo=""` (defaults to `~/Documents`), or target any repo explicitly:
 - **Short name**: any folder in `~/Documents/GitHub/` or `~/Documents/` (override with `MCP_REPOS_DIRS`).
 - **Local path**: any git repo path (or any directory for `shell`).
 - **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
@@ -35,6 +35,8 @@ This creates `.venv`, installs `mcp`, configures `.githooks`, scaffolds `.env` (
 
 ```dotenv
 GH_TOKEN=github_pat_...
+# Optional: default repo when repo="" (defaults to ~/Documents)
+# REPO_ROOT=~/Documents/my-repo
 ```
 
 Then add the MCP server in **Gemini desktop**:

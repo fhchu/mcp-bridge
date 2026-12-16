@@ -724,8 +724,33 @@ class MultiRepoTests(unittest.TestCase):
                 mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]),
                 mock.patch.object(mb, "_current_branch", return_value="feat/endgame"),
             ):
-                rev_out = mb.review(action="context", repo="chess")
-            self.assertIn("does not configure .agents/ review scripts", rev_out)
+                rev_rec = mb.review(action="record", report="No findings.", repo="chess")
+            self.assertIn("does not configure .agents/ review scripts", rev_rec)
+
+    def test_default_repo_root_uses_env_then_dotenv_then_documents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mcp_dir = Path(td).resolve()
+            custom = (mcp_dir / "my-proj").resolve()
+            custom.mkdir()
+            override = (mcp_dir / "env-proj").resolve()
+            override.mkdir()
+
+            with (
+                mock.patch.object(mb, "MCP_DIR", mcp_dir),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("REPO_ROOT", None)
+                self.assertEqual(mb._default_repo_root(), (Path.home() / "Documents").resolve())
+
+                (mcp_dir / ".env").write_text(f"GH_TOKEN=secret_tok\nREPO_ROOT={custom}\n", encoding="utf-8")
+                self.assertEqual(mb._default_repo_root(), custom)
+                # REPO_ROOT from .env must not leak into secret scrubbing
+                _env, secrets = session._mcp_env(mcp_dir)
+                self.assertNotIn("REPO_ROOT", secrets)
+                self.assertEqual(secrets.get("GH_TOKEN"), "secret_tok")
+
+                os.environ["REPO_ROOT"] = str(override)
+                self.assertEqual(mb._default_repo_root(), override)
 
 
 if __name__ == "__main__":

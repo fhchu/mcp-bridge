@@ -18,7 +18,7 @@ class PrViewTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(github_api, "_github_repo_slug", return_value="owner/party-quest"),
+            mock.patch.object(github_api, "_github_repo_slug", return_value="owner/demo-repo"),
         ]
         for p in self._patches:
             p.start()
@@ -135,7 +135,7 @@ class GitHubRestToolsTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(github_api, "_github_repo_slug", return_value="owner/party-quest"),
+            mock.patch.object(github_api, "_github_repo_slug", return_value="owner/demo-repo"),
         ]
         for p in self._patches:
             p.start()

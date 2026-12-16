@@ -576,6 +576,160 @@ def _run_pre_push_hook(
     return True, combined
 
 
+def _collect_repo_review_rules(active_root: Path, existing_text: str = "") -> list[str]:
+    """Return formatted optional reviewer.md and always-on .agents/ rules sections for a review bundle."""
+    parts: list[str] = []
+    reviewer_md_path = active_root / ".agents/agents/reviewer.md"
+    if reviewer_md_path.is_file():
+        reviewer_md = _strip_frontmatter_tools(
+            reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
+        )
+        if reviewer_md:
+            parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
+
+    extra_rules: list[Path] = []
+    agents_md = active_root / ".agents/AGENTS.md"
+    if agents_md.is_file() and "== .agents/AGENTS.md" not in existing_text:
+        extra_rules.append(agents_md)
+    rules_dir = active_root / ".agents/rules"
+    if rules_dir.is_dir():
+        for rule_file in sorted(rules_dir.glob("*.md")):
+            if rule_file.name == "workflow.md":
+                continue
+            try:
+                text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            rel_rule = rule_file.relative_to(active_root).as_posix()
+            if f"== {rel_rule}" in existing_text:
+                continue
+            if _parse_frontmatter(text).get("trigger") == "always_on":
+                extra_rules.append(rule_file)
+    for rule_path in extra_rules:
+        rel_rule = rule_path.relative_to(active_root).as_posix()
+        parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
+    return parts
+
+
+def _resolve_generic_base_ref(active_root: Path, base_ref: str) -> str | None:
+    """Verify base_ref exists, falling back to common main/master refs when default origin/main is absent."""
+    candidates = [base_ref]
+    if base_ref == "origin/main":
+        candidates.extend(["main", "origin/master", "master"])
+    for cand in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(active_root), "rev-parse", "--verify", "-q", f"{cand}^{{commit}}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+        except OSError:
+            return None
+        if proc.returncode == 0:
+            return cand
+    return None
+
+
+def _run_generic_review_context(
+    active_root: Path,
+    branch: str,
+    base_ref: str,
+    run_fn: Callable[..., str],
+) -> str:
+    """Build a standalone git diff review bundle for repos without .agents/ review scripts."""
+    try:
+        tip = subprocess.check_output(
+            ["git", "-C", str(active_root), "rev-parse", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
+    except (subprocess.CalledProcessError, OSError) as err:
+        raise ValueError(f"Failed to resolve HEAD commit SHA in {active_root}: {err}") from err
+
+    resolved_base = _resolve_generic_base_ref(active_root, base_ref)
+    if resolved_base is None:
+        return (
+            f"Refused: base ref '{base_ref}' could not be resolved in {active_root}. "
+            "Pass base=<ref> explicitly."
+        )
+
+    log_out = run_fn(
+        ["git", "log", "--oneline", f"{resolved_base}..{tip}"],
+        cwd=active_root,
+        timeout=30,
+        max_chars=10_000,
+    )
+    stat_out = run_fn(
+        ["git", "diff", "--stat", f"{resolved_base}...{tip}"],
+        cwd=active_root,
+        timeout=30,
+        max_chars=20_000,
+    )
+    diff_out = run_fn(
+        ["git", "diff", "--no-ext-diff", f"{resolved_base}...{tip}"],
+        cwd=active_root,
+        timeout=60,
+        max_chars=120_000,
+    )
+    if not diff_out.startswith("exit_code=0\n"):
+        return f"Refused: git diff failed:\n{diff_out}"
+
+    diff_body = diff_out[len("exit_code=0\n") :].strip()
+    working_tree_diff = ""
+    if not diff_body:
+        wt_out = run_fn(
+            ["git", "diff", "--no-ext-diff", "HEAD"],
+            cwd=active_root,
+            timeout=60,
+            max_chars=120_000,
+        )
+        if wt_out.startswith("exit_code=0\n"):
+            working_tree_diff = wt_out[len("exit_code=0\n") :].strip()
+
+    header = (
+        f"WORKTREE={active_root}\n"
+        f"BRANCH={branch}\n"
+        f"TIP_SHA={tip}\n"
+        f"BASE={resolved_base}\n"
+        "REVIEW_MODE=generic (no .agents/ review_store.py configured; no review(action='record') needed)\n"
+        "INSTRUCTIONS: Delegate this review to an independent invoke_subagent (role 'Code Reviewer'). "
+        "Do NOT run review.py or agy. "
+        "IMPORTANT: The Code Reviewer subagent has NO MCP or local filesystem tools and can ONLY read "
+        "what you inline into its prompt. If the diff below is truncated (>120,000 chars) or needs "
+        "surrounding file context, YOU (the parent agent) should fetch relevant files via client:view_file "
+        "or shell('git diff ...') and inline them into the subagent prompt before invoking it. "
+        "Focus on real behavioral bugs, missing edge cases, and test quality (tautological assertions, "
+        "untested failure paths, or tests that wouldn't fail without the fix)—not just style. "
+        "Have the subagent report findings with file:line citations grouped by severity ([blocking] vs [nit]), "
+        "or 'No findings.' if clean."
+    )
+    parts = [header]
+    if "\n...[truncated]...\n" in diff_out or "\n...[truncated]...\n" in working_tree_diff:
+        parts.append(
+            "WARNING: git diff output exceeded 120,000 chars and was truncated in the middle. "
+            "The Code Reviewer subagent has no MCP or filesystem tools—fetch omitted diff hunks or files "
+            "yourself via client:view_file or shell('git diff ...') and inline them into the subagent prompt "
+            "(or split the review by file group)."
+        )
+    parts.extend(_collect_repo_review_rules(active_root))
+    log_body = log_out[len("exit_code=0\n") :].strip() if log_out.startswith("exit_code=0\n") else ""
+    stat_body = stat_out[len("exit_code=0\n") :].strip() if stat_out.startswith("exit_code=0\n") else ""
+    if log_body:
+        parts.append(f"== Commits ({resolved_base}..HEAD) ==\n{log_body}")
+    if stat_body:
+        parts.append(f"== Diff Stat ({resolved_base}...HEAD) ==\n{stat_body}")
+    if diff_body:
+        parts.append(f"== Diff ({resolved_base}...HEAD) ==\n{diff_body}")
+    elif working_tree_diff:
+        parts.append(f"== Working Tree Diff (HEAD) ==\n{working_tree_diff}")
+    else:
+        parts.append(f"== Diff ({resolved_base}...HEAD) ==\n(no changes between {resolved_base} and HEAD)")
+    return "\n\n".join(parts)
+
+
 def _run_review(
     action: Literal["context", "record"],
     active_root: Path,
@@ -587,14 +741,28 @@ def _run_review(
     run_fn: Callable[..., str],
 ) -> str:
     """Gather context for ('context') or validate and record ('record') an independent subagent code review."""
-    if branch in {"main", "master", "HEAD"}:
-        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
     base_ref = _validate_ref(base, "base ref")
     try:
         cfg = _load_hooks_config(active_root)
         store = _load_review_store(active_root)
+        has_repo_review_scripts = True
     except (FileNotFoundError, RuntimeError, OSError):
-        return f"Refused: {active_root} does not configure .agents/ review scripts (config.py / review_store.py)."
+        cfg = None
+        store = None
+        has_repo_review_scripts = False
+
+    if not has_repo_review_scripts:
+        if action == "context":
+            return _run_generic_review_context(active_root, branch, base_ref, run_fn)
+        if action == "record":
+            return (
+                f"Refused: {active_root} does not configure .agents/ review scripts "
+                "(config.py / review_store.py); review(action='context') works generically without recording."
+            )
+        raise ValueError(f"Invalid review action: {action}")
+
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
     try:
         tip = subprocess.check_output(
             ["git", "-C", str(active_root), "rev-parse", branch],
@@ -615,14 +783,6 @@ def _run_review(
         ctx_out = run_fn(cmd, cwd=active_root, timeout=120, max_chars=120_000)
         if not ctx_out.startswith("exit_code=0\n"):
             return f"Refused: review-context.sh failed:\n{ctx_out}"
-        reviewer_md_path = active_root / ".agents/agents/reviewer.md"
-        reviewer_md = (
-            _strip_frontmatter_tools(
-                reviewer_md_path.read_text(encoding="utf-8", errors="replace").strip()
-            )
-            if reviewer_md_path.is_file()
-            else ""
-        )
         expected_last = store.expected_last_line(branch, tip, base_ref)
         header = (
             f"WORKTREE={active_root}\n"
@@ -652,26 +812,7 @@ def _run_review(
                 "yourself via client:view_file or shell('git diff ...') and inline them into the subagent prompt "
                 "(or split the review by file group)."
             )
-        if reviewer_md:
-            parts.append(f"== .agents/agents/reviewer.md ==\n{reviewer_md}")
-        extra_rules: list[Path] = []
-        agents_md = active_root / ".agents/AGENTS.md"
-        if agents_md.is_file():
-            extra_rules.append(agents_md)
-        rules_dir = active_root / ".agents/rules"
-        if rules_dir.is_dir():
-            for rule_file in sorted(rules_dir.glob("*.md")):
-                if rule_file.name == "workflow.md":
-                    continue
-                text = rule_file.read_text(encoding="utf-8", errors="replace").strip()
-                rel_rule = rule_file.relative_to(active_root).as_posix()
-                if f"== {rel_rule}" in ctx_out:
-                    continue
-                if _parse_frontmatter(text).get("trigger") == "always_on":
-                    extra_rules.append(rule_file)
-        for rule_path in extra_rules:
-            rel_rule = rule_path.relative_to(active_root).as_posix()
-            parts.append(f"== {rel_rule} ==\n{rule_path.read_text(encoding='utf-8', errors='replace').strip()}")
+        parts.extend(_collect_repo_review_rules(active_root, existing_text=ctx_out))
         parts.append(f"== review-context.sh ==\n{ctx_out}")
         return "\n\n".join(parts)
 
