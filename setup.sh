@@ -42,7 +42,5 @@ Setup complete! Next, connect mcp-bridge in Gemini desktop:
 
   Command$COPIED_NOTE:
     $LAUNCH_CMD
-  Name:        mcp-bridge
-  Description: lobotomized agy
   Permissions: Check "Always allow" for all 5 tools (shell, git, worktree, pr, review)
 EOF
