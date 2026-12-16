@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+
+TMP_PYCACHE="$(mktemp -d "${TMPDIR:-/tmp}/mcp_pyc_XXXXXX")"
+trap 'rm -rf "$TMP_PYCACHE"' EXIT
+
+PYTHONPYCACHEPREFIX="$TMP_PYCACHE" "$PY" -m py_compile "$ROOT"/*.py "$ROOT"/tests/*.py
+"$PY" -m unittest discover -s "$ROOT/tests" -q

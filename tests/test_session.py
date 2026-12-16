@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import mcp_bridge as pqm
+import mcp_bridge as mb
 import session
 import text_utils
 
@@ -36,7 +36,7 @@ class RefAndScrubTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_inherited_secret"}, clear=False),
             mock.patch.object(session, "_load_mcp_env", return_value={}),
         ):
-            _, secrets = session._mcp_env(pqm.MCP_DIR)
+            _, secrets = session._mcp_env(mb.MCP_DIR)
             self.assertEqual(secrets.get("GH_TOKEN"), "ghp_inherited_secret")
             scrubbed = session._scrub("fatal: auth failed for ghp_inherited_secret", secrets)
             self.assertEqual(scrubbed, "fatal: auth failed for [REDACTED]")
@@ -52,10 +52,7 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.wt_b = self.worktrees / "feat-b"
         for d in (self.root, self.wt_a, self.wt_b):
             d.mkdir(parents=True)
-        self._patches = [
-            mock.patch.object(pqm, "REPO_ROOT", self.root),
-            mock.patch.object(pqm, "WORKTREES_DIR", self.worktrees),
-        ]
+        self._patches = [mock.patch.object(mb, "REPO_ROOT", self.root)]
         for p in self._patches:
             p.start()
 
@@ -72,7 +69,7 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"GH_TOKEN": token}, clear=True),
             mock.patch.object(session, "_load_mcp_env", return_value={}),
         ):
-            env, secrets = session._git_auth_env(pqm.MCP_DIR)
+            env, secrets = session._git_auth_env(mb.MCP_DIR)
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
         self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraHeader")
@@ -83,7 +80,6 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
             "Authorization: Basic [REDACTED] ([REDACTED])",
         )
 
-        # Appends after existing GIT_CONFIG_COUNT without clobbering prior entries
         with (
             mock.patch.dict(
                 os.environ,
@@ -92,53 +88,52 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
             ),
             mock.patch.object(session, "_load_mcp_env", return_value={}),
         ):
-            env2, _ = session._git_auth_env(pqm.MCP_DIR)
+            env2, _ = session._git_auth_env(mb.MCP_DIR)
         self.assertEqual(env2["GIT_CONFIG_COUNT"], "3")
         self.assertEqual(env2["GIT_CONFIG_KEY_0"], "foo.bar")
         self.assertEqual(env2["GIT_CONFIG_KEY_2"], "http.https://github.com/.extraHeader")
 
-        # Without a token, still sets GIT_TERMINAL_PROMPT=0 and adds no extraHeader
         with (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch.object(session, "_load_mcp_env", return_value={}),
         ):
-            env3, secrets3 = session._git_auth_env(pqm.MCP_DIR)
+            env3, secrets3 = session._git_auth_env(mb.MCP_DIR)
         self.assertEqual(env3["GIT_TERMINAL_PROMPT"], "0")
         self.assertNotIn("GIT_CONFIG_COUNT", env3)
         self.assertNotIn("_GH_BASIC_AUTH_B64", secrets3)
 
     def test_in_turn_rule_digest_dedup_is_thread_safe(self) -> None:
-        with mock.patch.object(pqm, "_SENT_RULE_DIGESTS", set()):
+        with mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                results = list(pool.map(lambda _: pqm._claim_rule_digest("same-digest"), range(24)))
+                results = list(pool.map(lambda _: mb._claim_rule_digest("same-digest"), range(24)))
             self.assertEqual(results.count(True), 1)
             self.assertEqual(results.count(False), 23)
-            self.assertTrue(pqm._claim_rule_digest("other-digest"))
+            self.assertTrue(mb._claim_rule_digest("other-digest"))
 
     def test_stateless_worktree_resolution_defaults_to_repo_root_and_accepts_overrides(self) -> None:
         (self.root / "f.txt").write_text("main-content\n", encoding="utf-8")
         (self.wt_a / "f.txt").write_text("wt-a-content\n", encoding="utf-8")
         (self.wt_b / "f.txt").write_text("wt-b-content\n", encoding="utf-8")
 
-        self.assertEqual(pqm._resolve_party_quest_root(""), self.root)
-        self.assertEqual(pqm._resolve_party_quest_root("main"), self.root)
-        self.assertEqual(pqm._resolve_party_quest_root("feat-a"), self.wt_a)
-        self.assertEqual(pqm._resolve_party_quest_root(str(self.wt_b)), self.wt_b)
+        self.assertEqual(mb._resolve_worktree(self.root, ""), self.root)
+        self.assertEqual(mb._resolve_worktree(self.root, "main"), self.root)
+        self.assertEqual(mb._resolve_worktree(self.root, "feat-a"), self.wt_a)
+        self.assertEqual(mb._resolve_worktree(self.root, str(self.wt_b)), self.wt_b)
 
-        with mock.patch.object(pqm, "_maybe_prepend_context", side_effect=lambda s, **_: s):
-            out_b = pqm.shell("cat f.txt", worktree="feat-b")
+        with mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s):
+            out_b = mb.shell("cat f.txt", worktree="feat-b")
             self.assertIn("wt-b-content", out_b)
 
-            out_default = pqm.shell("cat f.txt")
+            out_default = mb.shell("cat f.txt")
             self.assertIn("main-content", out_default)
 
-            out_abs = pqm.shell("cat f.txt", worktree=str(self.wt_a))
+            out_abs = mb.shell("cat f.txt", worktree=str(self.wt_a))
             self.assertIn("wt-a-content", out_abs)
 
         with self.assertRaises(ValueError):
-            pqm._resolve_party_quest_root("does-not-exist")
+            mb._resolve_worktree(self.root, "does-not-exist")
         with self.assertRaises(ValueError):
-            pqm._resolve_git_root("mcp-bridge", worktree="feat-a")
+            mb._resolve_git_root("mcp-bridge", worktree="does-not-exist")
 
 
 if __name__ == "__main__":

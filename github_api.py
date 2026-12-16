@@ -1,6 +1,9 @@
-"""GitHub REST and GraphQL API helpers using Python OpenSSL (bypasses gh CLI macOS Keychain TLS)."""
+"""GitHub REST/GraphQL API helpers and PR operations using Python OpenSSL (bypasses gh CLI Keychain TLS)."""
 
+import concurrent.futures
+import functools
 import json
+import os
 import re
 import ssl
 import subprocess
@@ -8,9 +11,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from session import _mcp_env, _scrub
+from text_utils import _format_pr_detail, _format_pr_list, _validate_ref
 
 GITHUB_API_VERSION = "2022-11-28"
 GITHUB_STACKS_API_VERSION = "2026-03-10"
@@ -44,9 +48,8 @@ def _github_repo_slug(cwd: Path) -> str | None:
     return m.group(1) if m else None
 
 
+@functools.lru_cache(maxsize=1)
 def _ssl_context() -> ssl.SSLContext:
-    import os
-
     cafile = "/etc/ssl/cert.pem" if os.path.isfile("/etc/ssl/cert.pem") else None
     return ssl.create_default_context(cafile=cafile)
 
@@ -64,11 +67,13 @@ def _github_http_json(
     extra_headers: dict[str, str] | None = None,
     timeout: int = 20,
     error_label: str = "GitHub API",
-    env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
+    token: str | None = None,
+    secrets: dict[str, str] | None = None,
 ) -> tuple[bool, object]:
     """Execute a GitHub HTTP request with Python OpenSSL and scrubbed error messages."""
-    env, secrets = env_fn() if env_fn is not None else _mcp_env(_DEFAULT_MCP_DIR)
-    token = _github_token(env)
+    if token is None or secrets is None:
+        env, secrets = _mcp_env(_DEFAULT_MCP_DIR)
+        token = _github_token(env)
     if not token:
         return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
     headers = {
@@ -107,11 +112,11 @@ def _github_api_request(
     accept: str = "application/vnd.github+json",
     api_version: str = GITHUB_API_VERSION,
     timeout: int = 20,
-    env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
 ) -> tuple[bool, object]:
     """Perform an HTTP request to the GitHub REST API for cwd's origin repo or an explicit owner/repo slug."""
-    env, _ = env_fn() if env_fn is not None else _mcp_env(_DEFAULT_MCP_DIR)
-    if not _github_token(env):
+    env, secrets = _mcp_env(_DEFAULT_MCP_DIR)
+    token = _github_token(env)
+    if not token:
         return False, "exit_code=1\nGH_TOKEN is not configured in mcp-bridge/.env or environment."
     resolved_slug = slug.strip() if slug else (_github_repo_slug(cwd) if cwd is not None else None)
     if not resolved_slug or "/" not in resolved_slug:
@@ -127,7 +132,8 @@ def _github_api_request(
         extra_headers={"X-GitHub-Api-Version": api_version},
         timeout=timeout,
         error_label="GitHub API",
-        env_fn=env_fn,
+        token=token,
+        secrets=secrets,
     )
 
 
@@ -140,16 +146,9 @@ def _github_api_get(
     accept: str = "application/vnd.github+json",
     api_version: str = GITHUB_API_VERSION,
     timeout: int = 20,
-    env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
 ) -> tuple[bool, object]:
     """Perform a GET request to the GitHub REST API for cwd's origin repo or an explicit owner/repo slug."""
-    kwargs: dict[str, object] = {
-        "params": params,
-        "accept": accept,
-        "api_version": api_version,
-        "timeout": timeout,
-        "env_fn": env_fn,
-    }
+    kwargs: dict[str, object] = {"params": params, "accept": accept, "api_version": api_version, "timeout": timeout}
     if slug is not None:
         kwargs["slug"] = slug
     return _github_api_request(cwd, "GET", endpoint, **kwargs)
@@ -161,9 +160,10 @@ def _github_graphql_request(
     variables: dict | None = None,
     *,
     timeout: int = 30,
-    env_fn: Callable[[], tuple[dict[str, str], dict[str, str]]] | None = None,
 ) -> tuple[bool, object]:
     """Perform a GitHub GraphQL API request using Python OpenSSL."""
+    env, secrets = _mcp_env(_DEFAULT_MCP_DIR)
+    token = _github_token(env)
     body: dict[str, object] = {"query": query}
     if variables is not None:
         body["variables"] = variables
@@ -173,12 +173,12 @@ def _github_graphql_request(
         payload=body,
         timeout=timeout,
         error_label="GitHub GraphQL",
-        env_fn=env_fn,
+        token=token,
+        secrets=secrets,
     )
     if not ok:
         return False, parsed
     if isinstance(parsed, dict) and parsed.get("errors"):
-        _, secrets = env_fn() if env_fn is not None else _mcp_env(_DEFAULT_MCP_DIR)
         err_txt = _scrub(json.dumps(parsed["errors"]), secrets)
         return False, f"exit_code=1\nGitHub GraphQL error: {err_txt}"
     return True, parsed
@@ -193,17 +193,15 @@ def _create_github_pr_api(
     draft: bool,
     *,
     slug: str | None = None,
-    api_request_fn: Callable[..., tuple[bool, object]] | None = None,
 ) -> str:
     """Create a GitHub PR via REST API using Python OpenSSL."""
-    req_fn = api_request_fn if api_request_fn is not None else _github_api_request
     req_kwargs: dict[str, object] = {
         "payload": {"title": title, "body": body, "head": head, "base": base, "draft": draft},
         "timeout": 30,
     }
     if slug is not None:
         req_kwargs["slug"] = slug
-    ok, data = req_fn(cwd, "POST", "pulls", **req_kwargs)
+    ok, data = _github_api_request(cwd, "POST", "pulls", **req_kwargs)
     if not ok:
         return str(data)
     url = data.get("html_url", "") if isinstance(data, dict) else ""
@@ -215,16 +213,12 @@ def _link_pr_stack_api(
     top_branch: str,
     *,
     slug: str | None = None,
-    api_get_fn: Callable[..., tuple[bool, object]] | None = None,
-    api_request_fn: Callable[..., tuple[bool, object]] | None = None,
 ) -> str:
     """Walk open PRs from top_branch down to main and link them into a GitHub stack via REST."""
     resolved_slug = slug.strip() if slug else (_github_repo_slug(cwd) if cwd is not None else None)
     if not resolved_slug or "/" not in resolved_slug:
         return "exit_code=1\nCould not determine GitHub owner/repo from git origin remote."
     owner = resolved_slug.split("/", 1)[0]
-    get_fn = api_get_fn if api_get_fn is not None else _github_api_get
-    req_fn = api_request_fn if api_request_fn is not None else _github_api_request
     slug_kw: dict[str, object] = {"slug": resolved_slug} if slug is not None else {}
 
     pr_numbers: list[int] = []
@@ -234,7 +228,7 @@ def _link_pr_stack_api(
         if branch in seen_branches:
             return f"exit_code=1\nCycle detected in PR base branches at '{branch}'."
         seen_branches.add(branch)
-        ok, data = get_fn(
+        ok, data = _github_api_get(
             cwd,
             "pulls",
             params={"head": f"{owner}:{branch}", "state": "open", "per_page": 10},
@@ -257,7 +251,7 @@ def _link_pr_stack_api(
         return f"exit_code=1\n{top_branch}'s PR is based on main: there's no stack to link."
 
     nums_str = " ".join(f"#{n}" for n in pr_numbers)
-    ok_list, stacks_data = get_fn(
+    ok_list, stacks_data = _github_api_get(
         cwd,
         "stacks",
         params={"pull_request": pr_numbers[0]},
@@ -279,10 +273,11 @@ def _link_pr_stack_api(
             if isinstance(p, dict) and isinstance(p.get("number"), int)
         ]
         if existing_nums[: len(pr_numbers)] == pr_numbers:
-            return f"exit_code=0\nStack #{stack_num} already links PRs {nums_str} (bottom to top)."
+            existing_str = " ".join(f"#{n}" for n in existing_nums)
+            return f"exit_code=0\nStack #{stack_num} already links PRs {existing_str} (bottom to top)."
         if pr_numbers[: len(existing_nums)] == existing_nums:
             to_add = pr_numbers[len(existing_nums) :]
-            ok_add, add_data = req_fn(
+            ok_add, add_data = _github_api_request(
                 cwd,
                 "POST",
                 f"stacks/{stack_num}/add",
@@ -299,9 +294,7 @@ def _link_pr_stack_api(
                 f"Appended PRs {added_str} to stack #{stack_num} (full stack: {nums_str}, bottom to top)."
             )
 
-        # Existing stack diverges from the current branch chain (e.g. a closed/dropped PR
-        # is still in the stack). Unstack unmerged PRs, then recreate or re-append cleanly.
-        ok_unstack, unstack_data = req_fn(
+        ok_unstack, unstack_data = _github_api_request(
             cwd,
             "POST",
             f"stacks/{stack_num}/unstack",
@@ -322,7 +315,7 @@ def _link_pr_stack_api(
             to_add = [n for n in pr_numbers if n not in remaining_nums]
             if not to_add:
                 return f"exit_code=0\nStack #{stack_num} already links PRs {nums_str} (bottom to top)."
-            ok_add, add_data = req_fn(
+            ok_add, add_data = _github_api_request(
                 cwd,
                 "POST",
                 f"stacks/{stack_num}/add",
@@ -341,7 +334,7 @@ def _link_pr_stack_api(
             )
         unstacked_from = stack_num
 
-    ok_create, create_data = req_fn(
+    ok_create, create_data = _github_api_request(
         cwd,
         "POST",
         "stacks",
@@ -360,3 +353,288 @@ def _link_pr_stack_api(
             f"Unstacked stale stack #{unstacked_from} and linked {label} with PRs {nums_str} (bottom to top)."
         )
     return f"exit_code=0\nLinked {label} with PRs {nums_str} (bottom to top)."
+
+
+def _pr_view(
+    root: Path | None,
+    slug: str | None,
+    *,
+    number: int,
+    state: Literal["open", "closed", "all"],
+    base: str,
+    head: str,
+    limit: int,
+    include_files: bool,
+    include_comments: bool,
+    include_diff: bool,
+) -> str:
+    if number < 0:
+        raise ValueError("number must be >= 0")
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100")
+    slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
+
+    if number == 0:
+        params: dict[str, str | int] = {"state": state, "per_page": limit}
+        if base.strip():
+            params["base"] = _validate_ref(base, "base branch")
+        if head.strip():
+            cleaned_head = head.strip()
+            if ":" in cleaned_head:
+                owner_part, branch_part = cleaned_head.split(":", 1)
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner_part):
+                    raise ValueError(f"Invalid head owner: {owner_part}")
+                params["head"] = f"{owner_part}:{_validate_ref(branch_part, 'head branch')}"
+            else:
+                branch_part = _validate_ref(cleaned_head, "head branch")
+                resolved_slug = slug or (_github_repo_slug(root) if root is not None else None)
+                owner_part = resolved_slug.split("/", 1)[0] if resolved_slug and "/" in resolved_slug else ""
+                params["head"] = f"{owner_part}:{branch_part}" if owner_part else branch_part
+        ok, data = _github_api_get(root, "pulls", params=params, **slug_kw)
+        return str(data) if not ok else _format_pr_list(data if isinstance(data, list) else [], state)
+
+    ok, pr_data = _github_api_get(root, f"pulls/{number}", **slug_kw)
+    if not ok:
+        return str(pr_data)
+    pr_dict = pr_data if isinstance(pr_data, dict) else {}
+
+    full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
+    fetch_specs: list[tuple[str, tuple, dict]] = []
+    if include_files:
+        fetch_specs.append(("files", (root, f"pulls/{number}/files"), {"params": {"per_page": 100}, **slug_kw}))
+    if include_comments:
+        fetch_specs.append(("reviews", (root, f"pulls/{number}/reviews"), {"params": {"per_page": 100}, **slug_kw}))
+        fetch_specs.append(("review_comments", (root, f"pulls/{number}/comments"), {"params": {"per_page": 100}, **slug_kw}))
+        fetch_specs.append(("issue_comments", (root, f"issues/{number}/comments"), {"params": {"per_page": 100}, **slug_kw}))
+    if full_head_sha:
+        fetch_specs.append(
+            ("check_runs", (root, f"commits/{full_head_sha}/check-runs"), {"params": {"per_page": 100}, **slug_kw})
+        )
+    if include_diff:
+        fetch_specs.append(
+            ("diff", (root, f"pulls/{number}"), {"accept": "application/vnd.github.v3.diff", "timeout": 30, **slug_kw})
+        )
+
+    fetched: dict[str, tuple[bool, object]] = {}
+    if len(fetch_specs) == 1:
+        key, args, kwargs = fetch_specs[0]
+        fetched[key] = _github_api_get(*args, **kwargs)
+    elif fetch_specs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_specs)) as pool:
+            futs = {key: pool.submit(_github_api_get, *args, **kwargs) for key, args, kwargs in fetch_specs}
+            for key, fut in futs.items():
+                fetched[key] = fut.result()
+
+    files: list[dict] | None = None
+    if include_files:
+        ok_f, f_data = fetched["files"]
+        if not ok_f:
+            return str(f_data)
+        files = f_data if isinstance(f_data, list) else []
+
+    reviews: list[dict] | None = None
+    review_comments: list[dict] | None = None
+    issue_comments: list[dict] | None = None
+    if include_comments:
+        for req_key in ("reviews", "review_comments", "issue_comments"):
+            ok_c, c_data = fetched[req_key]
+            if not ok_c:
+                return str(c_data)
+        reviews = fetched["reviews"][1] if isinstance(fetched["reviews"][1], list) else []
+        review_comments = fetched["review_comments"][1] if isinstance(fetched["review_comments"][1], list) else []
+        issue_comments = fetched["issue_comments"][1] if isinstance(fetched["issue_comments"][1], list) else []
+
+    check_runs: list[dict] | None = None
+    if full_head_sha:
+        ok_chk, chk_data = fetched["check_runs"]
+        if ok_chk and isinstance(chk_data, dict) and isinstance(chk_data.get("check_runs"), list):
+            check_runs = chk_data["check_runs"]
+
+    diff: str | None = None
+    if include_diff:
+        ok_d, d_data = fetched["diff"]
+        if not ok_d:
+            return str(d_data)
+        diff = str(d_data)
+
+    return _format_pr_detail(
+        pr_dict,
+        files=files,
+        reviews=reviews,
+        review_comments=review_comments,
+        issue_comments=issue_comments,
+        check_runs=check_runs,
+        diff=diff,
+    )
+
+
+def _pr_create(
+    root: Path | None,
+    slug: str | None,
+    *,
+    title: str,
+    body: str | None,
+    base: str,
+    head: str,
+    draft: bool | None,
+    current_branch_fn: Callable[[Path], str],
+    pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+) -> str:
+    if not title.strip():
+        raise ValueError("title is required when action='create'")
+    if head.strip():
+        raw_head = head.strip()
+        if raw_head.startswith("refs/heads/"):
+            raw_head = raw_head[len("refs/heads/") :]
+        branch = _validate_ref(raw_head, "head branch")
+    elif root is not None:
+        branch = current_branch_fn(root)
+    else:
+        raise ValueError("head branch is required when creating a PR with a remote 'owner/repo' slug")
+
+    if branch in {"main", "master", "HEAD"}:
+        return f"Refused: currently on '{branch}'. Switch to a feature branch first."
+    base_ref = _validate_ref(base.strip() or "main", "base branch")
+    is_draft = bool(draft) if draft is not None else False
+    body_text = "" if body is None else body
+
+    hook_note = ""
+    if root is not None and not is_draft and pre_push_hook_fn is not None:
+        ok_hook, hook_note = pre_push_hook_fn(branch, root)
+        if not ok_hook:
+            return hook_note
+
+    out = (
+        _create_github_pr_api(root, branch, base_ref, title, body_text, is_draft, slug=slug)
+        if slug is not None
+        else _create_github_pr_api(root, branch, base_ref, title, body_text, is_draft)
+    )
+    return f"{hook_note}\n{out}".strip() if hook_note else out
+
+
+def _pr_update(
+    root: Path | None,
+    slug: str | None,
+    *,
+    number: int,
+    title: str,
+    body: str | None,
+    base: str,
+    draft: bool | None,
+    pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+) -> str:
+    if number <= 0:
+        raise ValueError("number must be > 0 when action='update'")
+    slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
+
+    patch_payload: dict[str, object] = {}
+    if title.strip():
+        patch_payload["title"] = title
+    if body is not None:
+        patch_payload["body"] = body
+    if base.strip():
+        patch_payload["base"] = _validate_ref(base, "base branch")
+    if not patch_payload and draft is None:
+        raise ValueError("Provide at least one of title, body, base, or draft to update")
+
+    pr_dict: dict = {}
+    pre_notes: list[str] = []
+    needs_pr_gate_check = (
+        root is not None and pre_push_hook_fn is not None and (draft is False or "base" in patch_payload)
+    )
+    if needs_pr_gate_check:
+        ok_get, get_data = _github_api_get(root, f"pulls/{number}", **slug_kw)
+        if not ok_get:
+            return str(get_data)
+        if isinstance(get_data, dict):
+            pr_dict = get_data
+        current_draft = bool(pr_dict.get("draft"))
+        head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
+        current_base = ((pr_dict.get("base") or {}).get("ref") or "").strip()
+        effective_base = str(patch_payload.get("base") or current_base)
+        transitioning_ready = draft is False and current_draft
+        effective_draft = current_draft if draft is None else draft
+        retargeting_non_draft = (
+            "base" in patch_payload
+            and str(patch_payload["base"]) != current_base
+            and not effective_draft
+        )
+        if transitioning_ready or retargeting_non_draft:
+            if not head_ref or not effective_base:
+                return f"Refused: PR #{number} response missing head/base ref for review gate."
+            assert root is not None and pre_push_hook_fn is not None
+            ok_hook, hook_note = pre_push_hook_fn(head_ref, root)
+            if not ok_hook:
+                return hook_note
+            if hook_note:
+                pre_notes.append(hook_note)
+
+    rest_patched = False
+    if patch_payload:
+        ok, data = _github_api_request(
+            root, "PATCH", f"pulls/{number}", payload=patch_payload, timeout=30, **slug_kw
+        )
+        if not ok:
+            return str(data)
+        rest_patched = True
+        if isinstance(data, dict):
+            pr_dict = data
+
+    if draft is not None:
+        if not pr_dict:
+            ok_get, get_data = _github_api_get(root, f"pulls/{number}", **slug_kw)
+            if not ok_get:
+                return str(get_data)
+            if isinstance(get_data, dict):
+                pr_dict = get_data
+        current_draft = pr_dict.get("draft")
+        node_id = (pr_dict.get("node_id") or "").strip()
+        if current_draft is not draft:
+            prefix = (
+                "Note: PR metadata (title/body/base) was updated via REST PATCH, "
+                "but the draft status toggle failed.\n"
+                if rest_patched
+                else ""
+            )
+            if not node_id:
+                return f"{prefix}exit_code=1\nPR #{number} response missing node_id for draft status update."
+            mutation = (
+                "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+                "{ pullRequest { isDraft url } } }"
+                if draft
+                else "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+                "{ pullRequest { isDraft url } } }"
+            )
+            ok_gql, gql_data = _github_graphql_request(root, mutation, variables={"id": node_id}, timeout=30)
+            if not ok_gql:
+                return f"{prefix}{gql_data}"
+
+    url = (pr_dict.get("html_url") or "").strip()
+    out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
+    if pre_notes:
+        out = "\n".join(pre_notes + [out]).strip()
+    return out
+
+
+def _pr_stack_link(
+    root: Path | None,
+    slug: str | None,
+    *,
+    top_branch: str,
+    head: str,
+    current_branch_fn: Callable[[Path], str],
+) -> str:
+    raw_branch = top_branch.strip() or head.strip()
+    if not raw_branch:
+        if root is not None:
+            raw_branch = current_branch_fn(root)
+        else:
+            raise ValueError("top_branch is required when linking a stack with a remote 'owner/repo' slug")
+    if raw_branch.startswith("refs/heads/"):
+        raw_branch = raw_branch[len("refs/heads/") :]
+    branch = _validate_ref(raw_branch, "top branch", disallow_main=True)
+    return (
+        _link_pr_stack_api(root, branch, slug=slug)
+        if slug is not None
+        else _link_pr_stack_api(root, branch)
+    )

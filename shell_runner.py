@@ -65,23 +65,8 @@ def _run_subprocess(
 class _ShellJob:
     """Background-capable shell command with non-blocking output capture (in-turn lifetime)."""
 
-    def __init__(
-        self,
-        job_id: str,
-        command: str,
-        cwd: Path,
-        repo: str,
-        root: Path,
-        worktree: str,
-        proc: subprocess.Popen[str],
-        secrets: dict[str, str],
-    ) -> None:
+    def __init__(self, job_id: str, proc: subprocess.Popen[str], secrets: dict[str, str]) -> None:
         self.job_id = job_id
-        self.command = command
-        self.cwd = cwd
-        self.repo = repo
-        self.root = root
-        self.worktree = worktree
         self.proc = proc
         self.secrets = secrets
         self.started_at = time.time()
@@ -209,7 +194,7 @@ def _format_shell_result(job: _ShellJob) -> tuple[str, bool]:
     if out:
         parts.append(out[-4_000:])
     parts.append(
-        f"Still running. Call shell_job(job_id='{job.job_id}', action='poll') to wait for more output "
-        f"or shell_job(job_id='{job.job_id}', action='kill') to stop it."
+        f"Still running. Call shell(action='poll', job_id='{job.job_id}') to wait for more output "
+        f"or shell(action='kill', job_id='{job.job_id}') to stop it."
     )
     return "\n".join(parts), False

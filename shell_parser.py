@@ -1,11 +1,8 @@
-"""Shell command parsing and basic git/review guardrail helpers for mcp-bridge."""
+"""Shell command parsing and git/review guardrail helpers for mcp-bridge."""
 
-import os
 import re
 import shlex
 from pathlib import Path
-from typing import Callable
-
 
 _HEREDOC_START_RE = re.compile(r"<<(-?)\s*\\?(['\"]?)(\w+)\2")
 
@@ -220,17 +217,12 @@ def _git_subcommand_index(seg: list[str]) -> tuple[str, int] | None:
     return None
 
 
-def _shell_git_push_has_bulk_flag(command: str) -> str | None:
-    """Return the offending flag if any `git push` segment uses --all, --branches, or --mirror."""
+def _shell_invokes_git_push(command: str) -> str | None:
+    """Block `git push` in shell on hook-enforced repos so pushes go through git(action='push')."""
     for seg in _parse_shell_commands(command):
         sub = _git_subcommand_index(seg)
-        if sub is None or sub[0] != "push":
-            continue
-        for arg in seg[sub[1] :]:
-            if arg == "--":
-                break
-            if arg in {"--all", "--branches", "--mirror"}:
-                return arg
+        if sub is not None and sub[0] == "push":
+            return "Refused: do not run `git push` in shell on hook-enforced repos. Use git(action='push', ...) instead."
     return None
 
 
@@ -241,7 +233,6 @@ def _shell_bypasses_git_hooks(command: str) -> str | None:
         if sub is None or sub[0] not in {"commit", "push"}:
             continue
         subcmd, after_sub = sub
-        # Check global git flags before the subcommand for -c core.hooksPath=...
         i = 1
         while i < after_sub - 1:
             tok = seg[i]
@@ -255,9 +246,11 @@ def _shell_bypasses_git_hooks(command: str) -> str | None:
             if tok.lower().startswith("--config-env=core.hookspath="):
                 return f"Refused: overriding core.hooksPath on `git {subcmd}` is blocked."
             i += 1
-        # Check subcommand flags for --no-verify (and -n on commit; -n on push is --dry-run)
         flags_with_arg = (
-            {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash"}
+            {
+                "-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message",
+                "--reedit-message", "--template", "--author", "--date", "--cleanup", "--fixup", "--squash",
+            }
             if subcmd == "commit"
             else {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
         )
@@ -275,137 +268,3 @@ def _shell_bypasses_git_hooks(command: str) -> str | None:
                 return f"Refused: `git commit {arg}` (-n / --no-verify) is blocked so repo git hooks cannot be bypassed."
             j += 1
     return None
-
-
-def _iter_segments_with_dirs(command: str, root: Path) -> list[tuple[Path, list[str]]]:
-    """Return (effective_cwd, argv_segment) for each command segment, tracking cd and subshells."""
-    tokens = _tokenize_shell(command)
-    results: list[tuple[Path, list[str]]] = []
-    dir_stack: list[Path] = []
-    here = root
-    prev_dir = root
-    cur: list[str] = []
-
-    def _flush() -> None:
-        nonlocal cur, here, prev_dir
-        if not cur:
-            return
-        seg = _clean_segment(cur)
-        cur = []
-        if not seg:
-            return
-        if seg[0] == "cd":
-            if len(seg) == 1:
-                prev_dir, here = here, Path.home()
-            elif seg[1] == "-":
-                prev_dir, here = here, prev_dir
-            else:
-                prev_dir, here = here, Path(os.path.join(here, os.path.expanduser(seg[1]))).resolve()
-        results.append((here, seg))
-
-    for tok in tokens:
-        if tok == "(":
-            _flush()
-            dir_stack.append(here)
-        elif tok == ")":
-            _flush()
-            if dir_stack:
-                here = dir_stack.pop()
-        elif tok and set(tok) <= set(";&|()\n"):
-            _flush()
-        else:
-            cur.append(tok)
-    _flush()
-    return results
-
-
-def _git_dir_override(seg: list[str], base_dir: Path) -> Path:
-    """Return the effective directory for a git invocation, accounting for -C flags."""
-    target = base_dir
-    flags_with_arg = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
-    i = 1
-    while i < len(seg):
-        tok = seg[i]
-        if tok == "-C" and i + 1 < len(seg):
-            target = Path(os.path.join(target, os.path.expanduser(seg[i + 1]))).resolve()
-            i += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            target = Path(os.path.join(target, os.path.expanduser(tok[2:]))).resolve()
-            i += 1
-            continue
-        if tok in flags_with_arg:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        break
-    return target
-
-
-def _shell_git_push_targets(
-    command: str,
-    root: Path,
-    current_branch_fn: Callable[[Path], str],
-) -> list[str] | None:
-    """If any command segment runs `git ... push`, return target branch names (or None)."""
-    push_flags_with_arg = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
-    targets: list[str] = []
-    found_push = False
-    for seg_dir, seg in _iter_segments_with_dirs(command, root):
-        sub = _git_subcommand_index(seg)
-        if sub is None or sub[0] != "push":
-            continue
-        found_push = True
-        git_dir = _git_dir_override(seg, seg_dir)
-        i = sub[1]
-        pos_args: list[str] = []
-        after_dd = False
-        has_repo_flag = False
-        while i < len(seg):
-            arg = seg[i]
-            if not after_dd and arg == "--":
-                after_dd = True
-                i += 1
-                continue
-            if not after_dd and arg == "--repo":
-                has_repo_flag = True
-                i += 2
-                continue
-            if not after_dd and arg.startswith("--repo="):
-                has_repo_flag = True
-                i += 1
-                continue
-            if not after_dd and arg in push_flags_with_arg:
-                i += 2
-                continue
-            if not after_dd and arg.startswith("-"):
-                i += 1
-                continue
-            pos_args.append(arg)
-            i += 1
-
-        def _resolve_current() -> str:
-            for candidate in (git_dir, root):
-                if candidate.is_dir():
-                    try:
-                        return current_branch_fn(candidate)
-                    except ValueError:
-                        continue
-            return "HEAD"
-
-        refspecs = pos_args if has_repo_flag else (pos_args[1:] if len(pos_args) >= 2 else [])
-        if not refspecs:
-            targets.append(_resolve_current())
-        else:
-            for spec in refspecs:
-                dst = spec.split(":", 1)[1] if ":" in spec else spec
-                dst = dst.lstrip("+")
-                if dst.startswith("refs/heads/"):
-                    dst = dst[len("refs/heads/") :]
-                if dst == "HEAD":
-                    dst = _resolve_current()
-                if dst:
-                    targets.append(dst)
-    return targets if found_push else None
