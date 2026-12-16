@@ -2,7 +2,7 @@
 
 `mcp-bridge` exists to let **Gemini desktop** operate on `party-quest` (and any other local or GitHub repo) as close to **Antigravity (`agy`)** parity as possible **without spending `agy` quota**.
 
-Rather than duplicating capabilities Gemini desktop already has natively (Connected Folders for file/image I/O, `invoke_subagent` for independent model runs), `mcp-bridge` bridges only the runtime, hook, credential, and workflow gaps where Gemini desktop behaves differently from `agy`.
+Rather than duplicating capabilities Gemini desktop already has natively (Connected Folders for file/image I/O, `invoke_subagent` for independent model runs), `mcp-bridge` bridges only the runtime, hook, credential, and workflow gaps where Gemini desktop behaves differently from `agy`. For a quantified mechanism scorecard and blind code-review dry-run comparison against `agy`, see [agy-parity-benchmark.md](agy-parity-benchmark.md).
 
 ## Live Client Findings (Gemini Desktop)
 
