@@ -292,8 +292,8 @@ def _check_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, 
     if blocked_review:
         return False, pre_notes, blocked_review
 
-    has_pre_commit = (root / ".githooks/pre-commit").is_file()
-    has_pre_push = (root / ".githooks/pre-push").is_file()
+    has_pre_commit = _hooks._resolve_git_hook(root, "pre-commit") is not None
+    has_pre_push = _hooks._resolve_git_hook(root, "pre-push") is not None
 
     if has_pre_commit or has_pre_push:
         hook_bypass = _parser._shell_bypasses_git_hooks(cleaned)
@@ -305,11 +305,11 @@ def _check_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, 
         if blocked_push:
             return False, pre_notes, blocked_push
 
-    ok_pkill, pkill_note = _hooks._run_no_pkill_hook(cleaned, run_cwd, root, MCP_DIR)
-    if not ok_pkill:
-        return False, pre_notes, pkill_note
-    if pkill_note:
-        pre_notes.append(pkill_note)
+    ok_hooks, hook_note = _hooks._run_pre_tool_use_hooks(cleaned, run_cwd, root, MCP_DIR)
+    if not ok_hooks:
+        return False, pre_notes, hook_note
+    if hook_note:
+        pre_notes.append(hook_note)
 
     return True, pre_notes, ""
 
@@ -330,7 +330,7 @@ def shell(
 ) -> str:
     """Run a bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job.
 
-    Strips GH_TOKEN, blocks review.py/agy, enforces .agents/hooks/no-pkill.py and .githooks/ guards when present,
+    Strips GH_TOKEN, blocks review.py/agy, enforces .agents/hooks.json PreToolUse hooks and git hook guards when present,
     and returns a job_id if still running after wait_seconds (or background=True).
     """
     wait = max(0, min(_runner.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
@@ -414,27 +414,31 @@ def git(
 ) -> str:
     """Run guarded git operations in any local repo: 'commit', 'fetch', or 'push'.
 
-    - 'commit': runs .githooks/pre-commit (when present) before staging, blocks secret files, and commits.
+    - 'commit': blocks secret files, stages, runs resolved pre-commit hook once (when present), and commits.
     - 'fetch': fetches remote refs using GH_TOKEN for github.com HTTPS remotes.
-    - 'push': runs .githooks/pre-push (when present, enforcing feature branches) and pushes using GH_TOKEN HTTPS auth.
+    - 'push': runs resolved pre-push hook once (when present) and pushes using GH_TOKEN HTTPS auth.
     """
     root = _resolve_git_root(repo, worktree=worktree)
 
     if action == "commit":
         if not message.strip():
             raise ValueError("message must be non-empty when action='commit'")
-        has_pre_commit = (root / ".githooks/pre-commit").is_file()
-        ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR)
-        if not ok_hook:
-            return _maybe_prepend_context(hook_note, root=root)
         ok_ui, ui_note = _hooks._check_ui_gallery_freshness(root, paths)
         if not ok_ui:
             return _maybe_prepend_context(ui_note, root=root)
         add_out = _stage_paths(root, paths)
         if not add_out.startswith("exit_code=0\n"):
             return _maybe_prepend_context(f"Refused: git add failed:\n{add_out}", root=root)
+        pre_commit_hook = _hooks._resolve_git_hook(root, "pre-commit")
+        hook_note = ""
+        if pre_commit_hook is not None:
+            ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR, hook=pre_commit_hook)
+            if not ok_hook:
+                return _maybe_prepend_context(hook_note, root=root)
         commit_cmd = (
-            ["git", "commit", "--no-verify", "-m", message] if has_pre_commit else ["git", "commit", "-m", message]
+            ["git", "commit", "--no-verify", "-m", message]
+            if pre_commit_hook is not None
+            else ["git", "commit", "-m", message]
         )
         out = _run(commit_cmd, cwd=root)
         notes = [n for n in (hook_note, ui_note) if n and n not in out]
@@ -460,16 +464,19 @@ def git(
         if target_branch.startswith("refs/heads/"):
             target_branch = target_branch[len("refs/heads/") :]
 
-        has_pre_push = (root / ".githooks/pre-push").is_file()
-        if not has_pre_push:
-            if target_branch == "HEAD":
-                raise ValueError(f"Invalid or detached branch: {target_branch}")
-            if force_with_lease and target_branch in {"main", "master"}:
-                target_label = repo.strip() or root.name
-                return _maybe_prepend_context(
-                    f"Refused: cannot force-push '{target_branch}' on {target_label}.", root=root
-                )
-            target_branch = _session._validate_ref(target_branch, "branch name")
+        if target_branch == "HEAD":
+            raise ValueError(f"Invalid or detached branch: {target_branch}")
+        if force_with_lease and target_branch in {"main", "master"}:
+            target_label = repo.strip() or root.name
+            return _maybe_prepend_context(
+                f"Refused: cannot force-push '{target_branch}' on {target_label}.", root=root
+            )
+        if target_branch in {"main", "master"} and (root / ".agents/hooks/config.py").is_file():
+            return _maybe_prepend_context(f"Refused: cannot push '{target_branch}'. Use a feature branch.", root=root)
+
+        target_branch = _session._validate_ref(target_branch, "branch name")
+        pre_push_hook = _hooks._resolve_git_hook(root, "pre-push")
+        if pre_push_hook is None:
             cmd = ["git", "push", "-u"]
             if force_with_lease:
                 cmd.append("--force-with-lease")
@@ -477,10 +484,9 @@ def git(
             out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
             return _maybe_prepend_context(out, root=root)
 
-        if target_branch in {"main", "master", "HEAD"}:
-            return _maybe_prepend_context(f"Refused: cannot push '{target_branch}'. Use a feature branch.", root=root)
-        target_branch = _session._validate_ref(target_branch, "branch name")
-        ok_hook, hook_note = _hooks._run_pre_push_hook(target_branch, root, MCP_DIR)
+        ok_hook, hook_note = _hooks._run_pre_push_hook(
+            target_branch, root, MCP_DIR, remote=remote, hook=pre_push_hook
+        )
         if not ok_hook:
             return _maybe_prepend_context(hook_note, root=root)
         push_cmd = ["git", "push", "-u", "--no-verify"]
@@ -583,9 +589,10 @@ def pr(
     Actions: 'view' (list or detail), 'create', 'update' (title/body/base/draft), 'stack_link'.
     """
     root, slug = _resolve_github_target(repo, worktree=worktree)
+    pre_push_hook = _hooks._resolve_git_hook(root, "pre-push") if root is not None else None
     pre_push_hook_fn = (
-        (lambda b, r: _hooks._run_pre_push_hook(b, r, MCP_DIR))
-        if root is not None and (root / ".githooks/pre-push").is_file()
+        (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h))
+        if pre_push_hook is not None
         else None
     )
 

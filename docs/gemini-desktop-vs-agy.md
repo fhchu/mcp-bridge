@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | File & image I/O | Exact | Native Connected Folders (`client:*`) |
 | Host dev tools (`godot`, `gdstyle`, `go`, `docker`, `check.sh`) | Exact | `shell(action="run" \| "poll" \| "kill")` with 25s async handoff |
-| `PreToolUse` (`no-pkill.py`) | Exact | Runs `.agents/hooks/no-pkill.py` via `agy`'s JSON contract |
-| Git hooks (`.githooks/pre-commit`, `pre-push`) | Exact | `git(action="commit" \| "push")` runs hooks once; `shell` blocks bypasses |
+| `PreToolUse` hooks (`.agents/hooks.json`) | Exact | Parses matching `PreToolUse` command hooks from `.agents/hooks.json` via `agy`'s JSON contract |
+| Git hooks (`pre-commit`, `pre-push`) | Exact | Resolves `core.hooksPath`, `.githooks/`, or `.git/hooks/`; runs hooks once via shebang; `shell` blocks bypasses |
 | Worktrees + `.worktreeinclude` | Exact | `worktree(action="new" \| "done" \| "list")` wraps `.agents/bin/worktree.sh` |
 | GitHub PRs, draft toggles & stack links | Exact | `pr(...)` via Python OpenSSL REST/GraphQL (`GH_TOKEN`, no `gh` CLI) |
 | Shared review store & delta re-reviews | Exact | `review(action="context" \| "record")` via `review_store.py` (0 `agy` quota) |

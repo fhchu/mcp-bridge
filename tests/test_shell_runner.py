@@ -21,7 +21,7 @@ class ShellToolTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            mock.patch.object(hooks, "_run_no_pkill_hook", return_value=(True, "")),
+            mock.patch.object(hooks, "_run_pre_tool_use_hooks", return_value=(True, "")),
         ]
         for p in self._patches:
             p.start()
@@ -141,7 +141,9 @@ class GitNetworkToolsTests(unittest.TestCase):
 
             # With .githooks/pre-push: runs hook once and passes --no-verify + use_git_auth=True
             (root / ".githooks").mkdir()
-            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push = root / ".githooks/pre-push"
+            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push.chmod(0o755)
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_current_branch", return_value="feat-branch"),
@@ -151,7 +153,7 @@ class GitNetworkToolsTests(unittest.TestCase):
             ):
                 out = mb.git(action="push", force_with_lease=True)
             self.assertIn("exit_code=0", out)
-            hook_mock.assert_called_once_with("feat-branch", root, mb.MCP_DIR)
+            hook_mock.assert_called_once_with("feat-branch", root, mb.MCP_DIR, remote="origin", hook=pre_push)
             run_mock_nv.assert_called_once_with(
                 ["git", "push", "-u", "--no-verify", "--force-with-lease", "--", "origin", "feat-branch"],
                 cwd=root,

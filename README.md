@@ -8,8 +8,8 @@ Gemini desktop's **Connected Folders** (`client:*`) already handle reading, sear
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Host Godot/`gdstyle`/Go/Docker; strips `GH_TOKEN`, blocks `agy`/`review.py`, runs repo hooks, handles slow builds via 25s poll handoff |
-| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `.githooks/`, UI gallery mtime gate |
+| `shell` | `run`, `poll`, `kill` | Host Godot/`gdstyle`/Go/Docker; strips `GH_TOKEN`, blocks `agy`/`review.py`, runs `.agents/hooks.json` `PreToolUse` hooks, handles slow builds via 25s poll handoff |
+| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), UI gallery mtime gate |
 | `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` or `git worktree` (stateless — pass `worktree=...` explicitly) |
 | `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
 | `review` | `context`, `record` | `context` → Gemini `invoke_subagent` → `record` (shared `~/.local/state/party-quest/reviewed`) |
@@ -21,7 +21,7 @@ All tools default to `REPO_ROOT` (`repo=""`, defaulting to `~/Documents/party-qu
 - **Local path**: any git repo path (or any directory for `shell`).
 - **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
 
-All hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), `.agents/hooks/no-pkill.py`, `.agents/bin/worktree.sh`, `game/ui-gallery.sh` freshness check on `git(action="commit")`, and `.githooks/` run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
+All hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), matching `PreToolUse` entries from `.agents/hooks.json` (with `.agents/hooks/no-pkill.py` fallback), executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), `.agents/bin/worktree.sh`, and `game/ui-gallery.sh` freshness checks run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
 
 ## Setup
 

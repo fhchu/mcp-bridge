@@ -23,7 +23,9 @@ class GitAndSubprocessTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name).resolve() / "repo"
         (self.root / ".githooks").mkdir(parents=True)
-        (self.root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        pre_push = self.root / ".githooks/pre-push"
+        pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        pre_push.chmod(0o755)
         self._patches = [
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
@@ -57,13 +59,14 @@ class GitAndSubprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid remote name"):
             mb.git(action="push", remote="--delete", branch="feat/x")
 
+        expected_hook = self.root / ".githooks/pre-push"
         with (
             mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
             mock.patch.object(mb, "_run", return_value="exit_code=0\nok") as run_mock,
         ):
             out = mb.git(action="push", remote="origin", branch="feat/x")
         self.assertIn("exit_code=0", out)
-        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR)
+        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR, remote="origin", hook=expected_hook)
         self.assertEqual(run_mock.call_args.args[0], ["git", "push", "-u", "--no-verify", "--", "origin", "feat/x"])
         self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
 
@@ -73,7 +76,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         ):
             out = mb.git(action="push", remote="origin", branch="feat/x")
         self.assertEqual(out, "Blocked")
-        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR)
+        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR, remote="origin", hook=expected_hook)
         run_mock.assert_not_called()
 
     def test_git_commit_aborts_when_git_add_fails(self) -> None:
@@ -159,7 +162,9 @@ class ParityFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".githooks").mkdir()
-            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push = root / ".githooks/pre-push"
+            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push.chmod(0o755)
             pr_meta = {
                 "node_id": "PR_node123",
                 "draft": True,
@@ -179,7 +184,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertIn("exit_code=0", out)
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://example.com/pull/42", out)
-            hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR)
+            hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR, hook=pre_push)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
@@ -255,7 +260,9 @@ class ParityFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".githooks").mkdir()
-            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push = root / ".githooks/pre-push"
+            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push.chmod(0o755)
             open_pr = {
                 "node_id": "PR_1",
                 "draft": False,
@@ -272,7 +279,7 @@ class ParityFixesTests(unittest.TestCase):
             ):
                 out_base = mb.pr(action="update", number=7, base="feat/parent")
             self.assertEqual(out_base, "Review new base")
-            hook_mock.assert_called_once_with("feat/ui", root, mb.MCP_DIR)
+            hook_mock.assert_called_once_with("feat/ui", root, mb.MCP_DIR, hook=pre_push)
             patch_mock.assert_not_called()
 
     def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:
@@ -375,7 +382,9 @@ class AuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".githooks").mkdir()
-            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push = root / ".githooks/pre-push"
+            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push.chmod(0o755)
             pr_meta = {
                 "number": 9,
                 "draft": True,
@@ -433,7 +442,11 @@ class AuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".githooks").mkdir()
-            (root / ".githooks/pre-push").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push = root / ".githooks/pre-push"
+            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            pre_push.chmod(0o755)
+            (root / ".agents/hooks").mkdir(parents=True)
+            (root / ".agents/hooks/config.py").write_text("REVIEWED_DIR = '/tmp'\n", encoding="utf-8")
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
@@ -444,7 +457,7 @@ class AuditFixesTests(unittest.TestCase):
                 with mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock:
                     out_pr = mb.git(action="push", branch="refs/heads/feat-pr")
                 self.assertEqual(out_pr, "Need review")
-                hook_mock.assert_called_once_with("feat-pr", root, mb.MCP_DIR)
+                hook_mock.assert_called_once_with("feat-pr", root, mb.MCP_DIR, remote="origin", hook=pre_push)
 
     def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:

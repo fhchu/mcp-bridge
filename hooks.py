@@ -1,4 +1,4 @@
-"""Repo hook runners (.githooks/, no-pkill.py), review workflow, and compact rules pointer injection."""
+"""Repo hook runners (.agents/hooks.json, git hooks), review workflow, and compact rules pointer injection."""
 
 import datetime
 import importlib.util
@@ -70,23 +70,132 @@ def _load_review_store(root: Path):
     return _load_python_module(root / ".agents/bin/review_store.py", "repo_review_store")
 
 
+def _hook_display_name(hook: Path, target_root: Path) -> str:
+    return hook.relative_to(target_root).as_posix() if hook.is_relative_to(target_root) else str(hook)
+
+
+def _resolve_git_hook(target_root: Path, hook_name: str) -> Path | None:
+    """Resolve an executable git hook via core.hooksPath, .githooks/ fallback, or git's hooks dir."""
+    try:
+        cfg_proc = subprocess.run(
+            ["git", "-C", str(target_root), "config", "--path", "--get", "core.hooksPath"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        cfg_proc = None
+
+    if cfg_proc is not None and cfg_proc.returncode == 0 and cfg_proc.stdout.strip():
+        raw_dir = Path(cfg_proc.stdout.strip())
+        hooks_dir = raw_dir if raw_dir.is_absolute() else (target_root / raw_dir)
+        candidate = hooks_dir / hook_name
+        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+    githooks_candidate = target_root / ".githooks" / hook_name
+    if githooks_candidate.is_file() and os.access(githooks_candidate, os.X_OK):
+        return githooks_candidate
+
+    try:
+        path_proc = subprocess.run(
+            ["git", "-C", str(target_root), "rev-parse", "--git-path", f"hooks/{hook_name}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        return None
+    if path_proc.returncode == 0 and path_proc.stdout.strip():
+        raw_hook = Path(path_proc.stdout.strip())
+        candidate = raw_hook if raw_hook.is_absolute() else (target_root / raw_hook)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _load_pre_tool_use_hooks(
+    target_root: Path, tool_name: str = "run_command"
+) -> tuple[list[tuple[list[str], int, Path, str]], str]:
+    """Load matching PreToolUse command hooks from .agents/hooks.json (or legacy no-pkill.py fallback)."""
+    hooks_json = target_root / ".agents/hooks.json"
+    if not hooks_json.is_file():
+        legacy = target_root / ".agents/hooks/no-pkill.py"
+        if legacy.is_file():
+            return [([sys.executable, str(legacy)], 15, target_root, ".agents/hooks/no-pkill.py")], ""
+        return [], ""
+
+    try:
+        data = json.loads(hooks_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        return [], f"Blocked: invalid .agents/hooks.json: {err}"
+    if not isinstance(data, dict):
+        return [], "Blocked: invalid .agents/hooks.json: top-level JSON must be an object"
+
+    entries: list[object] = []
+    if isinstance(data.get("PreToolUse"), list):
+        entries.extend(data["PreToolUse"])
+    for key, group in data.items():
+        if key != "PreToolUse" and isinstance(group, dict) and isinstance(group.get("PreToolUse"), list):
+            entries.extend(group["PreToolUse"])
+
+    agents_dir = target_root / ".agents"
+    specs: list[tuple[list[str], int, Path, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        matcher = entry.get("matcher")
+        if isinstance(matcher, str) and matcher:
+            try:
+                if not re.search(matcher, tool_name):
+                    continue
+            except re.error as err:
+                return [], f"Blocked: invalid PreToolUse matcher {matcher!r} in .agents/hooks.json: {err}"
+
+        raw_hooks = entry.get("hooks")
+        if isinstance(raw_hooks, list):
+            items = raw_hooks
+        elif entry.get("type", "command") == "command" and entry.get("command"):
+            items = [entry]
+        else:
+            continue
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type", "command") != "command":
+                continue
+            cmd = str(item.get("command") or "").strip()
+            if not cmd:
+                continue
+            try:
+                timeout = max(1, min(300, int(item.get("timeout", 15))))
+            except (TypeError, ValueError):
+                timeout = 15
+            label = cmd if len(cmd) <= 80 else cmd[:77] + "..."
+            specs.append((["/bin/bash", "-c", cmd], timeout, agents_dir, label))
+
+    return specs, ""
+
+
 def _run_json_hook(
-    hook: Path,
+    cmd: list[str],
     payload: dict,
-    target_root: Path,
+    cwd: Path,
     *,
+    label: str,
     env: dict[str, str],
     secrets: dict[str, str],
     timeout: int,
     block_decision: str,
 ) -> tuple[bool, str]:
-    """Run an Antigravity-protocol JSON hook script and return (allowed, message)."""
-    rel_name = hook.name
+    """Run an Antigravity-protocol JSON hook command and return (allowed, message)."""
     try:
         proc = subprocess.run(
-            [sys.executable, str(hook)],
+            cmd,
             input=json.dumps(payload),
-            cwd=target_root,
+            cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
@@ -94,51 +203,80 @@ def _run_json_hook(
             shell=False,
         )
     except subprocess.TimeoutExpired:
-        return False, f"Blocked: .agents/hooks/{rel_name} timed out after {timeout}s"
+        return False, f"Blocked: hook '{label}' timed out after {timeout}s"
     except OSError as err:
-        return False, _scrub(f"Blocked: failed to run {rel_name}: {err}", secrets)
+        return False, _scrub(f"Blocked: failed to run hook '{label}': {err}", secrets)
     raw = _scrub(proc.stdout.strip(), secrets)
     try:
         data = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
         err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
-        return False, f"Blocked: {rel_name} returned invalid JSON (exit {proc.returncode}): {err}"
+        return False, f"Blocked: hook '{label}' returned invalid JSON (exit {proc.returncode}): {err}"
+    if not isinstance(data, dict):
+        return False, f"Blocked: hook '{label}' returned non-object JSON"
     decision = data.get("decision")
     reason = _scrub(str(data.get("reason") or ""), secrets)
     if decision == block_decision:
-        return False, reason or f"Blocked by .agents/hooks/{rel_name}"
+        return False, reason or f"Blocked by hook '{label}'"
     if proc.returncode != 0:
         err = _scrub((proc.stderr or proc.stdout).strip(), secrets)
-        return False, f"Blocked: {rel_name} exited {proc.returncode}: {err}"
+        return False, f"Blocked: hook '{label}' exited {proc.returncode}: {err}"
     return True, reason
 
 
-def _run_no_pkill_hook(
-    command_line: str, cwd: Path, target_root: Path, mcp_dir: Path
+def _run_pre_tool_use_hooks(
+    command_line: str,
+    cwd: Path,
+    target_root: Path,
+    mcp_dir: Path,
+    *,
+    tool_name: str = "run_command",
 ) -> tuple[bool, str]:
-    """Run .agents/hooks/no-pkill.py 1:1 with Antigravity's JSON contract."""
-    hook = target_root / ".agents/hooks/no-pkill.py"
-    if not hook.is_file():
+    """Run matching PreToolUse hooks from .agents/hooks.json (or legacy no-pkill.py) via Antigravity's JSON contract."""
+    specs, load_err = _load_pre_tool_use_hooks(target_root, tool_name=tool_name)
+    if load_err:
+        return False, load_err
+    if not specs:
         return True, ""
     env, secrets = _shell_env(mcp_dir)
     payload = {
         "workspacePaths": [str(target_root)],
-        "toolCall": {"args": {"CommandLine": command_line, "Cwd": str(cwd)}},
+        "toolCall": {
+            "name": tool_name,
+            "args": {"CommandLine": command_line, "Cwd": str(cwd)},
+        },
     }
-    return _run_json_hook(
-        hook, payload, target_root, env=env, secrets=secrets, timeout=15, block_decision="deny"
-    )
+    notes: list[str] = []
+    for cmd, timeout, hook_cwd, label in specs:
+        ok, msg = _run_json_hook(
+            cmd,
+            payload,
+            hook_cwd,
+            label=label,
+            env=env,
+            secrets=secrets,
+            timeout=timeout,
+            block_decision="deny",
+        )
+        if not ok:
+            return False, msg
+        if msg:
+            notes.append(msg)
+    return True, "\n".join(notes)
 
 
-def _run_pre_commit_hook(target_root: Path, mcp_dir: Path) -> tuple[bool, str]:
-    """Run .githooks/pre-commit directly so commits fail before staging."""
-    hook = target_root / ".githooks/pre-commit"
-    if not hook.is_file():
+def _run_pre_commit_hook(
+    target_root: Path, mcp_dir: Path, *, hook: Path | None = None
+) -> tuple[bool, str]:
+    """Run the repo's resolved pre-commit hook directly using its shebang."""
+    resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-commit")
+    if resolved is None:
         return True, ""
+    label = _hook_display_name(resolved, target_root)
     env, secrets = _shell_env(mcp_dir)
     try:
         proc = subprocess.run(
-            ["/bin/bash", str(hook)],
+            [str(resolved)],
             cwd=target_root,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -148,15 +286,15 @@ def _run_pre_commit_hook(target_root: Path, mcp_dir: Path) -> tuple[bool, str]:
             shell=False,
         )
     except subprocess.TimeoutExpired:
-        return False, "Blocked: .githooks/pre-commit timed out after 120s"
+        return False, f"Blocked: {label} timed out after 120s"
     except OSError as err:
-        return False, _scrub(f"Blocked: failed to run .githooks/pre-commit: {err}", secrets)
+        return False, _scrub(f"Blocked: failed to run {label}: {err}", secrets)
     combined = _scrub(
         _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
         secrets,
     )
     if proc.returncode != 0:
-        return False, combined or f"Blocked by .githooks/pre-commit (exit {proc.returncode})"
+        return False, combined or f"Blocked by {label} (exit {proc.returncode})"
     return True, combined
 
 
@@ -353,30 +491,69 @@ def _drop_stale_review_records(root: Path, branch: str) -> None:
             continue
 
 
+def _resolve_remote_ref_sha(root: Path, remote: str, branch: str) -> str:
+    """Resolve the remote-tracking commit SHA for remote/branch, or 40 zeros if absent."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{branch}^{{commit}}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        return "0" * 40
+    if proc.returncode == 0:
+        sha = proc.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
+    return "0" * 40
+
+
+def _resolve_remote_url(root: Path, remote: str) -> str:
+    """Resolve git remote URL for passing as pre-push argv[2], or empty string if unknown."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", remote],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def _run_pre_push_hook(
     branch: str,
     target_root: Path,
     mcp_dir: Path,
     *,
     tip: str = "",
+    remote: str = "origin",
+    hook: Path | None = None,
 ) -> tuple[bool, str]:
-    """Run .githooks/pre-push for a branch, pruning stale review records via GraphQL first."""
-    hook = target_root / ".githooks/pre-push"
-    if not hook.is_file():
+    """Run the repo's resolved pre-push hook directly using its shebang, pruning stale review records first."""
+    resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-push")
+    if resolved is None:
         return True, ""
+    label = _hook_display_name(resolved, target_root)
     resolved_tip = tip.strip() or _resolve_branch_tip(target_root, branch)
     if not resolved_tip:
         return (
             False,
-            f"Blocked: could not resolve commit SHA for branch '{branch}' before running .githooks/pre-push. "
+            f"Blocked: could not resolve commit SHA for branch '{branch}' before running {label}. "
             "Run git(action='fetch') first if the branch only exists on origin.",
         )
     _drop_stale_review_records(target_root, branch)
     env, secrets = _shell_env(mcp_dir)
-    stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {'0' * 40}\n"
+    remote_sha = _resolve_remote_ref_sha(target_root, remote, branch)
+    remote_url = _resolve_remote_url(target_root, remote)
+    stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {remote_sha}\n"
     try:
         proc = subprocess.run(
-            [sys.executable, str(hook)],
+            [str(resolved), remote, remote_url],
             input=stdin_line,
             cwd=target_root,
             env=env,
@@ -386,15 +563,15 @@ def _run_pre_push_hook(
             shell=False,
         )
     except subprocess.TimeoutExpired:
-        return False, "Blocked: .githooks/pre-push timed out after 60s"
+        return False, f"Blocked: {label} timed out after 60s"
     except OSError as err:
-        return False, _scrub(f"Blocked: failed to run .githooks/pre-push: {err}", secrets)
+        return False, _scrub(f"Blocked: failed to run {label}: {err}", secrets)
     combined = _scrub(
         _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
         secrets,
     )
     if proc.returncode != 0:
-        reason = _append_mcp_review_hint(combined or f"Blocked by .githooks/pre-push (exit {proc.returncode})")
+        reason = _append_mcp_review_hint(combined or f"Blocked by {label} (exit {proc.returncode})")
         return False, reason
     return True, combined
 
