@@ -39,8 +39,6 @@ GH_TOKEN=github_pat_...
 
 Then add the MCP server in **Gemini desktop**:
 - **Command**: paste the copied command (`<path-to-mcp-bridge>/.venv/bin/python <path-to-mcp-bridge>/mcp_bridge.py`)
-- **Name**: `mcp-bridge`
-- **Description**: `lobotomized agy`
 - **Permissions**: check **Always allow** for all 5 tools (`shell`, `git`, `worktree`, `pr`, `review`)
 
 *(Gemini desktop stores MCP registrations and tool approvals inside its sandboxed app container rather than a public JSON file, so the final UI step is manual.)*
