@@ -1,6 +1,6 @@
 # mcp-bridge
 
-Local stdio MCP server (`party_quest_mcp.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
+Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
 
 Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` only fills the host-environment, git/GitHub, hook, and code-review gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for live Gemini desktop quirks and the full `agy` parity matrix.
 
@@ -43,7 +43,7 @@ Register in Gemini desktop as a stdio MCP server:
   "mcpServers": {
     "mcp-bridge": {
       "command": "/Users/felicity/Documents/GitHub/mcp-bridge/.venv/bin/python",
-      "args": ["/Users/felicity/Documents/GitHub/mcp-bridge/party_quest_mcp.py"],
+      "args": ["/Users/felicity/Documents/GitHub/mcp-bridge/mcp_bridge.py"],
       "env": { "REPO_ROOT": "/Users/felicity/Documents/party-quest" }
     }
   }

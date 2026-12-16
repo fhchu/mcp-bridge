@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "party-quest-mcp-bridge"
+name = "mcp-bridge"
 version = "0.1.0"
-description = "Guardrailed local stdio MCP bridge for working on party-quest from MCP-capable chat clients."
+description = "Local stdio MCP bridge for git repos, GitHub PRs, and host tooling (with Antigravity parity for party-quest)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,7 +18,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["party_quest_mcp", "session", "github_api", "hooks", "shell_runner", "shell_parser", "text_utils"]
+py-modules = ["mcp_bridge", "session", "github_api", "hooks", "shell_runner", "shell_parser", "text_utils"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

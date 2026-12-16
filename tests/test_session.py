@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import party_quest_mcp as pqm
+import mcp_bridge as pqm
 import session
 import text_utils
 

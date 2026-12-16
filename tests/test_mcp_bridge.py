@@ -1,4 +1,4 @@
-"""Unit tests for party_quest_mcp.py (core MCP tools and integration regressions) (runnable via pytest or python -m unittest)."""
+"""Unit tests for mcp_bridge.py (core MCP tools and integration regressions) (runnable via pytest or python -m unittest)."""
 
 import os
 import shlex
@@ -13,7 +13,7 @@ from unittest import mock
 
 import github_api
 import hooks
-import party_quest_mcp as pqm
+import mcp_bridge as pqm
 import session
 import shell_parser
 import shell_runner

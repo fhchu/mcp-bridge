@@ -7,7 +7,7 @@ from unittest import mock
 
 import github_api
 import hooks
-import party_quest_mcp as pqm
+import mcp_bridge as pqm
 
 
 class PrViewTests(unittest.TestCase):

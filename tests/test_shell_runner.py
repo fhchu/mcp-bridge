@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import hooks
-import party_quest_mcp as pqm
+import mcp_bridge as pqm
 import shell_runner
 
 
@@ -97,7 +97,7 @@ class ShellToolTests(unittest.TestCase):
             "update_pr",
             "stack_link",
         ):
-            self.assertFalse(hasattr(pqm, removed), f"{removed} should not be on party_quest_mcp")
+            self.assertFalse(hasattr(pqm, removed), f"{removed} should not be on mcp_bridge")
         for kept in expected_active:
             self.assertTrue(hasattr(pqm, kept), f"{kept} should exist")
         registered = {t.name for t in pqm.mcp._tool_manager.list_tools()}
