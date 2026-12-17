@@ -75,6 +75,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   if "$VENV_PY" - "$SCRIPT_DIR" "$PORT" <<'PY'
 import json
 import sys
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, sys.argv[1])
@@ -85,10 +86,13 @@ token = gui_runner._gui_runner_token()
 url = f"http://{gui_runner.DEFAULT_GUI_RUNNER_HOST}:{port}/health"
 req = urllib.request.Request(url, headers={gui_runner.TOKEN_HEADER: token})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-with opener.open(req, timeout=1) as resp:
-    data = json.loads(resp.read().decode("utf-8"))
-    if not data.get("ok"):
-        raise SystemExit(1)
+try:
+    with opener.open(req, timeout=1) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok"):
+            raise SystemExit(1)
+except (urllib.error.URLError, OSError, ValueError):
+    raise SystemExit(1)
 PY
   then
     HEALTH_OK=1
