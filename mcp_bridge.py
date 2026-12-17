@@ -13,6 +13,7 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 
 import github_api as _gh
+import gui_runner as _gui
 import hooks as _hooks
 import session as _session
 import shell_parser as _parser
@@ -377,24 +378,38 @@ def shell(
 
     _runner._prune_shell_jobs()
     env, secrets = _session._shell_env(MCP_DIR)
-    try:
-        proc = subprocess.Popen(
-            ["/bin/bash", "-lc", cleaned],
-            cwd=run_cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            shell=False,
-            start_new_session=True,
-        )
-    except OSError as err:
-        out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
-        return _maybe_prepend_context(out, root=root)
-
     jid = uuid.uuid4().hex[:10]
-    job = _runner._ShellJob(jid, proc, secrets)
+    gui_call = _gui._parse_ui_gallery_invocation(cleaned, run_cwd, root)
+    gui_token = _gui._gui_runner_token(MCP_DIR) if gui_call is not None else ""
+    if gui_call is not None and gui_token:
+        gui_script, gui_args = gui_call
+        job: _runner._ShellJob | _gui._GuiJob = _gui._GuiJob(
+            jid,
+            gui_script,
+            gui_args,
+            token=gui_token,
+            port=_gui._gui_runner_port(MCP_DIR),
+            mcp_dir=MCP_DIR,
+            secrets=secrets,
+        )
+    else:
+        try:
+            proc = subprocess.Popen(
+                ["/bin/bash", "-lc", cleaned],
+                cwd=run_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                shell=False,
+                start_new_session=True,
+            )
+        except OSError as err:
+            out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
+            return _maybe_prepend_context(out, root=root)
+        job = _runner._ShellJob(jid, proc, secrets)
+
     with _runner._SHELL_JOBS_LOCK:
         _runner._SHELL_JOBS[jid] = job
 

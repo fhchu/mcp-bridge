@@ -46,6 +46,16 @@ Then add the MCP server in **Gemini desktop**:
 
 **Reloading**: Gemini desktop spawns a fresh `mcp-bridge` process on each new turn, so code edits auto-apply immediately. Reconnect `mcp-bridge` only when tool names or parameter schemas change.
 
+### Optional: macOS GUI Runner (`game/ui-gallery.sh`)
+
+Gemini desktop runs `mcp-bridge` inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC, so GUI-rendering tools (such as native Godot UI galleries) hang if launched directly inside `shell`. To run allowlisted `game/ui-gallery.sh` scripts transparently through `shell`, install the per-user `Aqua` LaunchAgent once from Terminal:
+
+```bash
+./setup-gui-runner.sh
+```
+
+This generates a `GUI_RUNNER_TOKEN` in `.env`, installs `~/Library/LaunchAgents/com.mcp-bridge.gui-runner.plist` listening only on `127.0.0.1` (`GUI_RUNNER_PORT`, default `18765`), and restricts execution strictly to `<git-repo>/game/ui-gallery.sh` inside your configured repo roots. Remove it anytime with `./setup-gui-runner.sh --uninstall`.
+
 ## Dev & Tests
 
 ```bash

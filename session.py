@@ -5,8 +5,8 @@ import os
 import re
 from pathlib import Path
 
-SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
-CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS")
+SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GUI_RUNNER_TOKEN")
+CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 

@@ -13,4 +13,4 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["mcp_bridge", "session", "github_api", "hooks", "shell_runner", "shell_parser"]
+py-modules = ["mcp_bridge", "session", "github_api", "gui_runner", "hooks", "shell_runner", "shell_parser"]
