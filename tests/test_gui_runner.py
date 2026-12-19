@@ -66,6 +66,21 @@ class GuiRunnerParsingAndAllowlistTests(unittest.TestCase):
             gui_runner._parse_ui_gallery_invocation(f"{self.script} /tmp/custom_gallery", self.repo, self.repo),
             (self.script, [str(Path("/tmp/custom_gallery").resolve())]),
         )
+        self.assertEqual(
+            gui_runner._parse_ui_gallery_invocation(
+                "bash ./ui-gallery.sh --shots scratch/check.gd /tmp/one_off",
+                self.game_dir,
+                self.repo,
+            ),
+            (
+                self.script,
+                [
+                    "--shots",
+                    str((self.game_dir / "scratch/check.gd").resolve()),
+                    str(Path("/tmp/one_off").resolve()),
+                ],
+            ),
+        )
 
     def test_parse_invocation_rejects_chaining_redirects_flags_and_other_scripts(self) -> None:
         other = self.game_dir / "other.sh"
@@ -78,6 +93,10 @@ class GuiRunnerParsingAndAllowlistTests(unittest.TestCase):
             "./ui-gallery.sh $(whoami)",
             "./ui-gallery.sh `id`",
             "./ui-gallery.sh --flag",
+            "./ui-gallery.sh --shots",
+            "./ui-gallery.sh --shots check.gd",
+            "./ui-gallery.sh --shots --bad /tmp/out",
+            "./ui-gallery.sh --shots check.gd --bad",
             "./ui-gallery.sh dir1 dir2",
             "bash -c ./ui-gallery.sh",
             "./other.sh",
@@ -111,12 +130,36 @@ class GuiRunnerParsingAndAllowlistTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             gui_runner._validate_gallery_request(str(other), [], [self.base])
 
-        # Escaping output directory or .git target or flag
+        # Valid --shots invocation with existing .gd file inside repo
+        scratch_gd = self.repo / "game/build/check_shot.gd"
+        scratch_gd.parent.mkdir(parents=True, exist_ok=True)
+        scratch_gd.write_text("extends RefCounted\n", encoding="utf-8")
+        script, args = gui_runner._validate_gallery_request(
+            str(self.script),
+            ["--shots", str(scratch_gd), "/tmp/one_off_out"],
+            [self.base],
+        )
+        self.assertEqual(script, self.script)
+        self.assertEqual(
+            args,
+            ["--shots", str(scratch_gd.resolve()), str(Path("/tmp/one_off_out").resolve())],
+        )
+
+        # Escaping output directory, .git target, invalid --shots script, or unknown flag
+        non_gd = self.repo / "game/build/not_gd.txt"
+        non_gd.write_text("hi\n", encoding="utf-8")
+        outside_gd = self.base / "outside.gd"
+        outside_gd.write_text("extends RefCounted\n", encoding="utf-8")
         for bad_args in (
             [str(self.base / "outside")],
             [str(self.repo / ".git/hooks")],
             ["--bad"],
             ["a", "b"],
+            ["--shots", str(self.repo / "game/build/missing.gd"), "/tmp/out"],
+            ["--shots", str(non_gd), "/tmp/out"],
+            ["--shots", str(outside_gd), "/tmp/out"],
+            ["--shots", str(scratch_gd), str(self.base / "outside")],
+            ["--shots", str(scratch_gd), str(self.repo / ".git/hooks")],
         ):
             with self.subTest(bad_args=bad_args):
                 with self.assertRaises(PermissionError):

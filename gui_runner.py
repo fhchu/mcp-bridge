@@ -114,9 +114,7 @@ def _parse_ui_gallery_invocation(
 
     script_tok = tokens[0]
     pos_args = tokens[1:]
-    if "/" not in script_tok or len(pos_args) > 1:
-        return None
-    if any(not a or a.startswith("-") for a in pos_args):
+    if "/" not in script_tok:
         return None
 
     raw_script = Path(script_tok).expanduser()
@@ -125,12 +123,24 @@ def _parse_ui_gallery_invocation(
     if script != expected or not script.is_file():
         return None
 
-    resolved_args: list[str] = []
-    if pos_args:
-        raw_arg = Path(pos_args[0]).expanduser()
-        resolved_arg = (raw_arg if raw_arg.is_absolute() else run_cwd / raw_arg).resolve()
-        resolved_args.append(str(resolved_arg))
-    return script, resolved_args
+    def _resolve_path_arg(tok: str) -> str | None:
+        if not tok or tok.startswith("-"):
+            return None
+        raw_arg = Path(tok).expanduser()
+        return str((raw_arg if raw_arg.is_absolute() else run_cwd / raw_arg).resolve())
+
+    if not pos_args:
+        return script, []
+    if len(pos_args) == 1:
+        resolved_out = _resolve_path_arg(pos_args[0])
+        return (script, [resolved_out]) if resolved_out is not None else None
+    if len(pos_args) == 3 and pos_args[0] == "--shots":
+        resolved_shots = _resolve_path_arg(pos_args[1])
+        resolved_out = _resolve_path_arg(pos_args[2])
+        if resolved_shots is None or resolved_out is None:
+            return None
+        return script, ["--shots", resolved_shots, resolved_out]
+    return None
 
 
 def _git_toplevel(path: Path) -> Path | None:
@@ -182,28 +192,32 @@ def _validate_gallery_request(
     else:
         raise ValueError("args must be a list of strings")
 
-    if len(args_list) > 1:
-        raise PermissionError("At most one positional output directory argument is allowed")
+    tmp_root = Path("/tmp").resolve()
 
-    validated_args: list[str] = []
-    if args_list:
-        arg = args_list[0].strip()
+    def _validate_bounded_path(raw: str, label: str) -> Path:
+        arg = raw.strip()
         if not arg or "\x00" in arg or arg.startswith("-"):
-            raise PermissionError(f"Invalid gallery argument: {args_list[0]}")
-        out_path = Path(arg).expanduser()
-        if not out_path.is_absolute():
-            out_path = (script.parent / out_path).resolve()
-        else:
-            out_path = out_path.resolve()
-        tmp_root = Path("/tmp").resolve()
-        in_allowed_out = out_path.is_relative_to(toplevel) or out_path.is_relative_to(tmp_root)
-        if not in_allowed_out:
-            raise PermissionError(f"Output directory escapes repo/tmp boundary: {out_path}")
-        if out_path == toplevel / ".git" or out_path.is_relative_to(toplevel / ".git"):
-            raise PermissionError(f"Output directory cannot target .git: {out_path}")
-        validated_args.append(str(out_path))
+            raise PermissionError(f"Invalid gallery {label}: {raw}")
+        path = Path(arg).expanduser()
+        path = (script.parent / path).resolve() if not path.is_absolute() else path.resolve()
+        if not (path.is_relative_to(toplevel) or path.is_relative_to(tmp_root)):
+            raise PermissionError(f"{label.capitalize()} escapes repo/tmp boundary: {path}")
+        if path == toplevel / ".git" or path.is_relative_to(toplevel / ".git"):
+            raise PermissionError(f"{label.capitalize()} cannot target .git: {path}")
+        return path
 
-    return script, validated_args
+    if not args_list:
+        return script, []
+    if len(args_list) == 1:
+        out_path = _validate_bounded_path(args_list[0], "output directory")
+        return script, [str(out_path)]
+    if len(args_list) == 3 and args_list[0] == "--shots":
+        shots_path = _validate_bounded_path(args_list[1], "shots script")
+        if shots_path.suffix != ".gd" or not shots_path.is_file():
+            raise PermissionError(f"Shots script must be an existing .gd file: {shots_path}")
+        out_path = _validate_bounded_path(args_list[2], "output directory")
+        return script, ["--shots", str(shots_path), str(out_path)]
+    raise PermissionError("Allowed args: [], [<out_dir>], or [--shots, <script.gd>, <out_dir>]")
 
 
 def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
