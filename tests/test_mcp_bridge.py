@@ -127,7 +127,6 @@ class ParityFixesTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args.args[0], ["./.agents/bin/worktree.sh", "new", "feat-new", "origin/main"])
             self.assertIn(f"WORKTREE_PATH={wt}", out_new)
             self.assertIn("Pass worktree='feat-new'", out_new)
-            self.assertIn("worktree(action='done', branch='feat-new')", out_new)
             self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
 
             with (

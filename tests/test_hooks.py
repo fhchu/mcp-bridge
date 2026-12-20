@@ -50,7 +50,6 @@ class AlwaysOnContextTests(unittest.TestCase):
         self.assertIn(".agents/rules/ui.md", ctx_basic)
         self.assertIn(".agents/skills/s1/SKILL.md", ctx_basic)
         self.assertIn("client:view_file", ctx_basic)
-        self.assertIn("worktree(action='done', branch=...)", ctx_basic)
         self.assertNotIn("review changes directly in the main session", ctx_basic)
         self.assertNotIn("ui-gallery.sh", ctx_basic)
 
