@@ -596,6 +596,7 @@ def _pr_create(
     draft: bool | None,
     current_branch_fn: Callable[[Path], str],
     pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+    repo_hint: str = "",
 ) -> str:
     if not title.strip():
         raise ValueError("title is required when action='create'")
@@ -626,6 +627,8 @@ def _pr_create(
         if slug is not None
         else _create_github_pr_api(root, branch, base_ref, title, body_text, is_draft)
     )
+    if root is not None and out.startswith("exit_code=0\n"):
+        out += f"\nReminder: close the worktree when done with worktree(action='done', {repo_hint}branch='{branch}')."
     return f"{hook_note}\n{out}".strip() if hook_note else out
 
 
@@ -639,6 +642,7 @@ def _pr_update(
     base: str,
     draft: bool | None,
     pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+    repo_hint: str = "",
 ) -> str:
     if number <= 0:
         raise ValueError("number must be > 0 when action='update'")
@@ -728,6 +732,9 @@ def _pr_update(
 
     url = (pr_dict.get("html_url") or "").strip()
     out = f"exit_code=0\nUpdated PR #{number}" + (f"\n{url}" if url else "")
+    head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
+    if root is not None and draft is False and head_ref:
+        out += f"\nReminder: close the worktree when done with worktree(action='done', {repo_hint}branch='{head_ref}')."
     if pre_notes:
         out = "\n".join(pre_notes + [out]).strip()
     return out
@@ -740,6 +747,7 @@ def _pr_stack_link(
     top_branch: str,
     head: str,
     current_branch_fn: Callable[[Path], str],
+    repo_hint: str = "",
 ) -> str:
     raw_branch = top_branch.strip() or head.strip()
     if not raw_branch:
@@ -750,8 +758,11 @@ def _pr_stack_link(
     if raw_branch.startswith("refs/heads/"):
         raw_branch = raw_branch[len("refs/heads/") :]
     branch = _validate_ref(raw_branch, "top branch", disallow_main=True)
-    return (
+    out = (
         _link_pr_stack_api(root, branch, slug=slug)
         if slug is not None
         else _link_pr_stack_api(root, branch)
     )
+    if root is not None and out.startswith("exit_code=0\n"):
+        out += f"\nReminder: close any finished worktrees in this stack with worktree(action='done', {repo_hint}branch='<branch>')."
+    return out

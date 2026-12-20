@@ -127,6 +127,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args.args[0], ["./.agents/bin/worktree.sh", "new", "feat-new", "origin/main"])
             self.assertIn(f"WORKTREE_PATH={wt}", out_new)
             self.assertIn("Pass worktree='feat-new'", out_new)
+            self.assertIn("worktree(action='done', branch='feat-new')", out_new)
             self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
 
             with (
@@ -176,6 +177,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertIn("exit_code=0", out)
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://example.com/pull/42", out)
+            self.assertIn("worktree(action='done', branch='feat/x')", out)
             hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR, hook=pre_push)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")

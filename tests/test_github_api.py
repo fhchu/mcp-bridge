@@ -202,7 +202,11 @@ class GitHubRestToolsTests(unittest.TestCase):
             mock.patch.object(mb, "_run") as run_mock,
         ):
             out = mb.pr(action="create", title="Test PR", body="Body", base="main", draft=True)
-        self.assertEqual(out, "exit_code=0\nhttps://example.com/pull/99")
+        self.assertEqual(
+            out,
+            "exit_code=0\nhttps://example.com/pull/99\n"
+            "Reminder: close the worktree when done with worktree(action='done', branch='feat/rest-only').",
+        )
         req_mock.assert_called_once_with(
             self.root,
             "POST",
@@ -241,7 +245,11 @@ class GitHubRestToolsTests(unittest.TestCase):
         ):
             out = mb.pr(action="stack_link", top_branch="feat/top")
 
-        self.assertEqual(out, "exit_code=0\nLinked stack #7 with PRs #101 #102 #103 (bottom to top).")
+        self.assertEqual(
+            out,
+            "exit_code=0\nLinked stack #7 with PRs #101 #102 #103 (bottom to top).\n"
+            "Reminder: close any finished worktrees in this stack with worktree(action='done', branch='<branch>').",
+        )
         req_mock.assert_called_once_with(
             self.root,
             "POST",
@@ -294,7 +302,9 @@ class GitHubRestToolsTests(unittest.TestCase):
         ):
             out = mb.pr(action="stack_link", top_branch="feat/top")
         self.assertEqual(
-            out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
+            out,
+            "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top).\n"
+            "Reminder: close any finished worktrees in this stack with worktree(action='done', branch='<branch>').",
         )
         req_mock.assert_not_called()
 
@@ -306,7 +316,9 @@ class GitHubRestToolsTests(unittest.TestCase):
         ):
             out = mb.pr(action="stack_link", top_branch="feat/mid")
         self.assertEqual(
-            out, "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top)."
+            out,
+            "exit_code=0\nStack #7 already links PRs #101 #102 #103 (bottom to top).\n"
+            "Reminder: close any finished worktrees in this stack with worktree(action='done', branch='<branch>').",
         )
         req_mock.assert_not_called()
 
@@ -333,7 +345,8 @@ class GitHubRestToolsTests(unittest.TestCase):
             out = mb.pr(action="stack_link", top_branch="feat/top")
         self.assertEqual(
             out,
-            "exit_code=0\nUnstacked stale stack #7 and linked stack #8 with PRs #101 #103 (bottom to top).",
+            "exit_code=0\nUnstacked stale stack #7 and linked stack #8 with PRs #101 #103 (bottom to top).\n"
+            "Reminder: close any finished worktrees in this stack with worktree(action='done', branch='<branch>').",
         )
         self.assertEqual(req_mock.call_count, 2)
         self.assertEqual(

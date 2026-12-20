@@ -601,7 +601,8 @@ def _load_always_on_context(target_root: Path) -> str:
         lines.append(f"- Repo skills: {', '.join(skill_paths)}")
     lines.append(
         "- Link files as bare Markdown `[path](file:///abs/path)` (never in backticks); "
-        "pass `worktree=...` explicitly across turns."
+        "pass `worktree=...` explicitly across turns, and always close worktrees you created "
+        "with `worktree(action='done', branch=...)` after opening a PR."
     )
     if (target_root / ".agents/bin/review.py").is_file():
         lines.append(

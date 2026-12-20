@@ -535,7 +535,7 @@ def worktree(
     base: str = "origin/main",
     repo: str = "",
 ) -> str:
-    """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls."""
+    """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls, and always close it with action='done' after opening a PR."""
     target_root = _resolve_git_root(repo)
     wt_dir = (target_root / ".claude/worktrees").resolve()
     wt_script = target_root / ".agents/bin/worktree.sh"
@@ -571,7 +571,10 @@ def worktree(
         wt_path = (wt_dir / target).resolve()
         if out.startswith("exit_code=0\n") and wt_path.is_dir():
             repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
-            hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
+            hint = (
+                f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls, "
+                f"and close it with worktree(action='done', {repo_hint}branch='{target}') after opening a PR."
+            )
             return _maybe_prepend_context(f"{out}\nWORKTREE_PATH={wt_path}\n{hint}", root=wt_path)
         return _maybe_prepend_context(out, root=target_root)
 
@@ -613,8 +616,10 @@ def pr(
     """Manage GitHub PRs via REST/GraphQL for any local repo or remote 'owner/repo' slug.
 
     Actions: 'view' (list or detail), 'create', 'update' (title/body/base/draft), 'stack_link'.
+    After opening a PR on a local repo, close your worktree with worktree(action='done', branch=...) once done.
     """
     root, slug = _resolve_github_target(repo, worktree=worktree)
+    repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo.strip()}', "
     pre_push_hook = _hooks._resolve_git_hook(root, "pre-push") if root is not None else None
     pre_push_hook_fn = (
         (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h))
@@ -646,6 +651,7 @@ def pr(
             draft=draft,
             current_branch_fn=_current_branch,
             pre_push_hook_fn=pre_push_hook_fn,
+            repo_hint=repo_hint,
         )
     elif action == "update":
         out = _gh._pr_update(
@@ -657,9 +663,17 @@ def pr(
             base=base,
             draft=draft,
             pre_push_hook_fn=pre_push_hook_fn,
+            repo_hint=repo_hint,
         )
     elif action == "stack_link":
-        out = _gh._pr_stack_link(root, slug, top_branch=top_branch, head=head, current_branch_fn=_current_branch)
+        out = _gh._pr_stack_link(
+            root,
+            slug,
+            top_branch=top_branch,
+            head=head,
+            current_branch_fn=_current_branch,
+            repo_hint=repo_hint,
+        )
     else:
         raise ValueError(f"Invalid pr action: {action}")
 
