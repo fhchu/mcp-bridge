@@ -1,60 +1,53 @@
 # mcp-bridge
 
-Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
+Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** host tooling, git/GitHub workflows, and repo hook enforcement across your local and GitHub repos.
 
-Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, and hook gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and parity gaps (including why isolated subagent code reviews are unbridgeable).
-
-## Tools (4)
-
-| Tool | Actions | Purpose |
-| --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Host dev tools (compilers, linters, Docker, test suites); strips `GH_TOKEN`, blocks `agy`/`review.py`, runs `.agents/hooks.json` `PreToolUse` hooks, handles slow builds via 25s poll handoff |
-| `git` | `commit`, `fetch`, `push` | `GH_TOKEN` HTTPS auth, secret-free staging, single-run `pre-commit`/`pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
-| `worktree` | `list`, `new`, `done` | `.agents/bin/worktree.sh` (when present) or native `git worktree` (stateless — pass `worktree=...` explicitly) |
-| `pr` | `view`, `create`, `update`, `stack_link` | Python OpenSSL REST/GraphQL via `GH_TOKEN` (no `gh` CLI) |
-
-## Repo Targeting
-
-Set `REPO_ROOT` in `.env` or your environment to choose the default repo when `repo=""` (defaults to `~/Documents`), or target any repo explicitly:
-- **Short name**: any folder in `~/Documents/GitHub/` or `~/Documents/` (override with `MCP_REPOS_DIRS`).
-- **Local path**: any git repo path (or any directory for `shell`).
-- **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
-
-All repo hooks and rules are capability-driven: `.agents/AGENTS.md` (inlined up to 4 KB) plus rule/skill metadata (`<repo_rules>`, once per turn per repo), matching `PreToolUse` and debounced `SessionStart` entries from `.agents/hooks.json`, executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), and `.agents/bin/worktree.sh` run automatically wherever the target repo defines them. Tool calls are logged to a scrubbed JSONL audit log (`TMPDIR/mcp-bridge-logs/audit.jsonl`, override or disable via `MCP_AUDIT_LOG`). Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
+Gemini desktop's Connected Folders (`client:*`) handle file/image I/O; `mcp-bridge` handles everything else. For Antigravity (`agy`) parity, gaps, and Gemini desktop runtime quirks, see [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md).
 
 ## Setup
-
-Run the setup script once from your clone:
 
 ```bash
 ./setup.sh
 ```
 
-This creates `.venv`, installs `mcp`, configures `.githooks`, scaffolds `.env` (if missing), and copies the launch command to your clipboard. Add your GitHub PAT to `.env` (gitignored):
+This creates `.venv`, installs `mcp`, configures `.githooks`, scaffolds `.env`, and copies the MCP launch command to your clipboard. Add your GitHub PAT (`GH_TOKEN`) to `.env`, then register the server in **Gemini desktop**:
 
-```dotenv
-GH_TOKEN=github_pat_...
-# Optional: default repo when repo="" (defaults to ~/Documents)
-# REPO_ROOT=~/Documents/my-repo
-```
+- **Command:** paste the copied command (`<path>/.venv/bin/python <path>/mcp_bridge.py`)
+- **Permissions:** check **Always allow** for `shell`, `git`, `worktree`, and `pr`
 
-Then add the MCP server in **Gemini desktop**:
-- **Command**: paste the copied command (`<path-to-mcp-bridge>/.venv/bin/python <path-to-mcp-bridge>/mcp_bridge.py`)
-- **Permissions**: check **Always allow** for all 4 tools (`shell`, `git`, `worktree`, `pr`)
+Code edits take effect automatically on the next turn (fresh stdio process per turn); reconnect only when tool names or parameter schemas change.
 
-*(Gemini desktop stores MCP registrations and tool approvals inside its sandboxed app container rather than a public JSON file, so the final UI step is manual.)*
+## Tools
 
-**Reloading**: Gemini desktop spawns a fresh `mcp-bridge` process on each new turn, so code edits auto-apply immediately. Reconnect `mcp-bridge` only when tool names or parameter schemas change.
+| Tool | Actions | Purpose |
+| --- | --- | --- |
+| `shell` | `run`, `poll`, `kill` | Run host commands with 25s async handoff; strips secrets, blocks `agy`/`review.py`, enforces `.agents/hooks.json` `PreToolUse` and git hook guards |
+| `git` | `commit`, `fetch`, `push` | Secret-free staging, `GH_TOKEN` HTTPS auth, single-run `pre-commit` / `pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
+| `worktree` | `list`, `new`, `done` | Stateless worktree management via `.agents/bin/worktree.sh` (when present) or native `git worktree` — pass `worktree=...` explicitly |
+| `pr` | `view`, `create`, `update`, `stack_link` | GitHub REST/GraphQL via Python OpenSSL (`GH_TOKEN`, no `gh` CLI); accepts local repos or remote `owner/repo` slugs |
 
-### Optional: macOS GUI Runner
+All `.agents/` integrations are capability-driven per target repo: `.agents/AGENTS.md` (inlined up to 4 KB) plus rule/skill metadata inject once per turn per repo, and `.agents/hooks.json` `SessionStart` hooks run debounced per root.
 
-Gemini desktop runs `mcp-bridge` inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC, so native GUI tools hang if launched directly inside `shell`. To run allowlisted scripts transparently through `shell`, set `GUI_RUNNER_SCRIPTS` in `.env` (colon-separated repo-relative paths) and install the per-user `Aqua` LaunchAgent once from Terminal:
+## Configuration (`.env` or environment)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GH_TOKEN` | *(required for GitHub)* | GitHub PAT for `git fetch`/`push` and `pr` (stripped from `shell` and scrubbed from output/logs) |
+| `REPO_ROOT` | `~/Documents` | Default repo when `repo=""` |
+| `MCP_REPOS_DIRS` | `~/Documents/GitHub:~/Documents` | Search path for short repo names (e.g. `repo="my-app"`) |
+| `MCP_AUDIT_LOG` | `$TMPDIR/mcp-bridge-logs/audit.jsonl` | Scrubbed JSONL tool-call log (`off` to disable) |
+| `GUI_RUNNER_SCRIPTS` | *(unset)* | Colon-separated repo-relative scripts allowed to run via the macOS GUI runner |
+| `GUI_RUNNER_PORT` | `18765` | Loopback port for the macOS GUI runner |
+| `GUI_RUNNER_TOKEN` | *(generated by setup)* | Shared bearer token for the macOS GUI runner |
+
+## Optional: macOS GUI Runner
+
+Gemini desktop sandboxes `mcp-bridge` without WindowServer/HIServices XPC, so native GUI scripts hang inside `shell`. To run allowlisted scripts transparently through `shell`, set `GUI_RUNNER_SCRIPTS` in `.env` and install the per-user LaunchAgent from Terminal:
 
 ```bash
-./setup-gui-runner.sh
+./setup-gui-runner.sh           # install
+./setup-gui-runner.sh --uninstall
 ```
-
-This generates a `GUI_RUNNER_TOKEN` in `.env` and installs `~/Library/LaunchAgents/com.mcp-bridge.gui-runner.plist` listening only on `127.0.0.1` (`GUI_RUNNER_PORT`, default `18765`), restricted to `GUI_RUNNER_SCRIPTS` inside your configured repo roots. Remove it anytime with `./setup-gui-runner.sh --uninstall`.
 
 ## Dev & Tests
 
@@ -62,4 +55,4 @@ This generates a `GUI_RUNNER_TOKEN` in `.env` and installs `~/Library/LaunchAgen
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-`.githooks/pre-commit` runs `py_compile` and the full unit test suite automatically on `git(action="commit", repo="mcp-bridge", ...)` and terminal commits.
+`.githooks/pre-commit` runs `py_compile` and the unit test suite automatically on commit.
