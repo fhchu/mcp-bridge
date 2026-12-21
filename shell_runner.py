@@ -4,16 +4,35 @@ import atexit
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from session import _git_auth_env, _mcp_env, _scrub, _strip_ansi, _truncate_text
 
-SHELL_MAX_OUTPUT_CHARS = 30_000
+SHELL_MAX_OUTPUT_CHARS_OK = 8_000
+SHELL_MAX_OUTPUT_CHARS_ERR = 16_000
+SHELL_MAX_OUTPUT_CHARS = SHELL_MAX_OUTPUT_CHARS_ERR
+SHELL_POLL_MAX_CHARS = 4_000
+SHELL_MAX_BUFFER_CHARS = 256_000
 SHELL_MAX_WAIT_SECONDS = 60
 SHELL_JOB_TTL_SECONDS = 600
 SHELL_MAX_JOBS = 32
+SHELL_SPILL_DIR = Path(tempfile.gettempdir()) / "mcp-bridge-logs"
+
+
+def _write_spill_log(job_id: str, text: str) -> Path | None:
+    """Persist full scrubbed output to a private temp file when truncated."""
+    try:
+        SHELL_SPILL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = SHELL_SPILL_DIR / f"shell-{job_id}.log"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(text)
+        return path
+    except OSError:
+        return None
 
 
 def _run_subprocess(
@@ -22,7 +41,7 @@ def _run_subprocess(
     mcp_dir: Path,
     *,
     timeout: int = 180,
-    max_chars: int = 20_000,
+    max_chars: int = 12_000,
     extra_env: dict[str, str] | None = None,
     use_git_auth: bool = False,
 ) -> str:
@@ -74,6 +93,7 @@ class _ShellJob:
         self.killed = False
         self._chunks: list[str] = []
         self._buf_len = 0
+        self._read_offset = 0
         self._lock = threading.Lock()
         self.done_event = threading.Event()
         self._reader = threading.Thread(target=self._drain, daemon=True)
@@ -86,11 +106,12 @@ class _ShellJob:
                 with self._lock:
                     self._chunks.append(line)
                     self._buf_len += len(line)
-                    if self._buf_len > SHELL_MAX_OUTPUT_CHARS * 4:
+                    if self._buf_len > SHELL_MAX_BUFFER_CHARS:
                         joined = "".join(self._chunks)
-                        kept = _truncate_text(joined, SHELL_MAX_OUTPUT_CHARS * 2)
+                        kept = _truncate_text(joined, SHELL_MAX_BUFFER_CHARS // 2)
                         self._chunks = [kept]
                         self._buf_len = len(kept)
+                        self._read_offset = min(self._read_offset, len(kept))
         except (OSError, ValueError):
             pass
         finally:
@@ -105,11 +126,25 @@ class _ShellJob:
                 self.finished_at = time.time()
             self.done_event.set()
 
-    def output(self) -> str:
+    def raw_output(self) -> str:
         with self._lock:
             raw = "".join(self._chunks)
-        cleaned = _scrub(_strip_ansi(raw).strip(), self.secrets)
-        return _truncate_text(cleaned, SHELL_MAX_OUTPUT_CHARS)
+        return _scrub(_strip_ansi(raw).strip(), self.secrets)
+
+    def output(self, max_chars: int | None = None) -> str:
+        cleaned = self.raw_output()
+        limit = SHELL_MAX_OUTPUT_CHARS if max_chars is None else max_chars
+        return _truncate_text(cleaned, limit)
+
+    def read_delta(self) -> tuple[str, int, bool]:
+        """Return (new_output_since_last_poll, full_cleaned_len, had_prior_poll)."""
+        cleaned = self.raw_output()
+        with self._lock:
+            prior = self._read_offset
+            self._read_offset = len(cleaned)
+        if prior > 0:
+            return cleaned[prior:].lstrip("\n"), len(cleaned), True
+        return cleaned, len(cleaned), False
 
     def kill(self) -> None:
         with self._lock:
@@ -179,19 +214,40 @@ def _resolve_shell_cwd(root: Path, cwd: str) -> Path:
 
 def _format_shell_result(job: _ShellJob) -> tuple[str, bool]:
     done = job.done_event.is_set()
-    out = job.output()
     if done:
         status_prefix = "status=killed\n" if job.killed else ""
         code = job.exit_code if job.exit_code is not None else -1
-        return f"{status_prefix}exit_code={code}\n{out}".rstrip(), True
+        cap = SHELL_MAX_OUTPUT_CHARS_OK if code == 0 else SHELL_MAX_OUTPUT_CHARS_ERR
+        if hasattr(job, "read_delta"):
+            text, full_len, had_prior_poll = job.read_delta()
+            full_text = job.raw_output() if (had_prior_poll and len(text) > cap) else (text if not had_prior_poll else "")
+        else:
+            text = job.output()
+            full_len = len(text)
+            full_text = text
+        if len(text) > cap:
+            spill_source = full_text or text
+            spill_path = _write_spill_log(job.job_id, spill_source)
+            text = _truncate_text(text, cap)
+            if spill_path is not None:
+                text += f"\n[full output ({full_len} chars) saved to {spill_path}]"
+        return f"{status_prefix}exit_code={code}\n{text}".rstrip(), True
     elapsed = int(time.time() - job.started_at)
     parts = [
         "status=running",
         f"job_id={job.job_id}",
         f"elapsed={elapsed}s",
     ]
-    if out:
-        parts.append(out[-4_000:])
+    if hasattr(job, "read_delta"):
+        delta, _, had_prior_poll = job.read_delta()
+        if delta:
+            parts.append(_truncate_text(delta, SHELL_POLL_MAX_CHARS))
+        elif had_prior_poll:
+            parts.append("(no new output since last poll)")
+    else:
+        out = job.output()
+        if out:
+            parts.append(out[-SHELL_POLL_MAX_CHARS:])
     parts.append(
         f"Still running. Call shell(action='poll', job_id='{job.job_id}') to wait for more output "
         f"or shell(action='kill', job_id='{job.job_id}') to stop it."

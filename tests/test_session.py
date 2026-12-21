@@ -41,6 +41,18 @@ class RefAndScrubTests(unittest.TestCase):
             scrubbed = session._scrub("fatal: auth failed for ghp_inherited_secret", secrets)
             self.assertEqual(scrubbed, "fatal: auth failed for [REDACTED]")
 
+    def test_strip_ansi_collapses_cr_progress_and_osc(self) -> None:
+        raw = "\x1b]0;Window Title\x07Downloading 10%\rDownloading 50%\rDownloading 100%\n\x1b[32mDone\x1b[0m"
+        self.assertEqual(session._strip_ansi(raw), "Downloading 100%\nDone")
+
+    def test_truncate_text_is_tail_biased(self) -> None:
+        text = ("H" * 2000) + ("T" * 2000)
+        out = session._truncate_text(text, 1000)
+        self.assertLessEqual(len(out), 1000)
+        self.assertIn("...[truncated]...", out)
+        head_part, tail_part = out.split("\n...[truncated]...\n")
+        self.assertGreater(len(tail_part), len(head_part) * 3)
+
 
 class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:

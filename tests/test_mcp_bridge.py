@@ -95,6 +95,46 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertIn("Refused: git add failed", out)
         self.assertEqual(run_mock.call_count, 1)
 
+    def test_git_commit_with_push_true_commits_and_pushes_in_one_call(self) -> None:
+        with (
+            mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
+            mock.patch.object(mb, "_current_branch", return_value="feat/combo"),
+            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
+            mock.patch.object(mb, "_run", side_effect=["exit_code=0\ncommitted", "exit_code=0\npushed"]) as run_mock,
+        ):
+            out = mb.git(action="commit", message="feat: combo", push=True)
+        self.assertIn("committed", out)
+        self.assertIn("== Push ==", out)
+        self.assertIn("pushed", out)
+        hook_mock.assert_called_once()
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_worktree_new_with_fetch_true_fetches_before_adding(self) -> None:
+        wt = self.root / ".claude/worktrees/feat-fetch"
+
+        def fake_run(cmd, cwd=None, timeout=180, use_git_auth=False, **kwargs):
+            if cmd[:2] == ["git", "worktree"]:
+                wt.mkdir(parents=True, exist_ok=True)
+                return "exit_code=0\nAdded"
+            return "exit_code=0\nFetched"
+
+        with mock.patch.object(mb, "_run", side_effect=fake_run) as run_mock:
+            out = mb.worktree(action="new", branch="feat-fetch", fetch=True)
+        self.assertIn(f"WORKTREE_PATH={wt}", out)
+        self.assertEqual(run_mock.call_args_list[0].args[0], ["git", "fetch", "--", "origin"])
+        self.assertEqual(run_mock.call_args_list[1].args[0][:3], ["git", "worktree", "add"])
+
+    def test_repo_rules_injected_on_worktree_only_not_shell(self) -> None:
+        (self.root / ".agents").mkdir(parents=True, exist_ok=True)
+        (self.root / ".agents/AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+        with mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()):
+            shell_out = mb.shell("echo hi")
+            self.assertNotIn("<repo_rules", shell_out)
+            with mock.patch.object(mb, "_run", return_value="exit_code=0\n"):
+                # Undo the setUp mock of _maybe_prepend_context for this assertion
+                wt_out = hooks._load_always_on_context(self.root)
+                self.assertIn("<repo_rules", wt_out)
+
 
 class ParityFixesTests(unittest.TestCase):
     def test_multiline_shell_and_env_flags_enforce_guardrails(self) -> None:
@@ -177,7 +217,7 @@ class ParityFixesTests(unittest.TestCase):
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://example.com/pull/42", out)
             self.assertIn("worktree(action='done', branch='feat/x')", out)
-            hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR, hook=pre_push)
+            hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR, hook=pre_push, use_cache=True)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
@@ -233,7 +273,7 @@ class ParityFixesTests(unittest.TestCase):
             ):
                 out_base = mb.pr(action="update", number=7, base="feat/parent")
             self.assertEqual(out_base, "Review new base")
-            hook_mock.assert_called_once_with("feat/ui", root, mb.MCP_DIR, hook=pre_push)
+            hook_mock.assert_called_once_with("feat/ui", root, mb.MCP_DIR, hook=pre_push, use_cache=True)
             patch_mock.assert_not_called()
 
     def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:

@@ -109,6 +109,31 @@ class ShellToolTests(unittest.TestCase):
         out_agy = mb.shell("FOO=1 agy chat --prompt hi")
         self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
 
+    def test_shell_spills_large_output_and_keeps_tail(self) -> None:
+        cmd = "python3 -c \"print('HEAD_LINE'); print('x\\n' * 6000); print('TAIL_ASSERTION_OK')\""
+        out = mb.shell(cmd)
+        self.assertIn("exit_code=0", out)
+        self.assertIn("TAIL_ASSERTION_OK", out)
+        self.assertIn("...[truncated]...", out)
+        self.assertIn("saved to ", out)
+        self.assertLess(len(out), shell_runner.SHELL_MAX_OUTPUT_CHARS_OK + 400)
+
+    def test_shell_poll_returns_delta_only(self) -> None:
+        cmd = "echo FIRST_CHUNK; sleep 0.35; echo SECOND_CHUNK"
+        started = mb.shell(cmd, background=True)
+        m = re.search(r"job_id=([0-9a-f]+)", started)
+        self.assertIsNotNone(m)
+        jid = m.group(1)
+        # Wait briefly so FIRST_CHUNK is flushed while job is still running
+        import time
+        time.sleep(0.15)
+        mid = mb.shell(action="poll", job_id=jid, wait_seconds=0)
+        done = mb.shell(action="poll", job_id=jid, wait_seconds=5)
+        self.assertIn("exit_code=0", done)
+        self.assertIn("SECOND_CHUNK", done)
+        if "FIRST_CHUNK" in mid:
+            self.assertNotIn("FIRST_CHUNK", done)
+
 
 class GitNetworkToolsTests(unittest.TestCase):
     def test_git_push_capability_driven_hooks_force_with_lease_and_git_auth(self) -> None:

@@ -3,6 +3,11 @@ set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  COMMON_DIR="$(git rev-parse --git-common-dir)"
+  COMMON_ROOT="$(cd "$COMMON_DIR/.." && pwd)"
+  [ -x "$COMMON_ROOT/.venv/bin/python" ] && PY="$COMMON_ROOT/.venv/bin/python"
+fi
 [ -x "$PY" ] || PY="python3"
 
 TMP_PYCACHE="$(mktemp -d "${TMPDIR:-/tmp}/mcp_pyc_XXXXXX")"

@@ -17,13 +17,67 @@ from session import _mcp_env, _scrub, _truncate_text, _validate_ref
 
 GITHUB_API_VERSION = "2022-11-28"
 GITHUB_STACKS_API_VERSION = "2026-03-10"
-MAX_PR_SECTION_CHARS = 25_000
+MAX_PR_SECTION_CHARS = 15_000
+
+_PASSING_CHECK_CONCLUSIONS = {"success", "neutral", "skipped"}
+_NOISY_DIFF_NAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "uv.lock",
+    "cargo.lock",
+    "poetry.lock",
+    "gemfile.lock",
+    "go.sum",
+    "composer.lock",
+    "podfile.lock",
+    "flake.lock",
+}
+_NOISY_DIFF_SUFFIXES = (".min.js", ".min.css", ".svg", ".map")
 
 _LAST_PR_CLOSES_QUERY = """query($owner: String!, $name: String!, $branch: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(headRefName: $branch, first: 100) {
       nodes { timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
         nodes { ... on ClosedEvent { createdAt } } } }
+    }
+  }
+}"""
+
+_PR_COMMENTS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(last: 50) {
+        nodes {
+          author { login }
+          state
+          body
+          submittedAt
+        }
+      }
+      reviewThreads(first: 100) {
+        nodes {
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 20) {
+            nodes {
+              author { login }
+              body
+              createdAt
+            }
+          }
+        }
+      }
+      comments(last: 50) {
+        nodes {
+          author { login }
+          body
+          createdAt
+        }
+      }
     }
   }
 }"""
@@ -58,6 +112,37 @@ def _github_token(env: dict[str, str]) -> str:
     return (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
 
 
+def _is_noisy_diff_path(path: str) -> bool:
+    lower = path.strip().lower()
+    name = lower.rsplit("/", 1)[-1]
+    return name in _NOISY_DIFF_NAMES or lower.endswith(_NOISY_DIFF_SUFFIXES)
+
+
+def _filter_noisy_diff(diff: str) -> str:
+    """Replace lockfile and generated-asset hunks with compact 1-line summaries."""
+    if not diff or "diff --git " not in diff:
+        return diff
+    chunks = re.split(r"(?m)(?=^diff --git )", diff)
+    out: list[str] = []
+    for chunk in chunks:
+        if not chunk:
+            continue
+        header_line = chunk.split("\n", 1)[0]
+        m = re.match(r"^diff --git a/(.+?) b/(.+)$", header_line)
+        if m and (_is_noisy_diff_path(m.group(2)) or _is_noisy_diff_path(m.group(1))):
+            adds = 0
+            dels = 0
+            for ln in chunk.splitlines()[1:]:
+                if ln.startswith("+") and not ln.startswith("+++"):
+                    adds += 1
+                elif ln.startswith("-") and not ln.startswith("---"):
+                    dels += 1
+            out.append(f"{header_line} [omitted noisy diff: +{adds}/-{dels} lines]\n")
+        else:
+            out.append(chunk)
+    return "".join(out)
+
+
 def _format_pr_list(prs: list[dict], state: str) -> str:
     if not prs:
         return f"exit_code=0\nNo {state} pull requests found."
@@ -70,12 +155,10 @@ def _format_pr_list(prs: list[dict], state: str) -> str:
         head_ref = (pr.get("head") or {}).get("ref", "?")
         base_ref = (pr.get("base") or {}).get("ref", "?")
         author = (pr.get("user") or {}).get("login", "?")
-        updated = pr.get("updated_at", "")
-        url = pr.get("html_url", "")
+        updated = (pr.get("updated_at") or "")[:10]
         lines.append(
             f"#{num} ({pr_state}{draft_tag}) {title}\n"
-            f"  {head_ref} -> {base_ref} | by @{author} | updated {updated}\n"
-            f"  {url}"
+            f"  {head_ref} -> {base_ref} | by @{author} | {updated}"
         )
     return "\n".join(lines)
 
@@ -87,6 +170,7 @@ def _format_pr_detail(
     reviews: list[dict] | None = None,
     review_comments: list[dict] | None = None,
     issue_comments: list[dict] | None = None,
+    omitted_resolved_threads: int = 0,
     check_runs: list[dict] | None = None,
     diff: str | None = None,
 ) -> str:
@@ -149,15 +233,25 @@ def _format_pr_detail(
             c_time = ic.get("created_at", "")
             c_body = (ic.get("body") or "").strip()
             comment_blocks.append(f"[Comment] @{c_user} ({c_time})\n{c_body}")
+        if omitted_resolved_threads > 0:
+            comment_blocks.append(f"({omitted_resolved_threads} resolved inline thread(s) omitted)")
         rendered_comments = "\n\n".join(comment_blocks) if comment_blocks else "(none)"
         parts.append("== Reviews & Comments ==\n" + _truncate_text(rendered_comments, MAX_PR_SECTION_CHARS))
 
     if check_runs is not None:
-        if check_runs:
+        valid_runs = [cr for cr in check_runs if isinstance(cr, dict)]
+        if valid_runs:
+            passing: list[dict] = []
+            non_passing: list[dict] = []
+            for cr in valid_runs:
+                c_status = (cr.get("status") or "").lower()
+                c_concl = (cr.get("conclusion") or "").lower()
+                if c_status == "completed" and c_concl in _PASSING_CHECK_CONCLUSIONS:
+                    passing.append(cr)
+                else:
+                    non_passing.append(cr)
             chk_lines: list[str] = []
-            for cr in check_runs:
-                if not isinstance(cr, dict):
-                    continue
+            for cr in non_passing:
                 c_name = cr.get("name", "?")
                 c_status = cr.get("status", "?")
                 c_concl = cr.get("conclusion") or ""
@@ -165,12 +259,24 @@ def _format_pr_detail(
                 c_title = ((cr.get("output") or {}).get("title") or "").strip()
                 suffix = f" — {c_title}" if c_title else ""
                 chk_lines.append(f"- {c_name}: {c_state}{suffix}")
+            if len(passing) >= 2:
+                chk_lines.append(f"- {len(passing)} checks passed")
+            else:
+                for cr in passing:
+                    c_name = cr.get("name", "?")
+                    c_status = cr.get("status", "?")
+                    c_concl = cr.get("conclusion") or ""
+                    c_state = f"{c_status}/{c_concl}" if c_concl else c_status
+                    c_title = ((cr.get("output") or {}).get("title") or "").strip()
+                    suffix = f" — {c_title}" if c_title else ""
+                    chk_lines.append(f"- {c_name}: {c_state}{suffix}")
             parts.append("== CI Checks ==\n" + ("\n".join(chk_lines) if chk_lines else "(none)"))
         else:
             parts.append("== CI Checks ==\n(none)")
 
     if diff is not None:
-        parts.append(f"== Diff ==\n{_truncate_text(diff.strip(), MAX_PR_SECTION_CHARS)}")
+        filtered_diff = _filter_noisy_diff(diff.strip())
+        parts.append(f"== Diff ==\n{_truncate_text(filtered_diff, MAX_PR_SECTION_CHARS)}")
 
     return "\n\n".join(parts)
 
@@ -299,6 +405,79 @@ def _github_graphql_request(
         err_txt = _scrub(json.dumps(parsed["errors"]), secrets)
         return False, f"exit_code=1\nGitHub GraphQL error: {err_txt}"
     return True, parsed
+
+
+def _fetch_pr_comments_graphql(
+    root: Path | None,
+    slug: str | None,
+    number: int,
+) -> tuple[bool, list[dict], list[dict], list[dict], int]:
+    """Fetch PR reviews, unresolved inline review threads, and issue comments in 1 GraphQL call."""
+    resolved_slug = slug.strip() if slug else (_github_repo_slug(root) if root is not None else None)
+    if not resolved_slug or "/" not in resolved_slug:
+        return False, [], [], [], 0
+    owner, name = resolved_slug.split("/", 1)
+    ok, data = _github_graphql_request(
+        root,
+        _PR_COMMENTS_GRAPHQL_QUERY,
+        variables={"owner": owner, "name": name, "number": number},
+        timeout=20,
+    )
+    if not ok or not isinstance(data, dict):
+        return False, [], [], [], 0
+    pr_node = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(pr_node, dict):
+        return False, [], [], [], 0
+
+    reviews: list[dict] = []
+    for rev in ((pr_node.get("reviews") or {}).get("nodes") or []):
+        if not isinstance(rev, dict):
+            continue
+        reviews.append(
+            {
+                "user": {"login": ((rev.get("author") or {}).get("login") or "?")},
+                "state": rev.get("state") or "?",
+                "body": rev.get("body") or "",
+                "submitted_at": rev.get("submittedAt") or "",
+            }
+        )
+
+    review_comments: list[dict] = []
+    omitted_resolved = 0
+    for thread in ((pr_node.get("reviewThreads") or {}).get("nodes") or []):
+        if not isinstance(thread, dict):
+            continue
+        if thread.get("isResolved"):
+            omitted_resolved += 1
+            continue
+        path = thread.get("path") or "?"
+        line = thread.get("line") or thread.get("originalLine") or "?"
+        for c in ((thread.get("comments") or {}).get("nodes") or []):
+            if not isinstance(c, dict):
+                continue
+            review_comments.append(
+                {
+                    "user": {"login": ((c.get("author") or {}).get("login") or "?")},
+                    "path": path,
+                    "line": line,
+                    "body": c.get("body") or "",
+                    "created_at": c.get("createdAt") or "",
+                }
+            )
+
+    issue_comments: list[dict] = []
+    for ic in ((pr_node.get("comments") or {}).get("nodes") or []):
+        if not isinstance(ic, dict):
+            continue
+        issue_comments.append(
+            {
+                "user": {"login": ((ic.get("author") or {}).get("login") or "?")},
+                "body": ic.get("body") or "",
+                "created_at": ic.get("createdAt") or "",
+            }
+        )
+
+    return True, reviews, review_comments, issue_comments, omitted_resolved
 
 
 def _create_github_pr_api(
@@ -484,6 +663,7 @@ def _pr_view(
     include_files: bool,
     include_comments: bool,
     include_diff: bool,
+    current_branch_fn: Callable[[Path], str] | None = None,
 ) -> str:
     if number < 0:
         raise ValueError("number must be >= 0")
@@ -491,24 +671,40 @@ def _pr_view(
         raise ValueError("limit must be between 1 and 100")
     slug_kw: dict[str, object] = {"slug": slug} if slug is not None else {}
 
+    wants_detail = include_files or include_comments or include_diff
+    resolved_head = head.strip()
+    auto_detail_on_single = False
+    if number == 0 and (resolved_head.lower() == "current" or (not resolved_head and wants_detail)):
+        if root is None or current_branch_fn is None:
+            raise ValueError("head='current' requires a local git repo")
+        resolved_head = current_branch_fn(root)
+        auto_detail_on_single = True
+    elif number == 0 and resolved_head and wants_detail:
+        auto_detail_on_single = True
+
     if number == 0:
         params: dict[str, str | int] = {"state": state, "per_page": limit}
         if base.strip():
             params["base"] = _validate_ref(base, "base branch")
-        if head.strip():
-            cleaned_head = head.strip()
-            if ":" in cleaned_head:
-                owner_part, branch_part = cleaned_head.split(":", 1)
+        if resolved_head:
+            if ":" in resolved_head:
+                owner_part, branch_part = resolved_head.split(":", 1)
                 if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner_part):
                     raise ValueError(f"Invalid head owner: {owner_part}")
                 params["head"] = f"{owner_part}:{_validate_ref(branch_part, 'head branch')}"
             else:
-                branch_part = _validate_ref(cleaned_head, "head branch")
+                branch_part = _validate_ref(resolved_head, "head branch")
                 resolved_slug = slug or (_github_repo_slug(root) if root is not None else None)
                 owner_part = resolved_slug.split("/", 1)[0] if resolved_slug and "/" in resolved_slug else ""
                 params["head"] = f"{owner_part}:{branch_part}" if owner_part else branch_part
         ok, data = _github_api_get(root, "pulls", params=params, **slug_kw)
-        return str(data) if not ok else _format_pr_list(data if isinstance(data, list) else [], state)
+        if not ok:
+            return str(data)
+        prs = data if isinstance(data, list) else []
+        if auto_detail_on_single and len(prs) == 1 and isinstance(prs[0], dict) and isinstance(prs[0].get("number"), int):
+            number = prs[0]["number"]
+        else:
+            return _format_pr_list(prs, state)
 
     ok, pr_data = _github_api_get(root, f"pulls/{number}", **slug_kw)
     if not ok:
@@ -516,35 +712,33 @@ def _pr_view(
     pr_dict = pr_data if isinstance(pr_data, dict) else {}
 
     full_head_sha = ((pr_dict.get("head") or {}).get("sha") or "").strip()
-    fetch_specs: list[tuple[str, tuple, dict]] = []
+    fetch_tasks: dict[str, Callable[[], object]] = {}
     if include_files:
-        fetch_specs.append(("files", (root, f"pulls/{number}/files"), {"params": {"per_page": 100}, **slug_kw}))
+        fetch_tasks["files"] = lambda: _github_api_get(root, f"pulls/{number}/files", params={"per_page": 100}, **slug_kw)
     if include_comments:
-        fetch_specs.append(("reviews", (root, f"pulls/{number}/reviews"), {"params": {"per_page": 100}, **slug_kw}))
-        fetch_specs.append(("review_comments", (root, f"pulls/{number}/comments"), {"params": {"per_page": 100}, **slug_kw}))
-        fetch_specs.append(("issue_comments", (root, f"issues/{number}/comments"), {"params": {"per_page": 100}, **slug_kw}))
+        fetch_tasks["comments_gql"] = lambda: _fetch_pr_comments_graphql(root, slug, number)
     if full_head_sha:
-        fetch_specs.append(
-            ("check_runs", (root, f"commits/{full_head_sha}/check-runs"), {"params": {"per_page": 100}, **slug_kw})
+        fetch_tasks["check_runs"] = lambda: _github_api_get(
+            root, f"commits/{full_head_sha}/check-runs", params={"per_page": 100}, **slug_kw
         )
     if include_diff:
-        fetch_specs.append(
-            ("diff", (root, f"pulls/{number}"), {"accept": "application/vnd.github.v3.diff", "timeout": 30, **slug_kw})
+        fetch_tasks["diff"] = lambda: _github_api_get(
+            root, f"pulls/{number}", accept="application/vnd.github.v3.diff", timeout=30, **slug_kw
         )
 
-    fetched: dict[str, tuple[bool, object]] = {}
-    if len(fetch_specs) == 1:
-        key, args, kwargs = fetch_specs[0]
-        fetched[key] = _github_api_get(*args, **kwargs)
-    elif fetch_specs:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_specs)) as pool:
-            futs = {key: pool.submit(_github_api_get, *args, **kwargs) for key, args, kwargs in fetch_specs}
+    fetched: dict[str, object] = {}
+    if len(fetch_tasks) == 1:
+        key, fn = next(iter(fetch_tasks.items()))
+        fetched[key] = fn()
+    elif fetch_tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(fetch_tasks)) as pool:
+            futs = {key: pool.submit(fn) for key, fn in fetch_tasks.items()}
             for key, fut in futs.items():
                 fetched[key] = fut.result()
 
     files: list[dict] | None = None
     if include_files:
-        ok_f, f_data = fetched["files"]
+        ok_f, f_data = fetched["files"]  # type: ignore[misc]
         if not ok_f:
             return str(f_data)
         files = f_data if isinstance(f_data, list) else []
@@ -552,24 +746,50 @@ def _pr_view(
     reviews: list[dict] | None = None
     review_comments: list[dict] | None = None
     issue_comments: list[dict] | None = None
+    omitted_resolved_threads = 0
     if include_comments:
-        for req_key in ("reviews", "review_comments", "issue_comments"):
-            ok_c, c_data = fetched[req_key]
-            if not ok_c:
-                return str(c_data)
-        reviews = fetched["reviews"][1] if isinstance(fetched["reviews"][1], list) else []
-        review_comments = fetched["review_comments"][1] if isinstance(fetched["review_comments"][1], list) else []
-        issue_comments = fetched["issue_comments"][1] if isinstance(fetched["issue_comments"][1], list) else []
+        gql_ok, gql_reviews, gql_rc, gql_ic, gql_omitted = fetched["comments_gql"]  # type: ignore[misc]
+        if gql_ok:
+            reviews = gql_reviews
+            review_comments = gql_rc
+            issue_comments = gql_ic
+            omitted_resolved_threads = gql_omitted
+        else:
+            # Fallback to REST endpoints if GraphQL is unavailable
+            rest_specs = [
+                ("reviews", f"pulls/{number}/reviews"),
+                ("review_comments", f"pulls/{number}/comments"),
+                ("issue_comments", f"issues/{number}/comments"),
+            ]
+            rest_fetched: dict[str, tuple[bool, object]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                futs = {
+                    k: pool.submit(_github_api_get, root, ep, params={"per_page": 100}, **slug_kw)
+                    for k, ep in rest_specs
+                }
+                for k, fut in futs.items():
+                    rest_fetched[k] = fut.result()
+            for req_key in ("reviews", "review_comments", "issue_comments"):
+                ok_c, c_data = rest_fetched[req_key]
+                if not ok_c:
+                    return str(c_data)
+            reviews = rest_fetched["reviews"][1] if isinstance(rest_fetched["reviews"][1], list) else []
+            review_comments = (
+                rest_fetched["review_comments"][1] if isinstance(rest_fetched["review_comments"][1], list) else []
+            )
+            issue_comments = (
+                rest_fetched["issue_comments"][1] if isinstance(rest_fetched["issue_comments"][1], list) else []
+            )
 
     check_runs: list[dict] | None = None
     if full_head_sha:
-        ok_chk, chk_data = fetched["check_runs"]
+        ok_chk, chk_data = fetched["check_runs"]  # type: ignore[misc]
         if ok_chk and isinstance(chk_data, dict) and isinstance(chk_data.get("check_runs"), list):
             check_runs = chk_data["check_runs"]
 
     diff: str | None = None
     if include_diff:
-        ok_d, d_data = fetched["diff"]
+        ok_d, d_data = fetched["diff"]  # type: ignore[misc]
         if not ok_d:
             return str(d_data)
         diff = str(d_data)
@@ -580,6 +800,7 @@ def _pr_view(
         reviews=reviews,
         review_comments=review_comments,
         issue_comments=issue_comments,
+        omitted_resolved_threads=omitted_resolved_threads,
         check_runs=check_runs,
         diff=diff,
     )
@@ -594,6 +815,7 @@ def _pr_create(
     base: str,
     head: str,
     draft: bool | None,
+    stack_link: bool = False,
     current_branch_fn: Callable[[Path], str],
     pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
     repo_hint: str = "",
@@ -627,6 +849,14 @@ def _pr_create(
         if slug is not None
         else _create_github_pr_api(root, branch, base_ref, title, body_text, is_draft)
     )
+    if out.startswith("exit_code=0\n") and stack_link and base_ref not in {"main", "master"}:
+        link_out = (
+            _link_pr_stack_api(root, branch, slug=slug)
+            if slug is not None
+            else _link_pr_stack_api(root, branch)
+        )
+        link_body = link_out[len("exit_code=0\n") :] if link_out.startswith("exit_code=0\n") else link_out
+        out = f"{out}\n{link_body}"
     if root is not None and out.startswith("exit_code=0\n"):
         out += f"\nReminder: close the worktree when done with worktree(action='done', {repo_hint}branch='{branch}')."
     return f"{hook_note}\n{out}".strip() if hook_note else out

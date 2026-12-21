@@ -8,14 +8,29 @@ from pathlib import Path
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GUI_RUNNER_TOKEN")
 CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT")
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 
 
 def _strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    if "\r" not in cleaned:
+        return cleaned
+    cleaned = cleaned.replace("\r\n", "\n")
+    lines: list[str] = []
+    for line in cleaned.split("\n"):
+        if "\r" in line:
+            parts = [p for p in line.split("\r") if p]
+            lines.append(parts[-1] if parts else "")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
-def _truncate_text(text: str, max_chars: int) -> str:
+def _truncate_text(text: str, max_chars: int, *, tail_ratio: float = 0.8) -> str:
     if max_chars <= 0:
         return ""
     if len(text) <= max_chars:
@@ -24,10 +39,13 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= len(marker):
         return text[:max_chars]
     budget = max_chars - len(marker)
-    head = budget // 2 - 1_000 if budget > 2_000 else budget // 2
+    clamped_ratio = max(0.0, min(1.0, tail_ratio))
+    head = int(budget * (1.0 - clamped_ratio))
     tail = budget - head
     if tail <= 0:
         return text[:head] + marker
+    if head <= 0:
+        return marker + text[-tail:]
     return text[:head] + marker + text[-tail:]
 
 

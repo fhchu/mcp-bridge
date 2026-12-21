@@ -374,7 +374,7 @@ def shell(
 
     allowed, pre_notes, block_reason = _check_shell_guards(cleaned, run_cwd, root)
     if not allowed:
-        return _maybe_prepend_context(block_reason, root=root)
+        return block_reason
 
     _runner._prune_shell_jobs()
     env, secrets = _session._shell_env(MCP_DIR)
@@ -406,8 +406,7 @@ def shell(
                 start_new_session=True,
             )
         except OSError as err:
-            out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
-            return _maybe_prepend_context(out, root=root)
+            return _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
         job = _runner._ShellJob(jid, proc, secrets)
 
     with _runner._SHELL_JOBS_LOCK:
@@ -422,7 +421,53 @@ def shell(
     if done:
         with _runner._SHELL_JOBS_LOCK:
             _runner._SHELL_JOBS.pop(jid, None)
-    return _maybe_prepend_context(res, root=root)
+    return res
+
+
+def _git_push_impl(
+    root: Path,
+    *,
+    remote: str,
+    branch: str,
+    force_with_lease: bool,
+    repo: str,
+) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
+        raise ValueError("Invalid remote name")
+    target_branch = branch.strip() or _current_branch(root)
+    if target_branch.startswith("refs/heads/"):
+        target_branch = target_branch[len("refs/heads/") :]
+
+    if target_branch == "HEAD":
+        raise ValueError(f"Invalid or detached branch: {target_branch}")
+    if force_with_lease and target_branch in {"main", "master"}:
+        target_label = repo.strip() or root.name
+        return f"Refused: cannot force-push '{target_branch}' on {target_label}."
+    if target_branch in {"main", "master"} and (root / ".agents/hooks/config.py").is_file():
+        return f"Refused: cannot push '{target_branch}'. Use a feature branch."
+
+    target_branch = _session._validate_ref(target_branch, "branch name")
+    pre_push_hook = _hooks._resolve_git_hook(root, "pre-push")
+    if pre_push_hook is None:
+        cmd = ["git", "push", "-u"]
+        if force_with_lease:
+            cmd.append("--force-with-lease")
+        cmd.extend(["--", remote, target_branch])
+        return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
+
+    ok_hook, hook_note = _hooks._run_pre_push_hook(
+        target_branch, root, MCP_DIR, remote=remote, hook=pre_push_hook
+    )
+    if not ok_hook:
+        return hook_note
+    push_cmd = ["git", "push", "-u", "--no-verify"]
+    if force_with_lease:
+        push_cmd.append("--force-with-lease")
+    push_cmd.extend(["--", remote, target_branch])
+    out = _run(push_cmd, cwd=root, timeout=60, use_git_auth=True)
+    if not out.startswith("exit_code=0\n"):
+        out = _hooks._append_mcp_review_hint(out)
+    return f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
 
 
 @mcp.tool()
@@ -430,6 +475,7 @@ def git(
     action: Literal["commit", "fetch", "push"],
     message: str = "",
     paths: list[str] | None = None,
+    push: bool = False,
     remote: str = "origin",
     ref: str = "",
     branch: str = "",
@@ -438,9 +484,9 @@ def git(
     repo: str = "",
     worktree: str = "",
 ) -> str:
-    """Run guarded git operations in any local repo: 'commit', 'fetch', or 'push'.
+    """Run guarded git operations in any local repo: 'commit' (optional push=True), 'fetch', or 'push'.
 
-    - 'commit': blocks secret files, stages, runs resolved pre-commit hook once (when present), and commits.
+    - 'commit': blocks secret files, stages, runs resolved pre-commit hook once (when present), commits, and optionally pushes.
     - 'fetch': fetches remote refs using GH_TOKEN for github.com HTTPS remotes.
     - 'push': runs resolved pre-push hook once (when present) and pushes using GH_TOKEN HTTPS auth.
     """
@@ -451,16 +497,16 @@ def git(
             raise ValueError("message must be non-empty when action='commit'")
         ok_ui, ui_note = _hooks._check_ui_gallery_freshness(root, paths)
         if not ok_ui:
-            return _maybe_prepend_context(ui_note, root=root)
+            return ui_note
         add_out = _stage_paths(root, paths)
         if not add_out.startswith("exit_code=0\n"):
-            return _maybe_prepend_context(f"Refused: git add failed:\n{add_out}", root=root)
+            return f"Refused: git add failed:\n{add_out}"
         pre_commit_hook = _hooks._resolve_git_hook(root, "pre-commit")
         hook_note = ""
         if pre_commit_hook is not None:
             ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR, hook=pre_commit_hook)
             if not ok_hook:
-                return _maybe_prepend_context(hook_note, root=root)
+                return hook_note
         commit_cmd = (
             ["git", "commit", "--no-verify", "-m", message]
             if pre_commit_hook is not None
@@ -469,7 +515,16 @@ def git(
         out = _run(commit_cmd, cwd=root)
         notes = [n for n in (hook_note, ui_note) if n and n not in out]
         res = "\n".join(notes + [out]).strip()
-        return _maybe_prepend_context(res, root=root)
+        if push and out.startswith("exit_code=0\n"):
+            push_out = _git_push_impl(
+                root,
+                remote=remote,
+                branch=branch,
+                force_with_lease=force_with_lease,
+                repo=repo,
+            )
+            return f"{res}\n\n== Push ==\n{push_out}".strip()
+        return res
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
@@ -482,48 +537,16 @@ def git(
         target_ref = ref.strip()
         if target_ref:
             cmd.append(_session._validate_ref(target_ref, "ref"))
-        out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
-        return _maybe_prepend_context(out, root=root)
+        return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
 
     if action == "push":
-        target_branch = branch.strip() or _current_branch(root)
-        if target_branch.startswith("refs/heads/"):
-            target_branch = target_branch[len("refs/heads/") :]
-
-        if target_branch == "HEAD":
-            raise ValueError(f"Invalid or detached branch: {target_branch}")
-        if force_with_lease and target_branch in {"main", "master"}:
-            target_label = repo.strip() or root.name
-            return _maybe_prepend_context(
-                f"Refused: cannot force-push '{target_branch}' on {target_label}.", root=root
-            )
-        if target_branch in {"main", "master"} and (root / ".agents/hooks/config.py").is_file():
-            return _maybe_prepend_context(f"Refused: cannot push '{target_branch}'. Use a feature branch.", root=root)
-
-        target_branch = _session._validate_ref(target_branch, "branch name")
-        pre_push_hook = _hooks._resolve_git_hook(root, "pre-push")
-        if pre_push_hook is None:
-            cmd = ["git", "push", "-u"]
-            if force_with_lease:
-                cmd.append("--force-with-lease")
-            cmd.extend(["--", remote, target_branch])
-            out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
-            return _maybe_prepend_context(out, root=root)
-
-        ok_hook, hook_note = _hooks._run_pre_push_hook(
-            target_branch, root, MCP_DIR, remote=remote, hook=pre_push_hook
+        return _git_push_impl(
+            root,
+            remote=remote,
+            branch=branch,
+            force_with_lease=force_with_lease,
+            repo=repo,
         )
-        if not ok_hook:
-            return _maybe_prepend_context(hook_note, root=root)
-        push_cmd = ["git", "push", "-u", "--no-verify"]
-        if force_with_lease:
-            push_cmd.append("--force-with-lease")
-        push_cmd.extend(["--", remote, target_branch])
-        out = _run(push_cmd, cwd=root, timeout=60, use_git_auth=True)
-        if not out.startswith("exit_code=0\n"):
-            out = _hooks._append_mcp_review_hint(out)
-        res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
-        return _maybe_prepend_context(res, root=root)
 
     raise ValueError(f"Invalid git action: {action}")
 
@@ -533,6 +556,7 @@ def worktree(
     action: Literal["list", "new", "done"] = "list",
     branch: str = "",
     base: str = "origin/main",
+    fetch: bool = False,
     repo: str = "",
 ) -> str:
     """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls."""
@@ -543,8 +567,6 @@ def worktree(
     if action == "list":
         lines = [
             f"REPO_ROOT={target_root}",
-            f"MCP_FILE={Path(__file__).resolve()}",
-            f"PID={os.getpid()}",
             _run(["git", "worktree", "list"], cwd=target_root),
         ]
         return _maybe_prepend_context("\n".join(lines), root=target_root)
@@ -552,6 +574,10 @@ def worktree(
     if action == "new":
         target = _session._validate_ref(branch, "branch name", disallow_main=True)
         base_ref = _session._validate_ref(base, "base ref")
+        if fetch:
+            fetch_out = _run(["git", "fetch", "--", "origin"], cwd=target_root, timeout=60, use_git_auth=True)
+            if not fetch_out.startswith("exit_code=0\n"):
+                return _maybe_prepend_context(f"Refused: git fetch failed:\n{fetch_out}", root=target_root)
         if wt_script.is_file():
             out = _run(
                 ["./.agents/bin/worktree.sh", "new", target, base_ref],
@@ -587,7 +613,7 @@ def worktree(
         else:
             wt_path = (wt_dir / target).resolve()
             out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
-        return _maybe_prepend_context(out, root=target_root)
+        return out
 
     raise ValueError(f"Invalid worktree action: {action}")
 
@@ -601,6 +627,7 @@ def pr(
     base: str = "",
     head: str = "",
     draft: bool | None = None,
+    stack_link: bool = False,
     state: Literal["open", "closed", "all"] = "open",
     limit: int = 20,
     include_files: bool = False,
@@ -612,19 +639,19 @@ def pr(
 ) -> str:
     """Manage GitHub PRs via REST/GraphQL for any local repo or remote 'owner/repo' slug.
 
-    Actions: 'view' (list or detail), 'create', 'update' (title/body/base/draft), 'stack_link'.
+    Actions: 'view' (list, detail, or head='current' 1-call detail), 'create' (optional stack_link=True), 'update' (title/body/base/draft), 'stack_link'.
     """
     root, slug = _resolve_github_target(repo, worktree=worktree)
     repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo.strip()}', "
     pre_push_hook = _hooks._resolve_git_hook(root, "pre-push") if root is not None else None
     pre_push_hook_fn = (
-        (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h))
+        (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h, use_cache=True))
         if pre_push_hook is not None
         else None
     )
 
     if action == "view":
-        out = _gh._pr_view(
+        return _gh._pr_view(
             root,
             slug,
             number=number,
@@ -635,9 +662,10 @@ def pr(
             include_files=include_files,
             include_comments=include_comments,
             include_diff=include_diff,
+            current_branch_fn=_current_branch,
         )
-    elif action == "create":
-        out = _gh._pr_create(
+    if action == "create":
+        return _gh._pr_create(
             root,
             slug,
             title=title,
@@ -645,12 +673,13 @@ def pr(
             base=base,
             head=head,
             draft=draft,
+            stack_link=stack_link,
             current_branch_fn=_current_branch,
             pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
-    elif action == "update":
-        out = _gh._pr_update(
+    if action == "update":
+        return _gh._pr_update(
             root,
             slug,
             number=number,
@@ -661,8 +690,8 @@ def pr(
             pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
-    elif action == "stack_link":
-        out = _gh._pr_stack_link(
+    if action == "stack_link":
+        return _gh._pr_stack_link(
             root,
             slug,
             top_branch=top_branch,
@@ -670,10 +699,7 @@ def pr(
             current_branch_fn=_current_branch,
             repo_hint=repo_hint,
         )
-    else:
-        raise ValueError(f"Invalid pr action: {action}")
-
-    return _maybe_prepend_context(out, root=root) if root is not None else out
+    raise ValueError(f"Invalid pr action: {action}")
 
 
 if __name__ == "__main__":

@@ -126,6 +126,152 @@ class PrViewTests(unittest.TestCase):
             out = mb.pr(action="view")
         self.assertIn("GH_TOKEN is not configured", out)
 
+    def test_pr_view_filters_resolved_threads_collapses_passing_ci_and_omits_lockfile_diff(self) -> None:
+        pr_obj = {
+            "number": 7,
+            "state": "open",
+            "draft": False,
+            "title": "Perf improvements",
+            "body": "Body text",
+            "head": {"ref": "feat/perf", "sha": "deadbeef12345678"},
+            "base": {"ref": "main"},
+            "user": {"login": "alice"},
+            "additions": 500,
+            "deletions": 200,
+            "changed_files": 2,
+            "created_at": "2026-12-19T00:00:00Z",
+            "updated_at": "2026-12-19T01:00:00Z",
+            "html_url": "https://example.com/pull/7",
+        }
+        gql_payload = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviews": {"nodes": []},
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "isResolved": True,
+                                    "isOutdated": True,
+                                    "path": "app.py",
+                                    "line": 10,
+                                    "originalLine": 10,
+                                    "comments": {
+                                        "nodes": [
+                                            {"author": {"login": "bob"}, "body": "OLD_RESOLVED_NOTE", "createdAt": "2026-12-19T00:10:00Z"}
+                                        ]
+                                    },
+                                },
+                                {
+                                    "isResolved": False,
+                                    "isOutdated": False,
+                                    "path": "app.py",
+                                    "line": 42,
+                                    "originalLine": 42,
+                                    "comments": {
+                                        "nodes": [
+                                            {"author": {"login": "bob"}, "body": "STILL_OPEN_NOTE", "createdAt": "2026-12-19T00:20:00Z"}
+                                        ]
+                                    },
+                                },
+                            ]
+                        },
+                        "comments": {"nodes": []},
+                    }
+                }
+            }
+        }
+        checks = {
+            "check_runs": [
+                {"name": "lint", "status": "completed", "conclusion": "success", "output": {"title": "ok"}},
+                {"name": "unit", "status": "completed", "conclusion": "success", "output": {"title": "ok"}},
+                {"name": "build", "status": "completed", "conclusion": "success", "output": {"title": "ok"}},
+                {"name": "e2e", "status": "completed", "conclusion": "failure", "output": {"title": "1 failed"}},
+            ]
+        }
+        raw_diff = (
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            + ("+  \"foo\": \"bar\",\n" * 200)
+            + "diff --git a/app.py b/app.py\n+real_fix()\n"
+        )
+
+        def fake_get(_cwd, endpoint, *, accept="application/vnd.github+json", **_kwargs):
+            if endpoint == "pulls/7" and accept == "application/vnd.github.v3.diff":
+                return True, raw_diff
+            if endpoint == "pulls/7":
+                return True, pr_obj
+            if endpoint == "commits/deadbeef12345678/check-runs":
+                return True, checks
+            raise AssertionError(f"Unexpected GET {endpoint}")
+
+        with (
+            mock.patch.object(github_api, "_github_api_get", side_effect=fake_get),
+            mock.patch.object(github_api, "_github_graphql_request", return_value=(True, gql_payload)),
+        ):
+            out = mb.pr(action="view", number=7, include_comments=True, include_diff=True)
+
+        self.assertIn("STILL_OPEN_NOTE", out)
+        self.assertNotIn("OLD_RESOLVED_NOTE", out)
+        self.assertIn("1 resolved inline thread(s) omitted", out)
+        self.assertIn("- e2e: completed/failure — 1 failed", out)
+        self.assertIn("- 3 checks passed", out)
+        self.assertNotIn("- lint: completed/success", out)
+        self.assertIn("[omitted noisy diff: +200/-0 lines]", out)
+        self.assertIn("+real_fix()", out)
+
+    def test_pr_view_head_current_returns_detail_in_one_call(self) -> None:
+        pr_obj = {
+            "number": 42,
+            "state": "open",
+            "draft": False,
+            "title": "Current branch PR",
+            "body": "Details",
+            "head": {"ref": "feat/cur", "sha": "1111222233334444"},
+            "base": {"ref": "main"},
+            "user": {"login": "alice"},
+            "additions": 5,
+            "deletions": 1,
+            "changed_files": 1,
+            "created_at": "2026-12-19T00:00:00Z",
+            "updated_at": "2026-12-19T01:00:00Z",
+            "html_url": "https://example.com/pull/42",
+        }
+
+        def fake_get(_cwd, endpoint, *, params=None, **_kwargs):
+            if endpoint == "pulls":
+                return True, [pr_obj]
+            if endpoint == "pulls/42":
+                return True, pr_obj
+            if endpoint == "commits/1111222233334444/check-runs":
+                return True, {"check_runs": []}
+            raise AssertionError(f"Unexpected GET {endpoint}")
+
+        with (
+            mock.patch.object(mb, "_current_branch", return_value="feat/cur"),
+            mock.patch.object(github_api, "_github_api_get", side_effect=fake_get),
+        ):
+            out = mb.pr(action="view", head="current")
+        self.assertIn("PR #42: Current branch PR", out)
+
+    def test_pr_create_with_stack_link_links_stack_in_one_call(self) -> None:
+        with (
+            mock.patch.object(mb, "_current_branch", return_value="feat/top"),
+            mock.patch.object(
+                github_api,
+                "_github_api_request",
+                return_value=(True, {"html_url": "https://example.com/pull/99"}),
+            ),
+            mock.patch.object(
+                github_api,
+                "_link_pr_stack_api",
+                return_value="exit_code=0\nLinked stack #9 with PRs #98 #99 (bottom to top).",
+            ) as link_mock,
+        ):
+            out = mb.pr(action="create", title="Top PR", body="Body", base="feat/base", draft=True, stack_link=True)
+        self.assertIn("https://example.com/pull/99", out)
+        self.assertIn("Linked stack #9 with PRs #98 #99", out)
+        link_mock.assert_called_once_with(self.root, "feat/top")
+
 
 class GitHubRestToolsTests(unittest.TestCase):
     def setUp(self) -> None:

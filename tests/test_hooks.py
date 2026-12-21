@@ -50,14 +50,55 @@ class AlwaysOnContextTests(unittest.TestCase):
         self.assertIn(".agents/rules/ui.md", ctx_basic)
         self.assertIn(".agents/skills/s1/SKILL.md", ctx_basic)
         self.assertIn("client:view_file", ctx_basic)
-        self.assertNotIn("review changes directly in the main session", ctx_basic)
-        self.assertNotIn("ui-gallery.sh", ctx_basic)
+        # Rules already enforced deterministically by shell/git guards are omitted from <repo_rules>
+        for ctx in (ctx_basic, ctx_with_rev, ctx_full):
+            self.assertNotIn("review changes directly in the main session", ctx)
+            self.assertNotIn("ui-gallery.sh", ctx)
 
-        self.assertIn("review changes directly in the main session", ctx_with_rev)
-        self.assertNotIn("ui-gallery.sh", ctx_with_rev)
+    def test_pre_push_pass_cache_skips_repeat_on_same_tip_and_invalidates_on_new_tip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cache_file = root / "pre-push-cache.json"
+            githooks = root / ".githooks"
+            githooks.mkdir(parents=True)
+            counter = root / "count.txt"
+            pre_push = githooks / "pre-push"
+            pre_push.write_text(
+                "#!/usr/bin/env python3\n"
+                f"from pathlib import Path\n"
+                f"p = Path({str(counter)!r})\n"
+                "n = int(p.read_text()) if p.exists() else 0\n"
+                "p.write_text(str(n + 1))\n"
+                "print('pre-push ok')\n",
+                encoding="utf-8",
+            )
+            pre_push.chmod(0o755)
+            sha1 = "1" * 40
+            sha2 = "2" * 40
+            with (
+                mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file),
+                mock.patch.object(hooks, "_drop_stale_review_records"),
+            ):
+                ok1, note1 = hooks._run_pre_push_hook("feat/x", root, mb.MCP_DIR, tip=sha1, hook=pre_push)
+                self.assertTrue(ok1)
+                self.assertEqual(note1, "pre-push ok")
+                self.assertEqual(counter.read_text(), "1")
 
-        self.assertIn("review changes directly in the main session", ctx_full)
-        self.assertIn("ui-gallery.sh", ctx_full)
+                # Cached hit for same (root, branch, sha1) skips re-running
+                ok2, note2 = hooks._run_pre_push_hook(
+                    "feat/x", root, mb.MCP_DIR, tip=sha1, hook=pre_push, use_cache=True
+                )
+                self.assertTrue(ok2)
+                self.assertEqual(note2, "")
+                self.assertEqual(counter.read_text(), "1")
+
+                # New commit SHA invalidates cache and re-runs hook
+                ok3, note3 = hooks._run_pre_push_hook(
+                    "feat/x", root, mb.MCP_DIR, tip=sha2, hook=pre_push, use_cache=True
+                )
+                self.assertTrue(ok3)
+                self.assertEqual(note3, "pre-push ok")
+                self.assertEqual(counter.read_text(), "2")
 
 
 class GitHooksWorkflowTests(unittest.TestCase):

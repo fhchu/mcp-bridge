@@ -507,6 +507,51 @@ def _resolve_remote_url(root: Path, remote: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+_PRE_PUSH_CACHE_TTL_SECONDS = 120
+_PRE_PUSH_CACHE_FILE = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "pre-push-cache.json"
+
+
+def _pre_push_cache_key(root: Path, branch: str, tip: str, hook: Path) -> str:
+    return f"{root.resolve()}|{branch}|{tip}|{hook.resolve()}"
+
+
+def _is_pre_push_recently_passed(key: str) -> bool:
+    try:
+        if not _PRE_PUSH_CACHE_FILE.is_file():
+            return False
+        data = json.loads(_PRE_PUSH_CACHE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        ts = data.get(key)
+        return isinstance(ts, (int, float)) and (datetime.datetime.now().timestamp() - ts) <= _PRE_PUSH_CACHE_TTL_SECONDS
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _record_pre_push_passed(key: str) -> None:
+    now = datetime.datetime.now().timestamp()
+    try:
+        _PRE_PUSH_CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data: dict[str, float] = {}
+        if _PRE_PUSH_CACHE_FILE.is_file():
+            try:
+                loaded = json.loads(_PRE_PUSH_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = {
+                        k: float(v)
+                        for k, v in loaded.items()
+                        if isinstance(v, (int, float)) and (now - float(v)) <= _PRE_PUSH_CACHE_TTL_SECONDS
+                    }
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data[key] = now
+        fd = os.open(_PRE_PUSH_CACHE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+    except OSError:
+        pass
+
+
 def _run_pre_push_hook(
     branch: str,
     target_root: Path,
@@ -515,6 +560,7 @@ def _run_pre_push_hook(
     tip: str = "",
     remote: str = "origin",
     hook: Path | None = None,
+    use_cache: bool = False,
 ) -> tuple[bool, str]:
     """Run the repo's resolved pre-push hook directly using its shebang, pruning stale review records first."""
     resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-push")
@@ -528,6 +574,9 @@ def _run_pre_push_hook(
             f"Blocked: could not resolve commit SHA for branch '{branch}' before running {label}. "
             "Run git(action='fetch') first if the branch only exists on origin.",
         )
+    cache_key = _pre_push_cache_key(target_root, branch, resolved_tip, resolved)
+    if use_cache and _is_pre_push_recently_passed(cache_key):
+        return True, ""
     _drop_stale_review_records(target_root, branch)
     env, secrets = _shell_env(mcp_dir)
     remote_sha = _resolve_remote_ref_sha(target_root, remote, branch)
@@ -555,13 +604,14 @@ def _run_pre_push_hook(
     if proc.returncode != 0:
         reason = _append_mcp_review_hint(combined or f"Blocked by {label} (exit {proc.returncode})")
         return False, reason
+    _record_pre_push_passed(cache_key)
     return True, combined
 
 
 def _load_always_on_context(target_root: Path) -> str:
     """Return a compact rules pointer for repos with .agents/ files (read via client:view_file once per chat).
 
-    Capability-driven: emits review/UI-gallery hints only when the corresponding scripts exist in target_root.
+    Omits rules already enforced deterministically by shell/git guards (review.py/agy, ui-gallery.sh).
     """
     always_on_paths: list[str] = []
     if (target_root / ".agents/AGENTS.md").is_file():
@@ -593,25 +643,12 @@ def _load_always_on_context(target_root: Path) -> str:
 
     lines = [
         f'<repo_rules root="{target_root}">',
-        f"- Read once via client:view_file (if not yet read in this chat): {', '.join(always_on_paths)}",
+        f"- Read once via client:view_file: {', '.join(always_on_paths)}",
     ]
     if conditional_paths:
-        lines.append(f"- Conditional rules (read when touching matching files): {', '.join(conditional_paths)}")
+        lines.append(f"- Conditional rules: {', '.join(conditional_paths)}")
     if skill_paths:
-        lines.append(f"- Repo skills: {', '.join(skill_paths)}")
-    lines.append(
-        "- Link files as bare Markdown `[path](file:///abs/path)` (never in backticks); "
-        "pass `worktree=...` explicitly across turns."
-    )
-    if (target_root / ".agents/bin/review.py").is_file():
-        lines.append(
-            "- Reviews: NEVER run `.agents/bin/review.py` or `agy`; review changes directly in the main session "
-            "(or ask the user to run the repo's external review gate before pushing)."
-        )
-    if (target_root / "game/ui-gallery.sh").is_file():
-        lines.append(
-            "- UI edits (`game/client/ui/`): run `shell('./ui-gallery.sh', cwd='game')` and inspect "
-            "`game/build/ui_gallery/contact_sheet.png` via `client:view_file`."
-        )
+        lines.append(f"- Skills: {', '.join(skill_paths)}")
+    lines.append("- Link files as `[path](file:///abs/path)`; pass `worktree=...` across turns.")
     lines.append("</repo_rules>\n\n")
     return "\n".join(lines)
