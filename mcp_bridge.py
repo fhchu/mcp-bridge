@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Local stdio MCP server for git repos, GitHub PRs, and host tooling (4 capability-driven tools)."""
 
+import datetime
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -50,25 +52,92 @@ BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 
 _SENT_RULE_DIGESTS: set[str] = set()
 _SENT_RULE_LOCK = threading.Lock()
+_RULE_CACHE_TTL_SECONDS = 900
+_RULE_CACHE_FILE = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "rules-cache.json"
 
 
 def _claim_rule_digest(digest: str) -> bool:
+    now = datetime.datetime.now().timestamp()
     with _SENT_RULE_LOCK:
         if digest in _SENT_RULE_DIGESTS:
             return False
+        data: dict[str, float] = {}
+        if _RULE_CACHE_FILE.is_file():
+            try:
+                loaded = json.loads(_RULE_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = {
+                        k: float(v)
+                        for k, v in loaded.items()
+                        if isinstance(v, (int, float)) and (now - float(v)) <= _RULE_CACHE_TTL_SECONDS
+                    }
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        if digest in data:
+            _SENT_RULE_DIGESTS.add(digest)
+            return False
         _SENT_RULE_DIGESTS.add(digest)
+        data[digest] = now
+        try:
+            _RULE_CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(_RULE_CACHE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+        except OSError:
+            pass
         return True
 
 
 def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
     target_root = root if root is not None else REPO_ROOT
+    session_note = _hooks._run_session_start_hooks(target_root, MCP_DIR)
+    prefix_parts: list[str] = []
     ctx = _hooks._load_always_on_context(target_root)
-    if not ctx:
+    if ctx:
+        digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
+        if _claim_rule_digest(digest):
+            prefix_parts.append(ctx)
+    if session_note:
+        prefix_parts.append(session_note + "\n")
+    if not prefix_parts:
         return result
-    digest = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
-    if not _claim_rule_digest(digest):
-        return result
-    return ctx + result
+    return "".join(prefix_parts) + result
+
+
+def _result_ok(result: str) -> bool:
+    stripped = result.lstrip()
+    if stripped.startswith(("Blocked:", "Refused:")):
+        return False
+    m = re.match(r"^exit_code=(\d+)", stripped)
+    if m:
+        return m.group(1) == "0"
+    return True
+
+
+def _finalize_result(
+    result: str,
+    *,
+    tool: str,
+    action: str,
+    repo_label: str,
+    worktree: str = "",
+    summary: str = "",
+    root: Path | None = None,
+    inject_rules: bool = True,
+) -> str:
+    out = _maybe_prepend_context(result, root=root) if (inject_rules and root is not None) else result
+    rules_injected = out is not result and "<repo_rules " in out
+    _session._append_audit_log(
+        MCP_DIR,
+        tool=tool,
+        action=action,
+        repo=repo_label,
+        worktree=worktree,
+        summary=summary,
+        rules_injected=rules_injected,
+        ok=_result_ok(result),
+    )
+    return out
 
 
 def _check_blocked_path(rel: Path, suffix: str) -> str | None:
@@ -338,7 +407,7 @@ def shell(
     wait_seconds: int = 25,
     background: bool = False,
 ) -> str:
-    """Run a bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job.
+    """Run a bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job — check .agents/AGENTS.md when orienting in a repo.
 
     Strips GH_TOKEN, blocks agy, enforces .agents/hooks.json PreToolUse hooks and git hook guards when present,
     and returns a job_id if still running after wait_seconds (or background=True).
@@ -359,7 +428,15 @@ def shell(
         if done:
             with _runner._SHELL_JOBS_LOCK:
                 _runner._SHELL_JOBS.pop(jid, None)
-        return res
+        return _finalize_result(
+            res,
+            tool="shell",
+            action=action,
+            repo_label=repo.strip() or str(REPO_ROOT),
+            worktree=worktree,
+            summary=f"job_id={jid}",
+            inject_rules=False,
+        )
 
     if action != "run":
         raise ValueError(f"Invalid shell action: {action}")
@@ -372,7 +449,16 @@ def shell(
 
     allowed, pre_notes, block_reason = _check_shell_guards(cleaned, run_cwd, root)
     if not allowed:
-        return block_reason
+        return _finalize_result(
+            block_reason,
+            tool="shell",
+            action="run",
+            repo_label=str(root),
+            worktree=worktree,
+            summary=cleaned,
+            root=root,
+            inject_rules=False,
+        )
 
     _runner._prune_shell_jobs()
     env, secrets = _session._shell_env(MCP_DIR)
@@ -406,7 +492,17 @@ def shell(
                 start_new_session=True,
             )
         except OSError as err:
-            return _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
+            err_out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
+            return _finalize_result(
+                err_out,
+                tool="shell",
+                action="run",
+                repo_label=str(root),
+                worktree=worktree,
+                summary=cleaned,
+                root=root,
+                inject_rules=True,
+            )
         job = _runner._ShellJob(jid, proc, secrets)
 
     with _runner._SHELL_JOBS_LOCK:
@@ -421,7 +517,16 @@ def shell(
     if done:
         with _runner._SHELL_JOBS_LOCK:
             _runner._SHELL_JOBS.pop(jid, None)
-    return res
+    return _finalize_result(
+        res,
+        tool="shell",
+        action="run",
+        repo_label=str(root),
+        worktree=worktree,
+        summary=cleaned,
+        root=root,
+        inject_rules=True,
+    )
 
 
 def _git_push_impl(
@@ -493,13 +598,31 @@ def git(
             raise ValueError("message must be non-empty when action='commit'")
         add_out = _stage_paths(root, paths)
         if not add_out.startswith("exit_code=0\n"):
-            return f"Refused: git add failed:\n{add_out}"
+            return _finalize_result(
+                f"Refused: git add failed:\n{add_out}",
+                tool="git",
+                action="commit",
+                repo_label=str(root),
+                worktree=worktree,
+                summary=message,
+                root=root,
+                inject_rules=False,
+            )
         pre_commit_hook = _hooks._resolve_git_hook(root, "pre-commit")
         hook_note = ""
         if pre_commit_hook is not None:
             ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR, hook=pre_commit_hook)
             if not ok_hook:
-                return hook_note
+                return _finalize_result(
+                    hook_note,
+                    tool="git",
+                    action="commit",
+                    repo_label=str(root),
+                    worktree=worktree,
+                    summary=message,
+                    root=root,
+                    inject_rules=False,
+                )
         commit_cmd = (
             ["git", "commit", "--no-verify", "-m", message]
             if pre_commit_hook is not None
@@ -515,8 +638,17 @@ def git(
                 force_with_lease=force_with_lease,
                 repo=repo,
             )
-            return f"{res}\n\n== Push ==\n{push_out}".strip()
-        return res
+            res = f"{res}\n\n== Push ==\n{push_out}".strip()
+        return _finalize_result(
+            res,
+            tool="git",
+            action="commit",
+            repo_label=str(root),
+            worktree=worktree,
+            summary=message,
+            root=root,
+            inject_rules=True,
+        )
 
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
         raise ValueError("Invalid remote name")
@@ -529,15 +661,35 @@ def git(
         target_ref = ref.strip()
         if target_ref:
             cmd.append(_session._validate_ref(target_ref, "ref"))
-        return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
+        out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
+        return _finalize_result(
+            out,
+            tool="git",
+            action="fetch",
+            repo_label=str(root),
+            worktree=worktree,
+            summary=f"{remote} {target_ref}".strip(),
+            root=root,
+            inject_rules=True,
+        )
 
     if action == "push":
-        return _git_push_impl(
+        out = _git_push_impl(
             root,
             remote=remote,
             branch=branch,
             force_with_lease=force_with_lease,
             repo=repo,
+        )
+        return _finalize_result(
+            out,
+            tool="git",
+            action="push",
+            repo_label=str(root),
+            worktree=worktree,
+            summary=f"{remote} {branch}".strip(),
+            root=root,
+            inject_rules=True,
         )
 
     raise ValueError(f"Invalid git action: {action}")
@@ -561,7 +713,14 @@ def worktree(
             f"REPO_ROOT={target_root}",
             _run(["git", "worktree", "list"], cwd=target_root),
         ]
-        return _maybe_prepend_context("\n".join(lines), root=target_root)
+        return _finalize_result(
+            "\n".join(lines),
+            tool="worktree",
+            action="list",
+            repo_label=str(target_root),
+            root=target_root,
+            inject_rules=True,
+        )
 
     if action == "new":
         target = _session._validate_ref(branch, "branch name", disallow_main=True)
@@ -569,7 +728,16 @@ def worktree(
         if fetch:
             fetch_out = _run(["git", "fetch", "--", "origin"], cwd=target_root, timeout=60, use_git_auth=True)
             if not fetch_out.startswith("exit_code=0\n"):
-                return _maybe_prepend_context(f"Refused: git fetch failed:\n{fetch_out}", root=target_root)
+                return _finalize_result(
+                    f"Refused: git fetch failed:\n{fetch_out}",
+                    tool="worktree",
+                    action="new",
+                    repo_label=str(target_root),
+                    worktree=target,
+                    summary=f"{target} <- {base_ref}",
+                    root=target_root,
+                    inject_rules=True,
+                )
         if wt_script.is_file():
             out = _run(
                 ["./.agents/bin/worktree.sh", "new", target, base_ref],
@@ -590,8 +758,26 @@ def worktree(
         if out.startswith("exit_code=0\n") and wt_path.is_dir():
             repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
             hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
-            return _maybe_prepend_context(f"{out}\nWORKTREE_PATH={wt_path}\n{hint}", root=wt_path)
-        return _maybe_prepend_context(out, root=target_root)
+            return _finalize_result(
+                f"{out}\nWORKTREE_PATH={wt_path}\n{hint}",
+                tool="worktree",
+                action="new",
+                repo_label=str(wt_path),
+                worktree=target,
+                summary=f"{target} <- {base_ref}",
+                root=wt_path,
+                inject_rules=True,
+            )
+        return _finalize_result(
+            out,
+            tool="worktree",
+            action="new",
+            repo_label=str(target_root),
+            worktree=target,
+            summary=f"{target} <- {base_ref}",
+            root=target_root,
+            inject_rules=True,
+        )
 
     if action == "done":
         target = _session._validate_ref(branch, "branch name")
@@ -605,7 +791,15 @@ def worktree(
         else:
             wt_path = (wt_dir / target).resolve()
             out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
-        return out
+        return _finalize_result(
+            out,
+            tool="worktree",
+            action="done",
+            repo_label=str(target_root),
+            worktree=target,
+            summary=target,
+            inject_rules=False,
+        )
 
     raise ValueError(f"Invalid worktree action: {action}")
 
@@ -635,6 +829,7 @@ def pr(
     """
     root, slug = _resolve_github_target(repo, worktree=worktree)
     repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo.strip()}', "
+    repo_label = str(root) if root is not None else (slug or repo)
     pre_push_hook = _hooks._resolve_git_hook(root, "pre-push") if root is not None else None
     pre_push_hook_fn = (
         (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h, use_cache=True))
@@ -643,7 +838,7 @@ def pr(
     )
 
     if action == "view":
-        return _gh._pr_view(
+        out = _gh._pr_view(
             root,
             slug,
             number=number,
@@ -656,8 +851,9 @@ def pr(
             include_diff=include_diff,
             current_branch_fn=_current_branch,
         )
-    if action == "create":
-        return _gh._pr_create(
+        summary = f"#{number}" if number else (head or state)
+    elif action == "create":
+        out = _gh._pr_create(
             root,
             slug,
             title=title,
@@ -670,8 +866,9 @@ def pr(
             pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
-    if action == "update":
-        return _gh._pr_update(
+        summary = title
+    elif action == "update":
+        out = _gh._pr_update(
             root,
             slug,
             number=number,
@@ -682,8 +879,9 @@ def pr(
             pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
-    if action == "stack_link":
-        return _gh._pr_stack_link(
+        summary = f"#{number} {title}".strip()
+    elif action == "stack_link":
+        out = _gh._pr_stack_link(
             root,
             slug,
             top_branch=top_branch,
@@ -691,7 +889,20 @@ def pr(
             current_branch_fn=_current_branch,
             repo_hint=repo_hint,
         )
-    raise ValueError(f"Invalid pr action: {action}")
+        summary = top_branch or head
+    else:
+        raise ValueError(f"Invalid pr action: {action}")
+
+    return _finalize_result(
+        out,
+        tool="pr",
+        action=action,
+        repo_label=repo_label,
+        worktree=worktree,
+        summary=summary,
+        root=root,
+        inject_rules=(root is not None),
+    )
 
 
 if __name__ == "__main__":

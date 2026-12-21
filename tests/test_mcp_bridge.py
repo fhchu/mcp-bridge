@@ -1,5 +1,6 @@
 """Unit tests for mcp_bridge.py (core 4-tool MCP surface and regressions) (runnable via pytest or python -m unittest)."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -124,16 +125,46 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertEqual(run_mock.call_args_list[0].args[0], ["git", "fetch", "--", "origin"])
         self.assertEqual(run_mock.call_args_list[1].args[0][:3], ["git", "worktree", "add"])
 
-    def test_repo_rules_injected_on_worktree_only_not_shell(self) -> None:
+    def test_repo_rules_injected_across_tools_with_ttl_cache_and_invalidation(self) -> None:
         (self.root / ".agents").mkdir(parents=True, exist_ok=True)
-        (self.root / ".agents/AGENTS.md").write_text("# Rules\n", encoding="utf-8")
-        with mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()):
-            shell_out = mb.shell("echo hi")
-            self.assertNotIn("<repo_rules", shell_out)
-            with mock.patch.object(mb, "_run", return_value="exit_code=0\n"):
-                # Undo the setUp mock of _maybe_prepend_context for this assertion
-                wt_out = hooks._load_always_on_context(self.root)
-                self.assertIn("<repo_rules", wt_out)
+        agents_md = self.root / ".agents/AGENTS.md"
+        agents_md.write_text("# Rules\nRead docs first.\n", encoding="utf-8")
+        rule_cache = self.root / "rules-cache.json"
+        ss_cache = self.root / "ss-cache.json"
+        audit_log = self.root / "audit.jsonl"
+        # Restore real _maybe_prepend_context for this test
+        self._patches[1].stop()
+        try:
+            with (
+                mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()),
+                mock.patch.object(mb, "_RULE_CACHE_FILE", rule_cache),
+                mock.patch.object(hooks, "_SESSION_START_CACHE_FILE", ss_cache),
+                mock.patch.object(session, "_DEFAULT_AUDIT_LOG", audit_log),
+            ):
+                out1 = mb.shell("echo hi")
+                self.assertIn("<repo_rules", out1)
+                self.assertIn("Read docs first.", out1)
+
+                # Simulate fresh stdio process per turn (in-memory set empty, disk cache still warm)
+                mb._SENT_RULE_DIGESTS.clear()
+                out2 = mb.shell("echo again")
+                self.assertNotIn("<repo_rules", out2)
+
+                # Updating AGENTS.md changes the digest and immediately re-injects on git/pr/shell
+                agents_md.write_text("# Rules\nUpdated orientation.\n", encoding="utf-8")
+                mb._SENT_RULE_DIGESTS.clear()
+                with mock.patch.object(mb, "_run", return_value="exit_code=0\nfetched"):
+                    out3 = mb.git(action="fetch")
+                self.assertIn("<repo_rules", out3)
+                self.assertIn("Updated orientation.", out3)
+
+            lines = [json.loads(ln) for ln in audit_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(lines), 3)
+            self.assertEqual((lines[0]["tool"], lines[0]["rules_injected"], lines[0]["ok"]), ("shell", True, True))
+            self.assertEqual((lines[1]["tool"], lines[1]["rules_injected"], lines[1]["ok"]), ("shell", False, True))
+            self.assertEqual((lines[2]["tool"], lines[2]["rules_injected"], lines[2]["ok"]), ("git", True, True))
+        finally:
+            self._patches[1].start()
 
 
 class ParityFixesTests(unittest.TestCase):

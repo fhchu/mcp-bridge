@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import json
 import os
 import tempfile
 import unittest
@@ -115,12 +116,40 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.assertNotIn("_GH_BASIC_AUTH_B64", secrets3)
 
     def test_in_turn_rule_digest_dedup_is_thread_safe(self) -> None:
-        with mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()):
+        rule_cache = self.base / "rules-cache.json"
+        with (
+            mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()),
+            mock.patch.object(mb, "_RULE_CACHE_FILE", rule_cache),
+        ):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 results = list(pool.map(lambda _: mb._claim_rule_digest("same-digest"), range(24)))
             self.assertEqual(results.count(True), 1)
             self.assertEqual(results.count(False), 23)
             self.assertTrue(mb._claim_rule_digest("other-digest"))
+
+    def test_audit_log_writes_scrubbed_jsonl_and_respects_disable(self) -> None:
+        log_path = self.base / "audit.jsonl"
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret999", "MCP_AUDIT_LOG": str(log_path)}, clear=False),
+            mock.patch.object(session, "_load_mcp_env", return_value={}),
+        ):
+            session._append_audit_log(
+                mb.MCP_DIR,
+                tool="shell",
+                action="run",
+                repo=str(self.root),
+                summary="echo ghp_secret999",
+                rules_injected=True,
+                ok=True,
+            )
+        records = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["summary"], "echo [REDACTED]")
+        self.assertTrue(records[0]["rules_injected"])
+        self.assertTrue(records[0]["ok"])
+
+        with mock.patch.dict(os.environ, {"MCP_AUDIT_LOG": "off"}, clear=False):
+            self.assertIsNone(session._audit_log_path(mb.MCP_DIR))
 
     def test_stateless_worktree_resolution_defaults_to_repo_root_and_accepts_overrides(self) -> None:
         (self.root / "f.txt").write_text("main-content\n", encoding="utf-8")

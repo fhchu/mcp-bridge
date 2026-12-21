@@ -16,44 +16,87 @@ import shell_parser
 
 
 class AlwaysOnContextTests(unittest.TestCase):
-    def test_compact_repo_rules_pointer_is_capability_driven(self) -> None:
+    def test_repo_rules_inlines_agents_md_and_includes_frontmatter_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / ".agents/rules").mkdir(parents=True)
             (root / ".agents/skills/s1").mkdir(parents=True)
-            (root / ".agents/AGENTS.md").write_text("# Agents\nHuge body text should not be inlined.\n", encoding="utf-8")
+            (root / ".agents/AGENTS.md").write_text("# Agents\nStart at notes/Home.md.\n", encoding="utf-8")
             (root / ".agents/rules/workflow.md").write_text(
-                "---\ntrigger: always_on\n---\n# Workflow body\n", encoding="utf-8"
+                "---\ntrigger: always_on\n---\n# Workflow body should stay pointer-only\n", encoding="utf-8"
             )
             (root / ".agents/rules/ui.md").write_text(
-                '---\ntrigger: model_decision\ndescription: "UI rules"\n---\n# UI\n', encoding="utf-8"
+                '---\ntrigger: model_decision\ndescription: "UI rules"\npaths:\n  - "client/**"\n  - "**/*.ui"\n---\n# UI\n',
+                encoding="utf-8",
             )
-            (root / ".agents/skills/s1/SKILL.md").write_text("# Skill\n", encoding="utf-8")
+            (root / ".agents/skills/s1/SKILL.md").write_text(
+                '---\ndescription: "Stack PR workflow"\n---\n# Skill\n', encoding="utf-8"
+            )
             (root / ".agents/rules/broken.md").symlink_to(root / "nonexistent.md")
 
             ctx_basic = hooks._load_always_on_context(root)
 
-            (root / ".agents/bin").mkdir(parents=True)
-            (root / ".agents/bin/review.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            ctx_with_rev = hooks._load_always_on_context(root)
-
-            (root / "game").mkdir()
-            (root / "game/ui-gallery.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
-            ctx_full = hooks._load_always_on_context(root)
+            # Oversized AGENTS.md is truncated and added back to the client:view_file pointer list
+            (root / ".agents/AGENTS.md").write_text("A" * (hooks._MAX_INLINE_AGENTS_CHARS + 500), encoding="utf-8")
+            ctx_trunc = hooks._load_always_on_context(root)
 
         self.assertTrue(ctx_basic.startswith(f'<repo_rules root="{root}">\n'))
         self.assertTrue(ctx_basic.endswith("</repo_rules>\n\n"))
-        self.assertNotIn("<party_quest_repo_rules>", ctx_basic)
-        self.assertNotIn("Huge body text should not be inlined.", ctx_basic)
-        self.assertIn(".agents/AGENTS.md", ctx_basic)
-        self.assertIn(".agents/rules/workflow.md", ctx_basic)
-        self.assertIn(".agents/rules/ui.md", ctx_basic)
-        self.assertIn(".agents/skills/s1/SKILL.md", ctx_basic)
-        self.assertIn("client:view_file", ctx_basic)
-        # Rules already enforced deterministically by shell/git guards are omitted from <repo_rules>
-        for ctx in (ctx_basic, ctx_with_rev, ctx_full):
-            self.assertNotIn("review changes directly in the main session", ctx)
-            self.assertNotIn("ui-gallery.sh", ctx)
+        self.assertIn("## .agents/AGENTS.md", ctx_basic)
+        self.assertIn("Start at notes/Home.md.", ctx_basic)
+        self.assertNotIn("Workflow body should stay pointer-only", ctx_basic)
+        self.assertIn("- Read once via client:view_file: .agents/rules/workflow.md", ctx_basic)
+        self.assertIn(".agents/rules/ui.md (UI rules [client/**, **/*.ui])", ctx_basic)
+        self.assertIn(".agents/skills/s1/SKILL.md (Stack PR workflow)", ctx_basic)
+        self.assertIn("...[truncated]", ctx_trunc)
+        self.assertIn("- Read once via client:view_file: .agents/AGENTS.md, .agents/rules/workflow.md", ctx_trunc)
+
+    def test_session_start_hooks_run_once_per_root_and_are_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agents").mkdir(parents=True)
+            cache_file = root / "session-start-cache.json"
+            counter = root / "runs.txt"
+            (root / ".agents/hooks.json").write_text(
+                json.dumps(
+                    {
+                        "repo": {
+                            "SessionStart": [
+                                {
+                                    "type": "command",
+                                    "command": (
+                                        f"python3 -c \"import json, os, sys; from pathlib import Path; "
+                                        f"assert os.path.basename(os.getcwd()) == '.agents'; "
+                                        f"d = json.load(sys.stdin); assert d['workspacePaths'] == [{str(root)!r}]; "
+                                        f"p = Path({str(counter)!r}); "
+                                        f"p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))\""
+                                    ),
+                                    "timeout": 10,
+                                },
+                                {
+                                    "type": "command",
+                                    "command": "echo 'soft warning' >&2; exit 2",
+                                    "timeout": 10,
+                                },
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(hooks, "_SESSION_START_CACHE_FILE", cache_file):
+                note1 = hooks._run_session_start_hooks(root, mb.MCP_DIR)
+                self.assertEqual(counter.read_text(), "1")
+                self.assertIn("exited 2: soft warning", note1)
+
+                # Debounced on second call within TTL
+                note2 = hooks._run_session_start_hooks(root, mb.MCP_DIR)
+                self.assertEqual(note2, "")
+                self.assertEqual(counter.read_text(), "1")
+
+                # force=True bypasses TTL cache
+                hooks._run_session_start_hooks(root, mb.MCP_DIR, force=True)
+                self.assertEqual(counter.read_text(), "2")
 
     def test_pre_push_pass_cache_skips_repeat_on_same_tip_and_invalidates_on_new_tip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

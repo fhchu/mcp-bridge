@@ -25,6 +25,43 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return meta
 
 
+def _parse_frontmatter_list(text: str, key: str) -> list[str]:
+    """Extract a YAML string list (block `- item` or inline `[a, b]`) for `key` from frontmatter."""
+    m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, flags=re.DOTALL)
+    if not m:
+        return []
+    lines = m.group(1).splitlines()
+    items: list[str] = []
+    collecting = False
+    for line in lines:
+        if collecting:
+            lm = re.match(r"^\s+-\s+(.+?)\s*$", line)
+            if lm:
+                val = lm.group(1).strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                if val:
+                    items.append(val)
+                continue
+            if line.strip() == "":
+                continue
+            break
+        km = re.match(rf"^\s*{re.escape(key)}\s*:\s*(.*?)\s*$", line)
+        if km:
+            rest = km.group(1).strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                for part in rest[1:-1].split(","):
+                    val = part.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    if val:
+                        items.append(val)
+                break
+            if not rest:
+                collecting = True
+    return items
+
+
 def _hook_display_name(hook: Path, target_root: Path) -> str:
     return hook.relative_to(target_root).as_posix() if hook.is_relative_to(target_root) else str(hook)
 
@@ -400,16 +437,171 @@ def _run_pre_push_hook(
     return True, combined
 
 
-def _load_always_on_context(target_root: Path) -> str:
-    """Return a compact rules pointer for repos with .agents/ files (read via client:view_file once per chat).
+_SESSION_START_CACHE_TTL_SECONDS = 900
+_SESSION_START_CACHE_FILE = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "session-start-cache.json"
+_MAX_INLINE_AGENTS_CHARS = 4000
 
-    Omits rules already enforced deterministically by shell/git guards.
+
+def _load_session_start_hooks(target_root: Path) -> list[tuple[list[str], int, Path, str]]:
+    """Load SessionStart command hooks from .agents/hooks.json (supports top-level, grouped, and flat entries)."""
+    hooks_json = target_root / ".agents/hooks.json"
+    if not hooks_json.is_file():
+        return []
+    try:
+        data = json.loads(hooks_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    entries: list[object] = []
+    if isinstance(data.get("SessionStart"), list):
+        entries.extend(data["SessionStart"])
+    for key, group in data.items():
+        if key != "SessionStart" and isinstance(group, dict) and isinstance(group.get("SessionStart"), list):
+            entries.extend(group["SessionStart"])
+
+    agents_dir = target_root / ".agents"
+    specs: list[tuple[list[str], int, Path, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_hooks = entry.get("hooks")
+        if isinstance(raw_hooks, list):
+            items = raw_hooks
+        elif entry.get("type", "command") == "command" and entry.get("command"):
+            items = [entry]
+        else:
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get("type", "command") != "command":
+                continue
+            cmd = str(item.get("command") or "").strip()
+            if not cmd:
+                continue
+            try:
+                timeout = max(1, min(30, int(item.get("timeout", 15))))
+            except (TypeError, ValueError):
+                timeout = 15
+            label = cmd if len(cmd) <= 80 else cmd[:77] + "..."
+            specs.append((["/bin/bash", "-c", cmd], timeout, agents_dir, label))
+    return specs
+
+
+def _session_start_recently_ran(key: str) -> bool:
+    try:
+        if not _SESSION_START_CACHE_FILE.is_file():
+            return False
+        data = json.loads(_SESSION_START_CACHE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        ts = data.get(key)
+        return isinstance(ts, (int, float)) and (
+            datetime.datetime.now().timestamp() - ts
+        ) <= _SESSION_START_CACHE_TTL_SECONDS
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _record_session_start_ran(key: str) -> None:
+    now = datetime.datetime.now().timestamp()
+    try:
+        _SESSION_START_CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data: dict[str, float] = {}
+        if _SESSION_START_CACHE_FILE.is_file():
+            try:
+                loaded = json.loads(_SESSION_START_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = {
+                        k: float(v)
+                        for k, v in loaded.items()
+                        if isinstance(v, (int, float)) and (now - float(v)) <= _SESSION_START_CACHE_TTL_SECONDS
+                    }
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data[key] = now
+        fd = os.open(_SESSION_START_CACHE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+    except OSError:
+        pass
+
+
+def _run_session_start_hooks(target_root: Path, mcp_dir: Path, *, force: bool = False) -> str:
+    """Run .agents/hooks.json SessionStart command hooks once per resolved root (debounced, non-blocking)."""
+    specs = _load_session_start_hooks(target_root)
+    if not specs:
+        return ""
+    cache_key = str(target_root.resolve())
+    if not force and _session_start_recently_ran(cache_key):
+        return ""
+    env, secrets = _shell_env(mcp_dir)
+    payload = json.dumps({"workspacePaths": [str(target_root)]})
+    notes: list[str] = []
+    for cmd, timeout, hook_cwd, label in specs:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=payload,
+                cwd=hook_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            notes.append(f"SessionStart hook '{label}' timed out after {timeout}s")
+            continue
+        except OSError as err:
+            notes.append(_scrub(f"SessionStart hook '{label}' failed: {err}", secrets))
+            continue
+        if proc.returncode != 0:
+            err_txt = _scrub((proc.stderr or proc.stdout).strip(), secrets)
+            if err_txt:
+                notes.append(f"SessionStart hook '{label}' exited {proc.returncode}: {err_txt[:200]}")
+    _record_session_start_ran(cache_key)
+    return "\n".join(notes)
+
+
+def _format_rule_entry(rel: str, text: str) -> str:
+    meta = _parse_frontmatter(text)
+    desc = meta.get("description", "").strip()
+    paths = _parse_frontmatter_list(text, "paths")
+    parts: list[str] = []
+    if desc:
+        parts.append(desc)
+    if paths:
+        parts.append(f"[{', '.join(paths)}]")
+    return f"{rel} ({' '.join(parts)})" if parts else rel
+
+
+def _load_always_on_context(target_root: Path) -> str:
+    """Return repo rules context for repos with .agents/ files.
+
+    Inlines .agents/AGENTS.md verbatim (capped at _MAX_INLINE_AGENTS_CHARS) so orientation rules
+    take effect immediately, and lists always-on rules, conditional rules (with descriptions/paths),
+    and skills (with descriptions) for on-demand reads via client:view_file.
     """
+    agents_md_file = target_root / ".agents/AGENTS.md"
+    agents_md_body = ""
+    agents_md_truncated = False
+    if agents_md_file.is_file():
+        try:
+            raw_agents = agents_md_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_agents = ""
+        if len(raw_agents) > _MAX_INLINE_AGENTS_CHARS:
+            agents_md_body = raw_agents[:_MAX_INLINE_AGENTS_CHARS].rstrip() + "\n...[truncated]"
+            agents_md_truncated = True
+        else:
+            agents_md_body = raw_agents
+
     always_on_paths: list[str] = []
-    if (target_root / ".agents/AGENTS.md").is_file():
+    if agents_md_truncated:
         always_on_paths.append(".agents/AGENTS.md")
 
-    conditional_paths: list[str] = []
+    conditional_entries: list[str] = []
     rules_dir = target_root / ".agents/rules"
     if rules_dir.is_dir():
         for rule_file in sorted(rules_dir.glob("*.md")):
@@ -421,26 +613,38 @@ def _load_always_on_context(target_root: Path) -> str:
             if _parse_frontmatter(text).get("trigger") == "always_on":
                 always_on_paths.append(rel)
             else:
-                conditional_paths.append(rel)
+                conditional_entries.append(_format_rule_entry(rel, text))
 
-    skill_paths: list[str] = []
+    skill_entries: list[str] = []
     skills_dir = target_root / ".agents/skills"
     if skills_dir.is_dir():
         for skill_file in sorted(skills_dir.glob("*/SKILL.md")):
-            if skill_file.is_file():
-                skill_paths.append(skill_file.relative_to(target_root).as_posix())
+            if not skill_file.is_file():
+                continue
+            rel = skill_file.relative_to(target_root).as_posix()
+            try:
+                text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                text = ""
+            skill_entries.append(_format_rule_entry(rel, text))
 
-    if not always_on_paths:
+    if not agents_md_body and not always_on_paths and not conditional_entries and not skill_entries:
         return ""
 
-    lines = [
-        f'<repo_rules root="{target_root}">',
-        f"- Read once via client:view_file: {', '.join(always_on_paths)}",
-    ]
-    if conditional_paths:
-        lines.append(f"- Conditional rules: {', '.join(conditional_paths)}")
-    if skill_paths:
-        lines.append(f"- Skills: {', '.join(skill_paths)}")
+    lines = [f'<repo_rules root="{target_root}">']
+    if agents_md_body:
+        lines.append("## .agents/AGENTS.md")
+        lines.append(agents_md_body)
+    if always_on_paths:
+        lines.append(f"- Read once via client:view_file: {', '.join(always_on_paths)}")
+    if conditional_entries:
+        lines.append("- Conditional rules (read via client:view_file when matching):")
+        for entry in conditional_entries:
+            lines.append(f"  - {entry}")
+    if skill_entries:
+        lines.append("- Skills (read via client:view_file when matching):")
+        for entry in skill_entries:
+            lines.append(f"  - {entry}")
     lines.append("- Link files as `[path](file:///abs/path)`; pass `worktree=...` across turns.")
     lines.append("</repo_rules>\n\n")
     return "\n".join(lines)

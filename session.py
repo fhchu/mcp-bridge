@@ -1,12 +1,17 @@
 """Environment loading, git HTTPS token auth, secret scrubbing, and shared text/ref helpers."""
 
 import base64
+import datetime
+import json
 import os
 import re
 from pathlib import Path
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GUI_RUNNER_TOKEN")
-CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT", "GUI_RUNNER_SCRIPTS")
+CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT", "GUI_RUNNER_SCRIPTS", "MCP_AUDIT_LOG")
+
+_AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024
+_DEFAULT_AUDIT_LOG = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "audit.jsonl"
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -144,3 +149,56 @@ def _scrub(text: str, secrets: dict[str, str]) -> str:
         if secret:
             text = text.replace(secret, "[REDACTED]")
     return text
+
+
+def _audit_log_path(mcp_dir: Path) -> Path | None:
+    raw = os.environ.get("MCP_AUDIT_LOG", "").strip() or _load_mcp_config(mcp_dir).get("MCP_AUDIT_LOG", "").strip()
+    if raw.lower() in {"0", "false", "off", "none"}:
+        return None
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return _DEFAULT_AUDIT_LOG
+
+
+def _append_audit_log(
+    mcp_dir: Path,
+    *,
+    tool: str,
+    action: str,
+    repo: str,
+    worktree: str = "",
+    summary: str = "",
+    rules_injected: bool = False,
+    ok: bool = True,
+) -> None:
+    """Append one scrubbed JSONL audit record (best-effort; never raises on I/O errors)."""
+    log_path = _audit_log_path(mcp_dir)
+    if log_path is None:
+        return
+    try:
+        _, secrets = _mcp_env(mcp_dir)
+        clean_summary = _scrub(summary, secrets).replace("\n", " ")[:200]
+        record = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tool": tool,
+            "action": action,
+            "repo": _scrub(repo, secrets),
+            "worktree": worktree,
+            "summary": clean_summary,
+            "rules_injected": rules_injected,
+            "ok": ok,
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if log_path.is_file() and log_path.stat().st_size >= _AUDIT_LOG_MAX_BYTES:
+            tail = log_path.read_bytes()[-(_AUDIT_LOG_MAX_BYTES // 2) :]
+            nl = tail.find(b"\n")
+            trimmed = tail[nl + 1 :] if nl != -1 else tail
+            fd_trim = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd_trim, "wb") as fh_trim:
+                fh_trim.write(trimmed)
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
