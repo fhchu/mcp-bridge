@@ -1,6 +1,6 @@
 # Gemini Desktop vs. Antigravity (`agy`)
 
-`mcp-bridge` gives **Gemini desktop** near-`agy` workflow parity across local and GitHub repos **without spending `agy` quota**. For measured numbers from a reference repo dry run, see [agy-parity-benchmark.md](agy-parity-benchmark.md).
+`mcp-bridge` gives **Gemini desktop** near-`agy` workflow parity across local and GitHub repos **without spending `agy` quota**.
 
 ## Parity at a Glance
 
@@ -19,7 +19,7 @@
 
 ## Known Gaps vs. `agy`
 
-- **Independent code reviewer (unbridgeable gap):** Gemini desktop's `invoke_subagent` is not a true tool-using subagent — it has no MCP or local filesystem tools and runs a single ~23–30 s pass over whatever text the parent agent inlines. That creates a double penalty: every diff/file passes through the main conversation **twice** (burning 40k–80k+ tokens on larger diffs) while delivering weaker bug-catching depth (**25% (1/4) recall** vs. `agy`'s 4/4 in our dry run; see [agy-parity-benchmark.md](agy-parity-benchmark.md)). `mcp-bridge` therefore dropped its `review` tool — review changes directly in the main session or run external review gates outside `mcp-bridge`.
+- **Independent code reviewer (unbridgeable gap):** Gemini desktop's `invoke_subagent` is not a true tool-using subagent — it has no MCP or local filesystem tools and runs a single ~23–30 s pass over whatever text the parent agent inlines. That creates a double penalty: every diff/file passes through the main conversation **twice** (burning 40k–80k+ tokens on larger diffs) while delivering weaker bug-catching depth (**25% (1/4) recall** vs. `agy`'s 4/4 in our dry run). `mcp-bridge` therefore dropped its `review` tool — review changes directly in the main session or run external review gates outside `mcp-bridge`.
 - **Rules auto-loading (near-exact):** `mcp-bridge` inlines `.agents/AGENTS.md` verbatim (up to 4 KB) and lists `always_on` rules, conditional rules (with `description:` and `paths:`), and skills (with `description:`) across `shell`, `git`, `worktree`, and `pr`. Deduplication is in-memory per turn per resolved repo root (so every new chat, post-compaction turn, and secondary repo gets its own `<repo_rules>` automatically, while multiple calls to the same repo in one turn stay deduped). Pure Connected-Folder turns that never invoke `mcp-bridge` don't receive `<repo_rules>`.
 - **File-tool hooks & `Stop` hooks (platform boundary):** Connected Folders (`client:view_file`, `write_to_file`, `replace_file_content`) bypass `mcp-bridge`, and MCP has no `Stop` lifecycle event. Enforce hard invariants in `.githooks/pre-commit` or `pre-push` (which `mcp-bridge` runs). `SessionStart` hooks in `.agents/hooks.json` *are* executed (debounced on disk with a 15-minute TTL per resolved root, non-blocking) for filesystem setup like worktree asset syncing.
 

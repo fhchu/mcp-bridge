@@ -2,7 +2,7 @@
 
 Local stdio MCP server (`mcp_bridge.py`) that gives **Gemini desktop** near-**Antigravity (`agy`)** parity across your local and GitHub repos — without spending `agy` quota.
 
-Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, and hook gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and parity gaps (including why isolated subagent code reviews are unbridgeable), and [docs/agy-parity-benchmark.md](docs/agy-parity-benchmark.md) for the quantified scorecard and blind code-review dry run.
+Gemini desktop's **Connected Folders** (`client:*`) already handle reading, searching, editing, and viewing images. `mcp-bridge` fills the remaining host-environment, git/GitHub, and hook gaps. See [docs/gemini-desktop-vs-agy.md](docs/gemini-desktop-vs-agy.md) for Gemini desktop quirks and parity gaps (including why isolated subagent code reviews are unbridgeable).
 
 ## Tools (4)
 
