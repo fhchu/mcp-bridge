@@ -20,7 +20,7 @@ Set `REPO_ROOT` in `.env` or your environment to choose the default repo when `r
 - **Local path**: any git repo path (or any directory for `shell`).
 - **`owner/repo` slug** (`pr` tool): any GitHub repo your PAT can access, no local clone needed.
 
-All repo hooks and rules are capability-driven: `.agents/` rules (`<repo_rules>` pointer read once via `client:view_file`), matching `PreToolUse` entries from `.agents/hooks.json`, executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), and `.agents/bin/worktree.sh` run automatically wherever the target repo defines them. Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
+All repo hooks and rules are capability-driven: `.agents/AGENTS.md` (inlined up to 4 KB) plus rule/skill metadata (`<repo_rules>`, once per turn per repo), matching `PreToolUse` and debounced `SessionStart` entries from `.agents/hooks.json`, executable git hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`), and `.agents/bin/worktree.sh` run automatically wherever the target repo defines them. Tool calls are logged to a scrubbed JSONL audit log (`TMPDIR/mcp-bridge-logs/audit.jsonl`, override or disable via `MCP_AUDIT_LOG`). Secret hygiene (`GH_TOKEN` stripping/scrubbing, `.env`/key staging blocks, no force-push to `main`/`master`, no `agy`/`review.py`) stays on everywhere.
 
 ## Setup
 
@@ -46,15 +46,15 @@ Then add the MCP server in **Gemini desktop**:
 
 **Reloading**: Gemini desktop spawns a fresh `mcp-bridge` process on each new turn, so code edits auto-apply immediately. Reconnect `mcp-bridge` only when tool names or parameter schemas change.
 
-### Optional: macOS GUI Runner (`game/ui-gallery.sh`)
+### Optional: macOS GUI Runner
 
-Gemini desktop runs `mcp-bridge` inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC, so GUI-rendering tools (such as native Godot UI galleries) hang if launched directly inside `shell`. To run allowlisted `game/ui-gallery.sh` scripts transparently through `shell`, install the per-user `Aqua` LaunchAgent once from Terminal:
+Gemini desktop runs `mcp-bridge` inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC, so native GUI tools hang if launched directly inside `shell`. To run allowlisted scripts transparently through `shell`, set `GUI_RUNNER_SCRIPTS` in `.env` (colon-separated repo-relative paths) and install the per-user `Aqua` LaunchAgent once from Terminal:
 
 ```bash
 ./setup-gui-runner.sh
 ```
 
-This generates a `GUI_RUNNER_TOKEN` in `.env`, installs `~/Library/LaunchAgents/com.mcp-bridge.gui-runner.plist` listening only on `127.0.0.1` (`GUI_RUNNER_PORT`, default `18765`), and restricts execution strictly to `<git-repo>/game/ui-gallery.sh` inside your configured repo roots. Remove it anytime with `./setup-gui-runner.sh --uninstall`.
+This generates a `GUI_RUNNER_TOKEN` in `.env` and installs `~/Library/LaunchAgents/com.mcp-bridge.gui-runner.plist` listening only on `127.0.0.1` (`GUI_RUNNER_PORT`, default `18765`), restricted to `GUI_RUNNER_SCRIPTS` inside your configured repo roots. Remove it anytime with `./setup-gui-runner.sh --uninstall`.
 
 ## Dev & Tests
 

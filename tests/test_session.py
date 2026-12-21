@@ -116,11 +116,7 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.assertNotIn("_GH_BASIC_AUTH_B64", secrets3)
 
     def test_in_turn_rule_digest_dedup_is_thread_safe(self) -> None:
-        rule_cache = self.base / "rules-cache.json"
-        with (
-            mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()),
-            mock.patch.object(mb, "_RULE_CACHE_FILE", rule_cache),
-        ):
+        with mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 results = list(pool.map(lambda _: mb._claim_rule_digest("same-digest"), range(24)))
             self.assertEqual(results.count(True), 1)

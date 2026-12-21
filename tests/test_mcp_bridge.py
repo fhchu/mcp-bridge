@@ -125,11 +125,12 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertEqual(run_mock.call_args_list[0].args[0], ["git", "fetch", "--", "origin"])
         self.assertEqual(run_mock.call_args_list[1].args[0][:3], ["git", "worktree", "add"])
 
-    def test_repo_rules_injected_across_tools_with_ttl_cache_and_invalidation(self) -> None:
+    def test_repo_rules_injected_once_per_turn_per_repo_across_tools(self) -> None:
         (self.root / ".agents").mkdir(parents=True, exist_ok=True)
-        agents_md = self.root / ".agents/AGENTS.md"
-        agents_md.write_text("# Rules\nRead docs first.\n", encoding="utf-8")
-        rule_cache = self.root / "rules-cache.json"
+        (self.root / ".agents/AGENTS.md").write_text("# Rules\nRead docs first.\n", encoding="utf-8")
+        other_repo = self.root.parent / "other-repo"
+        (other_repo / ".agents").mkdir(parents=True, exist_ok=True)
+        (other_repo / ".agents/AGENTS.md").write_text("# Other Repo\nOther rules.\n", encoding="utf-8")
         ss_cache = self.root / "ss-cache.json"
         audit_log = self.root / "audit.jsonl"
         # Restore real _maybe_prepend_context for this test
@@ -137,7 +138,6 @@ class GitAndSubprocessTests(unittest.TestCase):
         try:
             with (
                 mock.patch.object(mb, "_SENT_RULE_DIGESTS", set()),
-                mock.patch.object(mb, "_RULE_CACHE_FILE", rule_cache),
                 mock.patch.object(hooks, "_SESSION_START_CACHE_FILE", ss_cache),
                 mock.patch.object(session, "_DEFAULT_AUDIT_LOG", audit_log),
             ):
@@ -145,24 +145,27 @@ class GitAndSubprocessTests(unittest.TestCase):
                 self.assertIn("<repo_rules", out1)
                 self.assertIn("Read docs first.", out1)
 
-                # Simulate fresh stdio process per turn (in-memory set empty, disk cache still warm)
-                mb._SENT_RULE_DIGESTS.clear()
+                # Same turn, same repo -> deduped
                 out2 = mb.shell("echo again")
                 self.assertNotIn("<repo_rules", out2)
 
-                # Updating AGENTS.md changes the digest and immediately re-injects on git/pr/shell
-                agents_md.write_text("# Rules\nUpdated orientation.\n", encoding="utf-8")
+                # Same turn, different repo -> gets its own <repo_rules>
+                out_other = mb.shell("echo other", repo=str(other_repo))
+                self.assertIn("Other rules.", out_other)
+
+                # New turn (fresh process -> empty in-memory set) -> re-injects on git/shell/pr
                 mb._SENT_RULE_DIGESTS.clear()
                 with mock.patch.object(mb, "_run", return_value="exit_code=0\nfetched"):
                     out3 = mb.git(action="fetch")
                 self.assertIn("<repo_rules", out3)
-                self.assertIn("Updated orientation.", out3)
+                self.assertIn("Read docs first.", out3)
 
             lines = [json.loads(ln) for ln in audit_log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(lines), 3)
+            self.assertEqual(len(lines), 4)
             self.assertEqual((lines[0]["tool"], lines[0]["rules_injected"], lines[0]["ok"]), ("shell", True, True))
             self.assertEqual((lines[1]["tool"], lines[1]["rules_injected"], lines[1]["ok"]), ("shell", False, True))
-            self.assertEqual((lines[2]["tool"], lines[2]["rules_injected"], lines[2]["ok"]), ("git", True, True))
+            self.assertEqual((lines[2]["tool"], lines[2]["rules_injected"], lines[2]["ok"]), ("shell", True, True))
+            self.assertEqual((lines[3]["tool"], lines[3]["rules_injected"], lines[3]["ok"]), ("git", True, True))
         finally:
             self._patches[1].start()
 

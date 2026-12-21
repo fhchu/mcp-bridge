@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Local stdio MCP server for git repos, GitHub PRs, and host tooling (4 capability-driven tools)."""
 
-import datetime
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -52,39 +50,13 @@ BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 
 _SENT_RULE_DIGESTS: set[str] = set()
 _SENT_RULE_LOCK = threading.Lock()
-_RULE_CACHE_TTL_SECONDS = 900
-_RULE_CACHE_FILE = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "rules-cache.json"
 
 
 def _claim_rule_digest(digest: str) -> bool:
-    now = datetime.datetime.now().timestamp()
     with _SENT_RULE_LOCK:
         if digest in _SENT_RULE_DIGESTS:
             return False
-        data: dict[str, float] = {}
-        if _RULE_CACHE_FILE.is_file():
-            try:
-                loaded = json.loads(_RULE_CACHE_FILE.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = {
-                        k: float(v)
-                        for k, v in loaded.items()
-                        if isinstance(v, (int, float)) and (now - float(v)) <= _RULE_CACHE_TTL_SECONDS
-                    }
-            except (OSError, json.JSONDecodeError):
-                data = {}
-        if digest in data:
-            _SENT_RULE_DIGESTS.add(digest)
-            return False
         _SENT_RULE_DIGESTS.add(digest)
-        data[digest] = now
-        try:
-            _RULE_CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(_RULE_CACHE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
-        except OSError:
-            pass
         return True
 
 
