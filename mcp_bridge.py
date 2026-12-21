@@ -46,7 +46,6 @@ REPOS_SEARCH_DIRS = _default_repos_search_dirs()
 _GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 BLOCKED_PREFIXES = (".git",)
-BLOCKED_NAMES = {".env", "build.env"}
 BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
 
 _SENT_RULE_DIGESTS: set[str] = set()
@@ -78,7 +77,7 @@ def _check_blocked_path(rel: Path, suffix: str) -> str | None:
     for prefix in BLOCKED_PREFIXES:
         if rel_str == prefix or rel_str.startswith(prefix + "/"):
             return f"Access blocked for {prefix}"
-    if any(part.startswith(".env") or part in BLOCKED_NAMES for part in parts):
+    if any(part.startswith(".env") or part.endswith(".env") for part in parts):
         return "Access blocked for env/secret file"
     if suffix.lower() in BLOCKED_SUFFIXES:
         return "Access blocked for key/cert file"
@@ -189,8 +188,6 @@ def _resolve_git_root(
     cleaned = repo.strip()
     if not cleaned or cleaned == REPO_ROOT.name:
         return _resolve_worktree(REPO_ROOT, worktree)
-    if cleaned == MCP_DIR.name:
-        return _resolve_worktree(MCP_DIR, worktree)
 
     candidate: Path | None = None
     raw_path = Path(cleaned).expanduser()
@@ -231,7 +228,7 @@ def _resolve_github_target(repo: str = "", worktree: str = "") -> tuple[Path | N
     cleaned = repo.strip()
     if (
         cleaned
-        and cleaned not in {REPO_ROOT.name, MCP_DIR.name}
+        and cleaned != REPO_ROOT.name
         and _GITHUB_SLUG_RE.fullmatch(cleaned)
         and not Path(cleaned).expanduser().is_dir()
     ):

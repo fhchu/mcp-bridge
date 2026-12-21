@@ -102,30 +102,6 @@ class AlwaysOnContextTests(unittest.TestCase):
 
 
 class GitHooksWorkflowTests(unittest.TestCase):
-    def test_no_pkill_hook_enforced_in_shell(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            hooks_dir = root / ".agents/hooks"
-            hooks_dir.mkdir(parents=True)
-            (hooks_dir / "no-pkill.py").write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "cmd = json.load(sys.stdin)['toolCall']['args']['CommandLine']\n"
-                "if 'pkill' in cmd:\n"
-                "    print(json.dumps({'decision': 'deny', 'reason': 'Blocked: no pkill'}))\n"
-                "else:\n"
-                "    print(json.dumps({'decision': 'allow'}))\n",
-                encoding="utf-8",
-            )
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                blocked = mb.shell("pkill -f dev.sh")
-                self.assertEqual(blocked, "Blocked: no pkill")
-                allowed = mb.shell("echo ok")
-                self.assertIn("exit_code=0\nok", allowed)
-
     def test_pre_commit_hook_runs_after_staging_avoids_double_run_and_scrubs_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

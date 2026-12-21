@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import github_api as _gh
@@ -100,12 +99,9 @@ def _resolve_git_hook(target_root: Path, hook_name: str) -> Path | None:
 def _load_pre_tool_use_hooks(
     target_root: Path, tool_name: str = "run_command"
 ) -> tuple[list[tuple[list[str], int, Path, str]], str]:
-    """Load matching PreToolUse command hooks from .agents/hooks.json (or legacy no-pkill.py fallback)."""
+    """Load matching PreToolUse command hooks from .agents/hooks.json."""
     hooks_json = target_root / ".agents/hooks.json"
     if not hooks_json.is_file():
-        legacy = target_root / ".agents/hooks/no-pkill.py"
-        if legacy.is_file():
-            return [([sys.executable, str(legacy)], 15, target_root, ".agents/hooks/no-pkill.py")], ""
         return [], ""
 
     try:
@@ -214,7 +210,7 @@ def _run_pre_tool_use_hooks(
     *,
     tool_name: str = "run_command",
 ) -> tuple[bool, str]:
-    """Run matching PreToolUse hooks from .agents/hooks.json (or legacy no-pkill.py) via Antigravity's JSON contract."""
+    """Run matching PreToolUse hooks from .agents/hooks.json via Antigravity's JSON contract."""
     specs, load_err = _load_pre_tool_use_hooks(target_root, tool_name=tool_name)
     if load_err:
         return False, load_err
@@ -611,7 +607,7 @@ def _run_pre_push_hook(
 def _load_always_on_context(target_root: Path) -> str:
     """Return a compact rules pointer for repos with .agents/ files (read via client:view_file once per chat).
 
-    Omits rules already enforced deterministically by shell/git guards (review.py/agy, ui-gallery.sh).
+    Omits rules already enforced deterministically by shell/git guards.
     """
     always_on_paths: list[str] = []
     if (target_root / ".agents/AGENTS.md").is_file():
