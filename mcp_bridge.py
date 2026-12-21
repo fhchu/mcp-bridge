@@ -377,7 +377,8 @@ def shell(
     _runner._prune_shell_jobs()
     env, secrets = _session._shell_env(MCP_DIR)
     jid = uuid.uuid4().hex[:10]
-    gui_call = _gui._parse_ui_gallery_invocation(cleaned, run_cwd, root)
+    gui_scripts = _gui._gui_runner_scripts(MCP_DIR)
+    gui_call = _gui._parse_gui_invocation(cleaned, run_cwd, root, gui_scripts) if gui_scripts else None
     gui_token = _gui._gui_runner_token(MCP_DIR) if gui_call is not None else ""
     if gui_call is not None and gui_token:
         gui_script, gui_args = gui_call
@@ -385,6 +386,7 @@ def shell(
             jid,
             gui_script,
             gui_args,
+            cwd=run_cwd,
             token=gui_token,
             port=_gui._gui_runner_port(MCP_DIR),
             mcp_dir=MCP_DIR,

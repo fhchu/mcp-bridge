@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Optional macOS Aqua LaunchAgent + loopback client for running allowlisted GUI UI gallery scripts.
+"""Optional macOS Aqua LaunchAgent + loopback client for running allowlisted GUI scripts.
 
 Gemini desktop runs mcp-bridge inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC,
-preventing native GUI renderers (such as Godot) from drawing frames. This module provides:
+preventing native GUI renderers (such as Godot or headed browsers) from drawing frames. This module provides:
   1. A minimal loopback-only HTTP daemon (`127.0.0.1`) intended to run as a per-user `Aqua` LaunchAgent,
-     authenticated by a shared `GUI_RUNNER_TOKEN` from `.env` and strictly allowlisted to
-     `<git-repo-root>/game/ui-gallery.sh` inside configured repo roots.
+     authenticated by a shared `GUI_RUNNER_TOKEN` from `.env` and allowlisted to repo-relative scripts
+     configured via `GUI_RUNNER_SCRIPTS` inside configured repo roots.
   2. A `_GuiJob` client matching `shell_runner._ShellJob` so `mcp_bridge.shell` transparently routes
-     `game/ui-gallery.sh` invocations without adding new MCP tools or changing tool schemas.
+     allowlisted GUI script invocations without adding new MCP tools or changing tool schemas.
 """
 
 import hmac
@@ -37,7 +37,6 @@ MAX_GUI_RUNNER_TIMEOUT = 180
 MAX_BODY_BYTES = 16_384
 TOKEN_HEADER = "X-MCP-Bridge-Token"
 
-_UI_GALLERY_REL = Path("game/ui-gallery.sh")
 _DISALLOWED_SHELL_CHARS = ("\n", "\r", ";", "&", "|", "<", ">", "`", "$", "(", ")")
 _SHELL_WRAPPERS = {"bash", "sh", "/bin/bash", "/bin/sh"}
 
@@ -68,6 +67,28 @@ def _gui_runner_port(mcp_dir: Path = MCP_DIR) -> int:
     return port if 1 <= port <= 65535 else DEFAULT_GUI_RUNNER_PORT
 
 
+def _gui_runner_scripts(mcp_dir: Path = MCP_DIR) -> list[Path]:
+    """Return normalized repo-relative script paths configured via `GUI_RUNNER_SCRIPTS` (comma-separated)."""
+    raw = (
+        os.environ.get("GUI_RUNNER_SCRIPTS", "").strip()
+        or _session._load_mcp_config(mcp_dir).get("GUI_RUNNER_SCRIPTS", "").strip()
+    )
+    if not raw:
+        return []
+    scripts: list[Path] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip()
+        if not cleaned or "\x00" in cleaned:
+            continue
+        p = Path(cleaned)
+        if p.is_absolute() or ".." in p.parts:
+            continue
+        norm = Path(*p.parts)
+        if norm not in scripts:
+            scripts.append(norm)
+    return scripts
+
+
 def _default_allowed_roots(mcp_dir: Path = MCP_DIR) -> list[Path]:
     cfg = _session._load_mcp_config(mcp_dir)
     roots: list[Path] = []
@@ -93,10 +114,15 @@ def _default_allowed_roots(mcp_dir: Path = MCP_DIR) -> list[Path]:
     return deduped
 
 
-def _parse_ui_gallery_invocation(
-    command: str, run_cwd: Path, root: Path
+def _parse_gui_invocation(
+    command: str,
+    run_cwd: Path,
+    root: Path,
+    allowed_scripts: list[Path],
 ) -> tuple[Path, list[str]] | None:
-    """Return `(script_path, resolved_args)` if `command` is a standalone `<root>/game/ui-gallery.sh` call."""
+    """Return `(script_path, args)` if `command` is a standalone invocation of an allowlisted repo script."""
+    if not allowed_scripts:
+        return None
     cleaned = command.strip()
     if not cleaned or any(ch in cleaned for ch in _DISALLOWED_SHELL_CHARS):
         return None
@@ -119,27 +145,13 @@ def _parse_ui_gallery_invocation(
 
     raw_script = Path(script_tok).expanduser()
     script = (raw_script if raw_script.is_absolute() else run_cwd / raw_script).resolve()
-    expected = (root / _UI_GALLERY_REL).resolve()
-    if script != expected or not script.is_file():
+    if not script.is_file():
         return None
 
-    def _resolve_path_arg(tok: str) -> str | None:
-        if not tok or tok.startswith("-"):
-            return None
-        raw_arg = Path(tok).expanduser()
-        return str((raw_arg if raw_arg.is_absolute() else run_cwd / raw_arg).resolve())
-
-    if not pos_args:
-        return script, []
-    if len(pos_args) == 1:
-        resolved_out = _resolve_path_arg(pos_args[0])
-        return (script, [resolved_out]) if resolved_out is not None else None
-    if len(pos_args) == 3 and pos_args[0] == "--shots":
-        resolved_shots = _resolve_path_arg(pos_args[1])
-        resolved_out = _resolve_path_arg(pos_args[2])
-        if resolved_shots is None or resolved_out is None:
-            return None
-        return script, ["--shots", resolved_shots, resolved_out]
+    for rel in allowed_scripts:
+        expected = (root / rel).resolve()
+        if script == expected:
+            return script, pos_args
     return None
 
 
@@ -159,12 +171,16 @@ def _git_toplevel(path: Path) -> Path | None:
     return Path(proc.stdout.strip()).resolve()
 
 
-def _validate_gallery_request(
+def _validate_gui_request(
     script_raw: Any,
     args_raw: Any,
+    cwd_raw: Any,
     allowed_roots: list[Path],
-) -> tuple[Path, list[str]]:
-    """Strictly validate an incoming `/run-ui-gallery` request against the server-side allowlist."""
+    allowed_scripts: list[Path],
+) -> tuple[Path, list[str], Path]:
+    """Validate an incoming `/run` request against configured repo roots and allowlisted script paths."""
+    if not allowed_scripts:
+        raise PermissionError("No GUI scripts configured in GUI_RUNNER_SCRIPTS")
     if not isinstance(script_raw, str) or not script_raw.strip() or "\x00" in script_raw:
         raise PermissionError("script must be a non-empty path string")
     raw_path = Path(script_raw).expanduser()
@@ -172,8 +188,6 @@ def _validate_gallery_request(
         raise PermissionError("script must be an absolute path")
 
     script = raw_path.resolve()
-    if script.name != "ui-gallery.sh" or script.parent.name != "game":
-        raise PermissionError("Only <git-repo>/game/ui-gallery.sh is allowlisted")
     if not script.is_file() or not os.access(script, os.X_OK):
         raise PermissionError(f"Allowlisted script does not exist or is not executable: {script}")
 
@@ -182,42 +196,37 @@ def _validate_gallery_request(
         raise PermissionError(f"Script path is outside allowed repo roots: {script}")
 
     toplevel = _git_toplevel(script.parent)
-    if toplevel is None or toplevel != script.parent.parent.resolve():
-        raise PermissionError(f"Script must live at <git-toplevel>/game/ui-gallery.sh: {script}")
+    if toplevel is None or not script.is_relative_to(toplevel):
+        raise PermissionError(f"Script must live inside a git repository: {script}")
+
+    rel_script = script.relative_to(toplevel)
+    if rel_script not in allowed_scripts:
+        raise PermissionError(f"Script '{rel_script.as_posix()}' is not in GUI_RUNNER_SCRIPTS")
 
     if args_raw is None:
         args_list: list[str] = []
-    elif isinstance(args_raw, list) and all(isinstance(a, str) for a in args_raw):
+    elif isinstance(args_raw, list) and all(isinstance(a, str) and "\x00" not in a for a in args_raw):
         args_list = list(args_raw)
     else:
         raise ValueError("args must be a list of strings")
 
-    tmp_root = Path("/tmp").resolve()
+    if cwd_raw is None or (isinstance(cwd_raw, str) and not cwd_raw.strip()):
+        run_cwd = script.parent
+    elif isinstance(cwd_raw, str) and "\x00" not in cwd_raw:
+        raw_cwd = Path(cwd_raw).expanduser()
+        if not raw_cwd.is_absolute():
+            raise PermissionError("cwd must be an absolute path")
+        run_cwd = raw_cwd.resolve()
+        if not run_cwd.is_dir():
+            raise PermissionError(f"cwd does not exist: {run_cwd}")
+        if not run_cwd.is_relative_to(toplevel):
+            raise PermissionError(f"cwd escapes repo boundary: {run_cwd}")
+        if run_cwd == toplevel / ".git" or run_cwd.is_relative_to(toplevel / ".git"):
+            raise PermissionError(f"cwd cannot target .git: {run_cwd}")
+    else:
+        raise ValueError("cwd must be a path string")
 
-    def _validate_bounded_path(raw: str, label: str) -> Path:
-        arg = raw.strip()
-        if not arg or "\x00" in arg or arg.startswith("-"):
-            raise PermissionError(f"Invalid gallery {label}: {raw}")
-        path = Path(arg).expanduser()
-        path = (script.parent / path).resolve() if not path.is_absolute() else path.resolve()
-        if not (path.is_relative_to(toplevel) or path.is_relative_to(tmp_root)):
-            raise PermissionError(f"{label.capitalize()} escapes repo/tmp boundary: {path}")
-        if path == toplevel / ".git" or path.is_relative_to(toplevel / ".git"):
-            raise PermissionError(f"{label.capitalize()} cannot target .git: {path}")
-        return path
-
-    if not args_list:
-        return script, []
-    if len(args_list) == 1:
-        out_path = _validate_bounded_path(args_list[0], "output directory")
-        return script, [str(out_path)]
-    if len(args_list) == 3 and args_list[0] == "--shots":
-        shots_path = _validate_bounded_path(args_list[1], "shots script")
-        if shots_path.suffix != ".gd" or not shots_path.is_file():
-            raise PermissionError(f"Shots script must be an existing .gd file: {shots_path}")
-        out_path = _validate_bounded_path(args_list[2], "output directory")
-        return script, ["--shots", str(shots_path), str(out_path)]
-    raise PermissionError("Allowed args: [], [<out_dir>], or [--shots, <script.gd>, <out_dir>]")
+    return script, args_list, run_cwd
 
 
 def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
@@ -244,15 +253,16 @@ def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str
     return env, secrets
 
 
-def _execute_ui_gallery(
+def _execute_gui_script(
     script: Path,
     args: list[str],
+    cwd: Path,
     mcp_dir: Path = MCP_DIR,
     *,
     timeout: int = DEFAULT_GUI_RUNNER_TIMEOUT,
     job_id: str = "",
 ) -> tuple[int, str]:
-    """Run the validated `game/ui-gallery.sh` serialized inside the LaunchAgent GUI session."""
+    """Run a validated GUI script serialized inside the LaunchAgent GUI session."""
     env, secrets = _runner_subprocess_env(mcp_dir)
     with _RUN_LOCK:
         if job_id:
@@ -263,7 +273,7 @@ def _execute_ui_gallery(
         try:
             proc = subprocess.Popen(
                 [str(script), *args],
-                cwd=script.parent,
+                cwd=cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -347,10 +357,14 @@ class GuiRunnerServer(ThreadingHTTPServer):
         *,
         token: str,
         allowed_roots: list[Path],
+        allowed_scripts: list[Path] | None = None,
         mcp_dir: Path = MCP_DIR,
     ) -> None:
         self.expected_token = token
         self.allowed_roots = allowed_roots
+        self.allowed_scripts = (
+            list(allowed_scripts) if allowed_scripts is not None else _gui_runner_scripts(mcp_dir)
+        )
         self.mcp_dir = mcp_dir
         super().__init__(server_address, _GuiRunnerHandler)
 
@@ -421,15 +435,17 @@ class _GuiRunnerHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"cancelled": cancelled})
             return
 
-        if self.path != "/run-ui-gallery":
+        if self.path != "/run":
             self._send_json(404, {"error": "Not found"})
             return
 
         try:
-            script, args = _validate_gallery_request(
+            script, args, run_cwd = _validate_gui_request(
                 body.get("script"),
                 body.get("args", []),
+                body.get("cwd"),
                 self.server.allowed_roots,
+                self.server.allowed_scripts,
             )
         except PermissionError as err:
             self._send_json(403, {"error": str(err)})
@@ -449,9 +465,10 @@ class _GuiRunnerHandler(BaseHTTPRequestHandler):
         if not isinstance(job_id, str):
             job_id = ""
 
-        rc, out = _execute_ui_gallery(
+        rc, out = _execute_gui_script(
             script,
             args,
+            run_cwd,
             self.server.mcp_dir,
             timeout=timeout,
             job_id=job_id,
@@ -472,6 +489,7 @@ class _GuiJob:
         script: Path,
         args: list[str],
         *,
+        cwd: Path | None = None,
         token: str,
         port: int,
         mcp_dir: Path,
@@ -481,6 +499,7 @@ class _GuiJob:
         self.job_id = job_id
         self.script = script
         self.args = args
+        self.cwd = cwd if cwd is not None else script.parent
         self._token = token
         self._port = port
         self._mcp_dir = mcp_dir
@@ -499,11 +518,12 @@ class _GuiJob:
         self._worker.start()
 
     def _run(self) -> None:
-        url = f"http://{DEFAULT_GUI_RUNNER_HOST}:{self._port}/run-ui-gallery"
+        url = f"http://{DEFAULT_GUI_RUNNER_HOST}:{self._port}/run"
         payload = json.dumps(
             {
                 "script": str(self.script),
                 "args": self.args,
+                "cwd": str(self.cwd),
                 "timeout": self._timeout,
                 "job_id": self.job_id,
             }
@@ -596,15 +616,18 @@ def main() -> int:
         return 1
     port = _gui_runner_port(MCP_DIR)
     allowed_roots = _default_allowed_roots(MCP_DIR)
+    allowed_scripts = _gui_runner_scripts(MCP_DIR)
     server = GuiRunnerServer(
         (DEFAULT_GUI_RUNNER_HOST, port),
         token=token,
         allowed_roots=allowed_roots,
+        allowed_scripts=allowed_scripts,
         mcp_dir=MCP_DIR,
     )
     sys.stderr.write(
         f"[gui-runner] listening on http://{DEFAULT_GUI_RUNNER_HOST}:{port} "
-        f"(pid={os.getpid()}, allowed_roots={[str(r) for r in allowed_roots]})\n"
+        f"(pid={os.getpid()}, allowed_roots={[str(r) for r in allowed_roots]}, "
+        f"allowed_scripts={[p.as_posix() for p in allowed_scripts]})\n"
     )
     sys.stderr.flush()
 

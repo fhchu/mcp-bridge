@@ -40,130 +40,118 @@ class GuiRunnerParsingAndAllowlistTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
-        self.repo = self.base / "my-game"
+        self.repo = self.base / "my-app"
         _init_git_repo(self.repo)
-        self.game_dir = self.repo / "game"
-        self.script = self.game_dir / "ui-gallery.sh"
+        self.scripts_dir = self.repo / "scripts"
+        self.script = self.scripts_dir / "render.sh"
         _write_executable(self.script, "#!/usr/bin/env bash\necho ok\n")
+        self.allowed_scripts = [Path("scripts/render.sh")]
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_parse_invocation_accepts_standalone_ui_gallery_forms(self) -> None:
+    def test_parse_invocation_accepts_standalone_allowlisted_scripts(self) -> None:
         self.assertEqual(
-            gui_runner._parse_ui_gallery_invocation("./ui-gallery.sh", self.game_dir, self.repo),
+            gui_runner._parse_gui_invocation("./render.sh", self.scripts_dir, self.repo, self.allowed_scripts),
             (self.script, []),
         )
         self.assertEqual(
-            gui_runner._parse_ui_gallery_invocation("./game/ui-gallery.sh", self.repo, self.repo),
+            gui_runner._parse_gui_invocation("./scripts/render.sh", self.repo, self.repo, self.allowed_scripts),
             (self.script, []),
         )
         self.assertEqual(
-            gui_runner._parse_ui_gallery_invocation("bash ./ui-gallery.sh build/out", self.game_dir, self.repo),
-            (self.script, [str((self.game_dir / "build/out").resolve())]),
+            gui_runner._parse_gui_invocation(
+                "bash ./render.sh build/out", self.scripts_dir, self.repo, self.allowed_scripts
+            ),
+            (self.script, ["build/out"]),
         )
         self.assertEqual(
-            gui_runner._parse_ui_gallery_invocation(f"{self.script} /tmp/custom_gallery", self.repo, self.repo),
-            (self.script, [str(Path("/tmp/custom_gallery").resolve())]),
-        )
-        self.assertEqual(
-            gui_runner._parse_ui_gallery_invocation(
-                "bash ./ui-gallery.sh --shots scratch/check.gd /tmp/one_off",
-                self.game_dir,
+            gui_runner._parse_gui_invocation(
+                f"{self.script} --shots scratch/check.gd /tmp/out",
                 self.repo,
+                self.repo,
+                self.allowed_scripts,
             ),
-            (
-                self.script,
-                [
-                    "--shots",
-                    str((self.game_dir / "scratch/check.gd").resolve()),
-                    str(Path("/tmp/one_off").resolve()),
-                ],
-            ),
+            (self.script, ["--shots", "scratch/check.gd", "/tmp/out"]),
+        )
+        self.assertIsNone(
+            gui_runner._parse_gui_invocation("./render.sh", self.scripts_dir, self.repo, [])
         )
 
-    def test_parse_invocation_rejects_chaining_redirects_flags_and_other_scripts(self) -> None:
-        other = self.game_dir / "other.sh"
+    def test_parse_invocation_rejects_chaining_redirects_and_unlisted_scripts(self) -> None:
+        other = self.scripts_dir / "other.sh"
         _write_executable(other, "#!/usr/bin/env bash\necho no\n")
         for cmd in (
-            "./ui-gallery.sh && echo hi",
-            "./ui-gallery.sh; id",
-            "./ui-gallery.sh | cat",
-            "./ui-gallery.sh > /tmp/out",
-            "./ui-gallery.sh $(whoami)",
-            "./ui-gallery.sh `id`",
-            "./ui-gallery.sh --flag",
-            "./ui-gallery.sh --shots",
-            "./ui-gallery.sh --shots check.gd",
-            "./ui-gallery.sh --shots --bad /tmp/out",
-            "./ui-gallery.sh --shots check.gd --bad",
-            "./ui-gallery.sh dir1 dir2",
-            "bash -c ./ui-gallery.sh",
+            "./render.sh && echo hi",
+            "./render.sh; id",
+            "./render.sh | cat",
+            "./render.sh > /tmp/out",
+            "./render.sh $(whoami)",
+            "./render.sh `id`",
+            "bash -c ./render.sh",
             "./other.sh",
-            "ui-gallery.sh",
+            "render.sh",
         ):
             with self.subTest(cmd=cmd):
-                self.assertIsNone(gui_runner._parse_ui_gallery_invocation(cmd, self.game_dir, self.repo))
+                self.assertIsNone(
+                    gui_runner._parse_gui_invocation(cmd, self.scripts_dir, self.repo, self.allowed_scripts)
+                )
 
-    def test_validate_gallery_request_enforces_path_git_root_and_args(self) -> None:
-        script, args = gui_runner._validate_gallery_request(
+    def test_validate_gui_request_enforces_roots_allowlist_git_repo_and_cwd(self) -> None:
+        script, args, run_cwd = gui_runner._validate_gui_request(
             str(self.script),
-            [str(self.repo / "game/build/ui_gallery")],
+            ["--flag", "build/out"],
+            str(self.repo),
             [self.base],
+            self.allowed_scripts,
         )
         self.assertEqual(script, self.script)
-        self.assertEqual(args, [str((self.repo / "game/build/ui_gallery").resolve())])
+        self.assertEqual(args, ["--flag", "build/out"])
+        self.assertEqual(run_cwd, self.repo)
+
+        # Empty allowlist
+        with self.assertRaises(PermissionError):
+            gui_runner._validate_gui_request(str(self.script), [], None, [self.base], [])
 
         # Outside allowed_roots
         with self.assertRaises(PermissionError):
-            gui_runner._validate_gallery_request(str(self.script), [], [self.base / "other-root"])
+            gui_runner._validate_gui_request(
+                str(self.script), [], None, [self.base / "other-root"], self.allowed_scripts
+            )
 
-        # Non-git directory with a fake game/ui-gallery.sh
-        non_git = self.base / "not-a-repo/game/ui-gallery.sh"
+        # Non-git directory
+        non_git = self.base / "not-a-repo/scripts/render.sh"
         _write_executable(non_git, "#!/usr/bin/env bash\necho fake\n")
         with self.assertRaises(PermissionError):
-            gui_runner._validate_gallery_request(str(non_git), [], [self.base])
+            gui_runner._validate_gui_request(str(non_git), [], None, [self.base], self.allowed_scripts)
 
-        # Wrong script name
-        other = self.game_dir / "evil.sh"
+        # Unlisted script inside repo
+        other = self.scripts_dir / "evil.sh"
         _write_executable(other, "#!/usr/bin/env bash\n")
         with self.assertRaises(PermissionError):
-            gui_runner._validate_gallery_request(str(other), [], [self.base])
+            gui_runner._validate_gui_request(str(other), [], None, [self.base], self.allowed_scripts)
 
-        # Valid --shots invocation with existing .gd file inside repo
-        scratch_gd = self.repo / "game/build/check_shot.gd"
-        scratch_gd.parent.mkdir(parents=True, exist_ok=True)
-        scratch_gd.write_text("extends RefCounted\n", encoding="utf-8")
-        script, args = gui_runner._validate_gallery_request(
-            str(self.script),
-            ["--shots", str(scratch_gd), "/tmp/one_off_out"],
-            [self.base],
-        )
-        self.assertEqual(script, self.script)
-        self.assertEqual(
-            args,
-            ["--shots", str(scratch_gd.resolve()), str(Path("/tmp/one_off_out").resolve())],
-        )
-
-        # Escaping output directory, .git target, invalid --shots script, or unknown flag
-        non_gd = self.repo / "game/build/not_gd.txt"
-        non_gd.write_text("hi\n", encoding="utf-8")
-        outside_gd = self.base / "outside.gd"
-        outside_gd.write_text("extends RefCounted\n", encoding="utf-8")
-        for bad_args in (
-            [str(self.base / "outside")],
-            [str(self.repo / ".git/hooks")],
-            ["--bad"],
-            ["a", "b"],
-            ["--shots", str(self.repo / "game/build/missing.gd"), "/tmp/out"],
-            ["--shots", str(non_gd), "/tmp/out"],
-            ["--shots", str(outside_gd), "/tmp/out"],
-            ["--shots", str(scratch_gd), str(self.base / "outside")],
-            ["--shots", str(scratch_gd), str(self.repo / ".git/hooks")],
-        ):
-            with self.subTest(bad_args=bad_args):
+        # Escaping cwd or .git cwd
+        for bad_cwd in (str(self.base), str(self.repo / ".git"), "relative/dir"):
+            with self.subTest(bad_cwd=bad_cwd):
                 with self.assertRaises(PermissionError):
-                    gui_runner._validate_gallery_request(str(self.script), bad_args, [self.base])
+                    gui_runner._validate_gui_request(
+                        str(self.script), [], bad_cwd, [self.base], self.allowed_scripts
+                    )
+
+    def test_gui_runner_scripts_parses_config_and_rejects_traversal(self) -> None:
+        mcp_dir = self.base / "mcp"
+        mcp_dir.mkdir()
+        (mcp_dir / ".env").write_text(
+            "GUI_RUNNER_SCRIPTS=scripts/render.sh, ../escape.sh, /abs/bad.sh, tools/snap.sh\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GUI_RUNNER_SCRIPTS", None)
+            self.assertEqual(
+                gui_runner._gui_runner_scripts(mcp_dir),
+                [Path("scripts/render.sh"), Path("tools/snap.sh")],
+            )
 
 
 class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
@@ -174,13 +162,13 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.mcp_dir.mkdir()
         self.token = "test_gui_runner_secret_token_abc123"
         (self.mcp_dir / ".env").write_text(
-            f"GH_TOKEN=ghp_super_secret\nGUI_RUNNER_TOKEN={self.token}\n",
+            f"GH_TOKEN=ghp_super_secret\nGUI_RUNNER_TOKEN={self.token}\nGUI_RUNNER_SCRIPTS=scripts/render.sh\n",
             encoding="utf-8",
         )
         self.repo = self.base / "demo-repo"
         _init_git_repo(self.repo)
-        self.game_dir = self.repo / "game"
-        self.script = self.game_dir / "ui-gallery.sh"
+        self.scripts_dir = self.repo / "scripts"
+        self.script = self.scripts_dir / "render.sh"
         _write_executable(
             self.script,
             "#!/usr/bin/env bash\n"
@@ -192,6 +180,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
             (gui_runner.DEFAULT_GUI_RUNNER_HOST, 0),
             token=self.token,
             allowed_roots=[self.base],
+            allowed_scripts=[Path("scripts/render.sh")],
             mcp_dir=self.mcp_dir,
         )
         self.port = self.server.server_address[1]
@@ -244,14 +233,15 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["pid"], os.getpid())
 
-    def test_shell_routes_ui_gallery_strips_tokens_and_supports_background_poll(self) -> None:
+    def test_shell_routes_allowlisted_script_strips_tokens_and_supports_background_poll(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GUI_RUNNER_TOKEN", None)
-            out = mb.shell("./ui-gallery.sh build/shots", cwd="game")
+            os.environ.pop("GUI_RUNNER_SCRIPTS", None)
+            out = mb.shell("./render.sh build/shots", cwd="scripts")
         self.assertIn("exit_code=0", out)
         self.assertIn("RAN_IN_GUI_RUNNER", out)
-        self.assertIn(f"cwd={self.game_dir}", out)
-        self.assertIn(f"arg1={(self.game_dir / 'build/shots').resolve()}", out)
+        self.assertIn(f"cwd={self.scripts_dir}", out)
+        self.assertIn("arg1=build/shots", out)
         self.assertIn("gh= gui=", out)
         self.assertNotIn("ghp_super_secret", out)
         self.assertNotIn(self.token, out)
@@ -259,15 +249,15 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         # Background + poll works seamlessly via the same shell(action='poll') interface
         _write_executable(
             self.script,
-            "#!/usr/bin/env bash\nsleep 0.2\necho BG_GALLERY_DONE\n",
+            "#!/usr/bin/env bash\nsleep 0.2\necho BG_GUI_DONE\n",
         )
-        started = mb.shell("./ui-gallery.sh", cwd="game", background=True)
+        started = mb.shell("./render.sh", cwd="scripts", background=True)
         self.assertIn("status=running", started)
         m = re.search(r"job_id=([0-9a-f]+)", started)
         self.assertIsNotNone(m)
         finished = mb.shell(action="poll", job_id=m.group(1), wait_seconds=5)
         self.assertIn("exit_code=0", finished)
-        self.assertIn("BG_GALLERY_DONE", finished)
+        self.assertIn("BG_GUI_DONE", finished)
 
     def test_shell_kill_cancels_running_gui_runner_job(self) -> None:
         marker = self.repo / "started.flag"
@@ -275,15 +265,14 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
             self.script,
             f"#!/usr/bin/env bash\ntouch {marker}\nsleep 15\n",
         )
-        started = mb.shell("./ui-gallery.sh", cwd="game", background=True)
+        started = mb.shell("./render.sh", cwd="scripts", background=True)
         m = re.search(r"job_id=([0-9a-f]+)", started)
         self.assertIsNotNone(m)
-        # Wait briefly for the child script to actually start so kill cancels an active process.
         deadline = 0
         while not marker.exists() and deadline < 40:
             threading.Event().wait(0.05)
             deadline += 1
-        self.assertTrue(marker.exists(), "mock ui-gallery.sh did not start in time")
+        self.assertTrue(marker.exists(), "mock render.sh did not start in time")
         killed = mb.shell(action="kill", job_id=m.group(1))
         self.assertIn("status=killed", killed)
 
@@ -292,7 +281,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
             s.bind((gui_runner.DEFAULT_GUI_RUNNER_HOST, 0))
             unused_port = s.getsockname()[1]
         with mock.patch.object(gui_runner, "_gui_runner_port", return_value=unused_port):
-            out = mb.shell("./ui-gallery.sh", cwd="game")
+            out = mb.shell("./render.sh", cwd="scripts")
         self.assertIn("exit_code=1", out)
         self.assertIn("setup-gui-runner.sh", out)
 
