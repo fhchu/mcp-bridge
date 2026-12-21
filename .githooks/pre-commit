@@ -14,4 +14,5 @@ TMP_PYCACHE="$(mktemp -d "${TMPDIR:-/tmp}/mcp_pyc_XXXXXX")"
 trap 'rm -rf "$TMP_PYCACHE"' EXIT
 
 PYTHONPYCACHEPREFIX="$TMP_PYCACHE" "$PY" -m py_compile "$ROOT"/*.py "$ROOT"/tests/*.py
+for v in $(env | awk -F= '/^GIT_/{print $1}'); do unset "$v"; done
 "$PY" -m unittest discover -s "$ROOT/tests" -q
