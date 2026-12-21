@@ -21,7 +21,7 @@ Code edits take effect automatically on the next turn (fresh stdio process per t
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Run host commands with 25s async handoff; strips secrets, blocks `agy`/`review.py`, enforces `.agents/hooks.json` `PreToolUse` and git hook guards |
+| `shell` | `run`, `poll`, `kill` | Run host commands with 25s async handoff; strips secrets, blocks `agy`, enforces `.agents/hooks.json` `PreToolUse` and git hook guards |
 | `git` | `commit`, `fetch`, `push` | Secret-free staging, `GH_TOKEN` HTTPS auth, single-run `pre-commit` / `pre-push` hooks (`core.hooksPath`, `.githooks/`, or `.git/hooks/`) |
 | `worktree` | `list`, `new`, `done` | Stateless worktree management via `.agents/bin/worktree.sh` (when present) or native `git worktree` — pass `worktree=...` explicitly |
 | `pr` | `view`, `create`, `update`, `stack_link` | GitHub REST/GraphQL via Python OpenSSL (`GH_TOKEN`, no `gh` CLI); accepts local repos or remote `owner/repo` slugs |

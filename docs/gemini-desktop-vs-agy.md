@@ -30,7 +30,7 @@ Verified live against Gemini desktop (2026-12-21):
 - **Fresh stdio process per turn, cached tool schemas:** Code edits take effect on the next turn automatically; reconnect only when tool names or parameter schemas change. `mcp-bridge` is stateless across turns (`worktree=...` must be passed explicitly) and keeps `shell` background job handles turn-scoped.
 - **No nested `sandbox-exec`:** Gemini desktop already sandboxes the MCP subprocess, so `shell_parser.py` guards and `GH_TOKEN` stripping are load-bearing.
 - **No WindowServer/HIServices XPC inside MCP sandbox:** Native macOS GUI apps hang with `com.apple.hiservices-xpcservice: Connection invalid`, while `127.0.0.1` loopback TCP stays open. `gui_runner.py` + `./setup-gui-runner.sh` bridges this via a token-authenticated `Aqua` LaunchAgent configured via `GUI_RUNNER_SCRIPTS`, routed transparently inside `shell` without adding a 5th MCP tool.
-- **`gh` CLI fails TLS in sandbox:** macOS Keychain lookups fail under the host sandbox (including any `pre-push` hook that shells out to `gh api graphql`). `github_api.py` and `hooks._drop_stale_review_records()` talk to GitHub directly via Python OpenSSL (`/etc/ssl/cert.pem`), and git HTTPS ops inject `GH_TOKEN` ephemerally via `GIT_CONFIG_COUNT`.
+- **`gh` CLI fails TLS in sandbox:** macOS Keychain lookups fail under the host sandbox (including any `pre-push` hook that shells out to `gh api graphql`). `github_api.py` talks to GitHub directly via Python OpenSSL (`/etc/ssl/cert.pem`), and git HTTPS ops inject `GH_TOKEN` ephemerally via `GIT_CONFIG_COUNT`.
 - **Closed `stdin` (`fd 0`):** Subprocesses under Python 3.15 crash on startup if `fd 0` is closed, so subprocess calls pass `stdin=subprocess.DEVNULL` (or explicit `input=...`).
 - **`client:run_command` is isolated:** Runs with a sandboxed `HOME` lacking host dev tools, `~/.gitconfig` (wrong commit author), and host `~/.local/state/` access.
 - **Protected MCP config:** Registrations and "Always allow" flags live inside Gemini desktop's sandboxed app container, so `./setup.sh` handles clone bootstrap while UI registration stays manual.
@@ -38,7 +38,7 @@ Verified live against Gemini desktop (2026-12-21):
 
 ## Non-Goals & Guardrails
 
-- **Not mirrored:** isolated tool-using subagent code reviews (unbridgeable platform gap), session/turn telemetry hooks (e.g. `log-turn.py`), automatic turn-end `Stop` hooks, and MCP file/image tools (covered natively by Connected Folders).
-- **Never run `agy` or `review.py`:** Keep `_shell_invokes_blocked_review` active so Gemini never burns `agy` quota or self-approves external review gates.
+- **Not mirrored:** isolated tool-using subagent code reviews (unbridgeable platform gap), `PreInvocation`/`PostToolUse` telemetry hooks, automatic turn-end `Stop` hooks, and MCP file/image tools (covered natively by Connected Folders).
+- **Never run `agy`:** Keep `_shell_invokes_blocked_review` active so Gemini never burns `agy` quota.
 - **Never fall back to `gh` CLI:** Keep all GitHub traffic in `github_api.py` and keep `GH_TOKEN` out of `shell` environments.
 - **Keep 25s `shell` polling (`wait_seconds`):** Prevents slow builds, test suites, or Docker runs from hitting Gemini desktop's MCP `CLIENT_TIMEOUT`.

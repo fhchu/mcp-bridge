@@ -275,8 +275,8 @@ class ParityFixesTests(unittest.TestCase):
                     mb.shell(action="nope")  # type: ignore[arg-type]
 
     def test_merged_punctuation_tokens_split_shell_commands(self) -> None:
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(cd game && ./run-tests.sh)\ngit commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("./scripts/check.sh &&\ngit commit -n -m 'fix'"))
+        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(cd sub && ./test.sh)\ngit commit -n -m 'fix'"))
+        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("./lint.sh &&\ngit commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("echo ok;\ngit commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(echo ok); git commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("((1)); git commit -n -m 'fix'"))
