@@ -76,7 +76,7 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
 
     def test_git_auth_env_injects_extra_header_preserves_count_and_scrubs_b64(self) -> None:
         token = "ghp_test_token_12345"
-        expected_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        expected_b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
 
         with (
             mock.patch.dict(os.environ, {"GH_TOKEN": token}, clear=True),

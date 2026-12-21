@@ -3,16 +3,34 @@ set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 PY="$ROOT/.venv/bin/python"
+RUFF="$ROOT/.venv/bin/ruff"
 if [ ! -x "$PY" ]; then
   COMMON_DIR="$(git rev-parse --git-common-dir)"
   COMMON_ROOT="$(cd "$COMMON_DIR/.." && pwd)"
   [ -x "$COMMON_ROOT/.venv/bin/python" ] && PY="$COMMON_ROOT/.venv/bin/python"
+  [ -x "$COMMON_ROOT/.venv/bin/ruff" ] && RUFF="$COMMON_ROOT/.venv/bin/ruff"
 fi
 [ -x "$PY" ] || PY="python3"
+if [ ! -x "$RUFF" ]; then
+  RUFF="$(command -v ruff 2>/dev/null || true)"
+fi
 
 TMP_PYCACHE="$(mktemp -d "${TMPDIR:-/tmp}/mcp_pyc_XXXXXX")"
 trap 'rm -rf "$TMP_PYCACHE"' EXIT
 
 PYTHONPYCACHEPREFIX="$TMP_PYCACHE" "$PY" -m py_compile "$ROOT"/*.py "$ROOT"/tests/*.py
+
+if [ -n "$RUFF" ]; then
+  "$RUFF" check "$ROOT"/*.py "$ROOT"/tests/*.py
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "$ROOT/setup.sh" "$ROOT/setup-gui-runner.sh" "$ROOT/.githooks/pre-commit"
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --no-banner --redact
+fi
+
 for v in $(env | awk -F= '/^GIT_/{print $1}'); do unset "$v"; done
 "$PY" -m unittest discover -s "$ROOT/tests" -q

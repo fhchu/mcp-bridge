@@ -132,7 +132,7 @@ def _git_auth_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
     env["GIT_TERMINAL_PROMPT"] = "0"
     token = (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
     if token:
-        b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
         secrets["_GH_BASIC_AUTH_B64"] = b64
         try:
             idx = int(env.get("GIT_CONFIG_COUNT", "0"))
@@ -179,7 +179,7 @@ def _append_audit_log(
         _, secrets = _mcp_env(mcp_dir)
         clean_summary = _scrub(summary, secrets).replace("\n", " ")[:200]
         record = {
-            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ts": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tool": tool,
             "action": action,
             "repo": _scrub(repo, secrets),

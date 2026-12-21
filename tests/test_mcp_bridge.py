@@ -377,6 +377,20 @@ class AuditFixesTests(unittest.TestCase):
                     mb._stage_paths(root, None)
             self.assertIn("refusing git add -A", str(ctx.exception))
 
+            template_status = subprocess.CompletedProcess(
+                args=["git", "status", "--porcelain", "-uall", "-z"],
+                returncode=0,
+                stdout="?? .env.example\0",
+                stderr="",
+            )
+            with (
+                mock.patch.object(subprocess, "run", return_value=template_status),
+                mock.patch.object(mb, "_run", return_value="exit_code=0\n") as run_mock,
+            ):
+                out = mb._stage_paths(root, None)
+            self.assertEqual(out, "exit_code=0\n")
+            run_mock.assert_called_once_with(["git", "add", "-A"], cwd=root)
+
     def test_shell_kill_keeps_job_if_not_done_and_cleanup_kills_active(self) -> None:
         class _StubJob:
             def __init__(self) -> None:

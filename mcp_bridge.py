@@ -112,13 +112,19 @@ def _finalize_result(
     return out
 
 
+ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
 def _check_blocked_path(rel: Path, suffix: str) -> str | None:
     parts = rel.parts
     rel_str = rel.as_posix()
     for prefix in BLOCKED_PREFIXES:
         if rel_str == prefix or rel_str.startswith(prefix + "/"):
             return f"Access blocked for {prefix}"
-    if any(part.startswith(".env") or part.endswith(".env") for part in parts):
+    if any(
+        (part.startswith(".env") or part.endswith(".env")) and part.lower() not in ALLOWED_ENV_TEMPLATES
+        for part in parts
+    ):
         return "Access blocked for env/secret file"
     if suffix.lower() in BLOCKED_SUFFIXES:
         return "Access blocked for key/cert file"

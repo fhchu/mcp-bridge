@@ -11,19 +11,17 @@ if [ ! -x "$VENV_PY" ]; then
 fi
 
 echo "Installing mcp-bridge dependencies..."
-"$SCRIPT_DIR/.venv/bin/pip" install -q -e "$SCRIPT_DIR"
+"$SCRIPT_DIR/.venv/bin/pip" install -q -e "${SCRIPT_DIR}[dev]"
 
 echo "Configuring repo git hooks (.githooks)..."
 git -C "$SCRIPT_DIR" config core.hooksPath .githooks
 
 if [ ! -f "$ENV_FILE" ]; then
-  cat > "$ENV_FILE" <<'EOF'
-# GitHub Personal Access Token (never commit this file)
-GH_TOKEN=
-
-# Optional: default repo path when repo="" (defaults to ~/Documents)
-# REPO_ROOT=~/Documents/my-repo
-EOF
+  if [ -f "$SCRIPT_DIR/.env.example" ]; then
+    cp "$SCRIPT_DIR/.env.example" "$ENV_FILE"
+  else
+    printf 'GH_TOKEN=\n' > "$ENV_FILE"
+  fi
   chmod 600 "$ENV_FILE"
   echo "Created $ENV_FILE — add your GitHub PAT to GH_TOKEN= before using PR/git tools."
 elif ! grep -Eq '^(GH_TOKEN|GITHUB_TOKEN)=[^[:space:]]+' "$ENV_FILE"; then

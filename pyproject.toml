@@ -7,10 +7,24 @@ name = "mcp-bridge"
 version = "0.1.0"
 description = "Local stdio MCP bridge for git repos, GitHub PRs, and host tooling (with Antigravity parity)."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0a0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.8.0",
+]
+
 [tool.setuptools]
 py-modules = ["mcp_bridge", "session", "github_api", "gui_runner", "hooks", "shell_runner", "shell_parser"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

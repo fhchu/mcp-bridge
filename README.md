@@ -55,4 +55,4 @@ Gemini desktop sandboxes `mcp-bridge` without WindowServer/HIServices XPC, so na
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-`.githooks/pre-commit` runs `py_compile` and the unit test suite automatically on commit.
+`.githooks/pre-commit` runs `py_compile`, `ruff check`, `shellcheck`, `gitleaks` (on staged changes), and `unittest` automatically on commit.
