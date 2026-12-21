@@ -75,10 +75,7 @@ class AlwaysOnContextTests(unittest.TestCase):
             pre_push.chmod(0o755)
             sha1 = "1" * 40
             sha2 = "2" * 40
-            with (
-                mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file),
-                mock.patch.object(hooks, "_drop_stale_review_records"),
-            ):
+            with mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file):
                 ok1, note1 = hooks._run_pre_push_hook("feat/x", root, mb.MCP_DIR, tip=sha1, hook=pre_push)
                 self.assertTrue(ok1)
                 self.assertEqual(note1, "pre-push ok")
@@ -144,7 +141,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
         self.assertTrue(hook.is_file())
         self.assertTrue(os.access(hook, os.X_OK))
 
-    def test_pre_push_hook_gates_push_create_pr_and_update_pr_with_mcp_hint(self) -> None:
+    def test_pre_push_hook_gates_push_create_pr_and_update_pr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             githooks = root / ".githooks"
@@ -154,7 +151,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import sys\n"
                 "line = sys.stdin.read().strip()\n"
-                "print(f'Blocked: {line} run python3 .agents/bin/review.py', file=sys.stderr)\n"
+                "print(f'Blocked: {line} needs review', file=sys.stderr)\n"
                 "sys.exit(1)\n",
                 encoding="utf-8",
             )
@@ -165,7 +162,6 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(mb, "_current_branch", return_value="feat/demo"),
                 mock.patch.object(hooks, "_resolve_branch_tip", return_value=sha),
-                mock.patch.object(hooks, "_drop_stale_review_records") as drop_mock,
                 mock.patch.object(mb, "_run") as run_mock,
             ):
                 out_push = mb.git(action="push", remote="origin", branch="feat/demo")
@@ -176,8 +172,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
 
             for out in (out_push, out_pr, out_upd):
                 self.assertIn(f"refs/heads/feat/demo {sha}", out)
-                self.assertIn("mcp-bridge blocks .agents/bin/review.py and agy", out)
-            self.assertEqual(drop_mock.call_count, 3)
+                self.assertIn("needs review", out)
             run_mock.assert_not_called()
 
             # Draft pr(action="create") skips pre-push gate
@@ -235,59 +230,6 @@ class GitHooksWorkflowTests(unittest.TestCase):
             ):
                 out = mb.shell(f"PATH='{fake_bin}':$PATH git push origin main")
             self.assertIn("fake_pushed", out)
-
-    def test_ui_gallery_freshness_gate_on_git_commit(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-            (root / "game/client/ui").mkdir(parents=True)
-            (root / "game/ui-gallery.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            (root / "README.md").write_text("hi\n", encoding="utf-8")
-
-            # Non-UI changes pass silently
-            ok_non_ui, note_non_ui = hooks._check_ui_gallery_freshness(root, ["README.md"])
-            self.assertTrue(ok_non_ui)
-            self.assertEqual(note_non_ui, "")
-
-            # UI file changed, contact_sheet.png missing -> blocked before staging
-            ui_file = root / "game/client/ui/hud.gd"
-            ui_file.write_text("extends Control\n", encoding="utf-8")
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_stage_paths") as stage_mock,
-            ):
-                blocked_missing = mb.git(action="commit", message="ui change")
-            self.assertIn("does not exist", blocked_missing)
-            self.assertIn("ui-gallery.sh", blocked_missing)
-            stage_mock.assert_not_called()
-
-            # Unrelated explicit path is not blocked by unstaged UI edit
-            ok_other, _ = hooks._check_ui_gallery_freshness(root, ["README.md"])
-            self.assertTrue(ok_other)
-
-            # Stale contact_sheet.png (older than ui_file) -> blocked
-            sheet = root / "game/build/ui_gallery/contact_sheet.png"
-            sheet.parent.mkdir(parents=True)
-            sheet.write_bytes(b"png")
-            os.utime(sheet, (1_700_000_000, 1_700_000_000))
-            os.utime(ui_file, (1_700_000_100, 1_700_000_100))
-            ok_stale, stale_msg = hooks._check_ui_gallery_freshness(root)
-            self.assertFalse(ok_stale)
-            self.assertIn("edited after", stale_msg)
-            self.assertIn("game/client/ui/hud.gd", stale_msg)
-
-            # Fresh contact_sheet.png (newer than ui_file) -> allowed with visual inspection reminder
-            os.utime(sheet, (1_700_000_200, 1_700_000_200))
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\ncommitted"),
-            ):
-                out_fresh = mb.git(action="commit", message="ui change")
-            self.assertIn("committed", out_fresh)
-            self.assertIn("confirm you visually inspected", out_fresh)
 
 
 class DynamicHooksTests(unittest.TestCase):

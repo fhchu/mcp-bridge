@@ -1,20 +1,13 @@
 """Repo hook runners (.agents/hooks.json, git hooks) and compact rules pointer injection."""
 
 import datetime
-import importlib.util
 import json
 import os
 import re
 import subprocess
 from pathlib import Path
 
-import github_api as _gh
 from session import _scrub, _shell_env, _strip_ansi
-
-_MCP_REVIEW_HINT = (
-    "\n\nNote: mcp-bridge blocks .agents/bin/review.py and agy to avoid spending agy quota. "
-    "Review changes directly in the main session, or ask the user to run the repo's review gate externally."
-)
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -30,25 +23,6 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
                 val = val[1:-1]
             meta[km.group(1)] = val
     return meta
-
-
-def _append_mcp_review_hint(text: str) -> str:
-    if ".agents/bin/review.py" in text and "mcp-bridge blocks .agents/bin/review.py" not in text:
-        return text + _MCP_REVIEW_HINT
-    return text
-
-
-def _load_python_module(path: Path, module_name: str):
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _load_hooks_config(root: Path):
-    return _load_python_module(root / ".agents/hooks/config.py", "repo_hooks_config")
 
 
 def _hook_display_name(hook: Path, target_root: Path) -> str:
@@ -276,120 +250,6 @@ def _run_pre_commit_hook(
     return True, combined
 
 
-_UI_GALLERY_SCRIPT = "game/ui-gallery.sh"
-_UI_ON_SCREEN_PREFIX = "game/client/ui/"
-_UI_CONTACT_SHEET = "game/build/ui_gallery/contact_sheet.png"
-
-
-def _changed_ui_files(root: Path, paths: list[str] | None = None) -> list[str]:
-    """Return relative paths under game/client/ui/ that would be included in a commit."""
-    changed: set[str] = set()
-    try:
-        st_cached = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "-z"],
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return []
-    if st_cached.returncode == 0 and st_cached.stdout:
-        for entry in st_cached.stdout.split("\0"):
-            if entry.startswith(_UI_ON_SCREEN_PREFIX):
-                changed.add(entry)
-
-    status_cmd = ["git", "status", "--porcelain", "-uall", "-z"]
-    if paths:
-        rels: list[str] = []
-        for raw_path in paths:
-            raw = Path(raw_path).expanduser()
-            target = (raw if raw.is_absolute() else root / raw).resolve()
-            if target.is_relative_to(root):
-                rels.append(target.relative_to(root).as_posix())
-        if not rels:
-            return sorted(changed)
-        status_cmd.extend(["--", *rels])
-
-    try:
-        st = subprocess.run(
-            status_cmd,
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return sorted(changed)
-    if st.returncode == 0 and st.stdout:
-        tokens = st.stdout.split("\0")
-        i = 0
-        while i < len(tokens):
-            entry = tokens[i]
-            i += 1
-            if len(entry) < 4:
-                continue
-            code = entry[:2]
-            rel_str = entry[3:]
-            if rel_str.startswith(_UI_ON_SCREEN_PREFIX):
-                changed.add(rel_str)
-            if code[0] in {"R", "C"} and i < len(tokens):
-                old_str = tokens[i]
-                i += 1
-                if old_str.startswith(_UI_ON_SCREEN_PREFIX):
-                    changed.add(old_str)
-
-    return sorted(changed)
-
-
-def _check_ui_gallery_freshness(root: Path, paths: list[str] | None = None) -> tuple[bool, str]:
-    """Block commit if game/client/ui/ changed and contact_sheet.png is missing or older than the edits."""
-    if not (root / _UI_GALLERY_SCRIPT).is_file():
-        return True, ""
-    ui_files = _changed_ui_files(root, paths)
-    if not ui_files:
-        return True, ""
-    sheet = root / _UI_CONTACT_SHEET
-    if not sheet.is_file():
-        return (
-            False,
-            f"Blocked: UI files under {_UI_ON_SCREEN_PREFIX} changed ({', '.join(ui_files[:5])}), "
-            f"but {_UI_CONTACT_SHEET} does not exist. Run shell('./ui-gallery.sh', cwd='game'), "
-            f"inspect {_UI_CONTACT_SHEET} via client:view_file, then retry git(action='commit').",
-        )
-    try:
-        sheet_mtime = sheet.stat().st_mtime
-    except OSError:
-        return (
-            False,
-            f"Blocked: could not stat {_UI_CONTACT_SHEET}. Run shell('./ui-gallery.sh', cwd='game') "
-            "and inspect the contact sheet via client:view_file before committing.",
-        )
-    stale: list[str] = []
-    for rel in ui_files:
-        fp = root / rel
-        if fp.is_file():
-            try:
-                if fp.stat().st_mtime > sheet_mtime:
-                    stale.append(rel)
-            except OSError:
-                continue
-    if stale:
-        return (
-            False,
-            f"Blocked: UI files edited after {_UI_CONTACT_SHEET} was last generated ({', '.join(stale[:5])}). "
-            f"Run shell('./ui-gallery.sh', cwd='game'), inspect {_UI_CONTACT_SHEET} via client:view_file, "
-            "then retry git(action='commit').",
-        )
-    return (
-        True,
-        f"Note: UI files changed ({len(ui_files)} file(s)); confirm you visually inspected "
-        f"{_UI_CONTACT_SHEET} via client:view_file.",
-    )
-
-
 def _resolve_branch_tip(root: Path, branch: str) -> str | None:
     """Resolve branch to a full 40-char commit SHA (trying local branch then origin/<branch>)."""
     for ref in (f"refs/heads/{branch}^{{commit}}", f"refs/remotes/origin/{branch}^{{commit}}"):
@@ -405,68 +265,6 @@ def _resolve_branch_tip(root: Path, branch: str) -> str | None:
             if re.fullmatch(r"[0-9a-f]{40}", sha):
                 return sha
     return None
-
-
-def _drop_stale_review_records(root: Path, branch: str) -> None:
-    """Prune review records for `branch` written before its last closed PR via GraphQL.
-
-    .githooks/pre-push's own drop_stale_records() calls `gh api graphql`, which fails
-    silently in sandboxed MCP subprocesses due to macOS Keychain TLS errors.
-    """
-    if not branch or not (root / ".agents/hooks/config.py").is_file():
-        return
-    try:
-        cfg = _load_hooks_config(root)
-    except (RuntimeError, OSError):
-        return
-    reviewed_dir = Path(cfg.REVIEWED_DIR)
-    if not reviewed_dir.is_dir():
-        return
-    matching_shas: list[str] = []
-    for entry in reviewed_dir.iterdir():
-        if not re.fullmatch(r"[0-9a-f]{40}", entry.name) or not entry.is_file():
-            continue
-        try:
-            parts = entry.read_text(encoding="utf-8", errors="replace").split()
-        except OSError:
-            continue
-        if parts and parts[0] == branch:
-            matching_shas.append(entry.name)
-    if not matching_shas:
-        return
-    slug = _gh._github_repo_slug(root)
-    if not slug or "/" not in slug:
-        return
-    owner, name = slug.split("/", 1)
-    ok, data = _gh._github_graphql_request(
-        root,
-        _gh._LAST_PR_CLOSES_QUERY,
-        variables={"owner": owner, "name": name, "branch": branch},
-        timeout=15,
-    )
-    if not ok or not isinstance(data, dict):
-        return
-    try:
-        prs = data["data"]["repository"]["pullRequests"]["nodes"]
-        closed_ts = [
-            datetime.datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp()
-            for pr in prs
-            for event in pr["timelineItems"]["nodes"]
-            if isinstance(event, dict) and isinstance(event.get("createdAt"), str)
-        ]
-    except (KeyError, TypeError, ValueError):
-        return
-    if not closed_ts:
-        return
-    latest_close = max(closed_ts)
-    for sha in matching_shas:
-        base_path = reviewed_dir / sha
-        try:
-            if base_path.stat().st_mtime < latest_close:
-                for suffix in ("", cfg.REPORT_SUFFIX, cfg.HASH_SUFFIX):
-                    (reviewed_dir / (sha + suffix)).unlink(missing_ok=True)
-        except OSError:
-            continue
 
 
 def _resolve_remote_ref_sha(root: Path, remote: str, branch: str) -> str:
@@ -558,7 +356,7 @@ def _run_pre_push_hook(
     hook: Path | None = None,
     use_cache: bool = False,
 ) -> tuple[bool, str]:
-    """Run the repo's resolved pre-push hook directly using its shebang, pruning stale review records first."""
+    """Run the repo's resolved pre-push hook directly using its shebang."""
     resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-push")
     if resolved is None:
         return True, ""
@@ -573,7 +371,6 @@ def _run_pre_push_hook(
     cache_key = _pre_push_cache_key(target_root, branch, resolved_tip, resolved)
     if use_cache and _is_pre_push_recently_passed(cache_key):
         return True, ""
-    _drop_stale_review_records(target_root, branch)
     env, secrets = _shell_env(mcp_dir)
     remote_sha = _resolve_remote_ref_sha(target_root, remote, branch)
     remote_url = _resolve_remote_url(target_root, remote)
@@ -598,8 +395,7 @@ def _run_pre_push_hook(
         secrets,
     )
     if proc.returncode != 0:
-        reason = _append_mcp_review_hint(combined or f"Blocked by {label} (exit {proc.returncode})")
-        return False, reason
+        return False, combined or f"Blocked by {label} (exit {proc.returncode})"
     _record_pre_push_passed(cache_key)
     return True, combined
 

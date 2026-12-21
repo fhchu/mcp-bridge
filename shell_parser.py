@@ -181,18 +181,12 @@ def _parse_shell_commands(command: str) -> list[list[str]]:
 
 
 def _shell_invokes_blocked_review(command: str) -> str | None:
-    """Return a block message if the shell command invokes review.py or agy."""
+    """Return a block message if the shell command invokes agy."""
     for seg in _parse_shell_commands(command):
-        exe = Path(seg[0]).name
-        is_runner = exe.startswith("python") or exe in {"uv", "pypy", "pypy3"}
-        invokes_review_script = exe == "review.py" or (
-            is_runner
-            and any(tok == "review.py" or tok.replace("\\", "/").endswith("/review.py") for tok in seg[1:])
-        )
-        if exe == "agy" or invokes_review_script:
+        if Path(seg[0]).name == "agy":
             return (
-                "Blocked: Do not invoke .agents/bin/review.py or agy in shell (to avoid spending agy quota). "
-                "Review changes directly in the main session, or ask the user to run the repo's review gate externally."
+                "Blocked: Do not invoke agy in shell (to avoid spending agy quota). "
+                "Review changes directly in the main session, or ask the user to run it externally."
             )
     return None
 

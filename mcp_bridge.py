@@ -340,7 +340,7 @@ def shell(
 ) -> str:
     """Run a bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job.
 
-    Strips GH_TOKEN, blocks review.py/agy, enforces .agents/hooks.json PreToolUse hooks and git hook guards when present,
+    Strips GH_TOKEN, blocks agy, enforces .agents/hooks.json PreToolUse hooks and git hook guards when present,
     and returns a job_id if still running after wait_seconds (or background=True).
     """
     wait = max(0, min(_runner.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
@@ -443,8 +443,6 @@ def _git_push_impl(
     if force_with_lease and target_branch in {"main", "master"}:
         target_label = repo.strip() or root.name
         return f"Refused: cannot force-push '{target_branch}' on {target_label}."
-    if target_branch in {"main", "master"} and (root / ".agents/hooks/config.py").is_file():
-        return f"Refused: cannot push '{target_branch}'. Use a feature branch."
 
     target_branch = _session._validate_ref(target_branch, "branch name")
     pre_push_hook = _hooks._resolve_git_hook(root, "pre-push")
@@ -465,8 +463,6 @@ def _git_push_impl(
         push_cmd.append("--force-with-lease")
     push_cmd.extend(["--", remote, target_branch])
     out = _run(push_cmd, cwd=root, timeout=60, use_git_auth=True)
-    if not out.startswith("exit_code=0\n"):
-        out = _hooks._append_mcp_review_hint(out)
     return f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
 
 
@@ -495,9 +491,6 @@ def git(
     if action == "commit":
         if not message.strip():
             raise ValueError("message must be non-empty when action='commit'")
-        ok_ui, ui_note = _hooks._check_ui_gallery_freshness(root, paths)
-        if not ok_ui:
-            return ui_note
         add_out = _stage_paths(root, paths)
         if not add_out.startswith("exit_code=0\n"):
             return f"Refused: git add failed:\n{add_out}"
@@ -513,8 +506,7 @@ def git(
             else ["git", "commit", "-m", message]
         )
         out = _run(commit_cmd, cwd=root)
-        notes = [n for n in (hook_note, ui_note) if n and n not in out]
-        res = "\n".join(notes + [out]).strip()
+        res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
         if push and out.startswith("exit_code=0\n"):
             push_out = _git_push_impl(
                 root,

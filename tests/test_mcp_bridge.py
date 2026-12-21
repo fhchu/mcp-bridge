@@ -140,9 +140,8 @@ class ParityFixesTests(unittest.TestCase):
     def test_multiline_shell_and_env_flags_enforce_guardrails(self) -> None:
         self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo hi\nagy chat"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("env -u FOO git commit --no-verify -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("./.agents/bin/review.py"))
-        self.assertIsNone(shell_parser._shell_invokes_blocked_review("git diff .agents/bin/review.py"))
-        self.assertIsNone(shell_parser._shell_invokes_blocked_review("git log -p .agents/bin/review.py"))
+        self.assertIsNone(shell_parser._shell_invokes_blocked_review("git diff agy"))
+        self.assertIsNone(shell_parser._shell_invokes_blocked_review("echo agy"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("if true; then git commit -n -m 'ok'; fi"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("time git commit --no-verify -m 'ok'"))
 
@@ -247,7 +246,7 @@ class ParityFixesTests(unittest.TestCase):
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("echo ok;\ngit commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(echo ok); git commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("((1)); git commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo ok;\npython3 .agents/bin/review.py"))
+        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo ok;\nagy chat"))
         self.assertIsNotNone(shell_parser._shell_invokes_git_push("echo ok;\ngit push origin main"))
 
     def test_pr_update_gates_ready_for_review_and_base_retarget(self) -> None:
@@ -439,19 +438,14 @@ class AuditFixesTests(unittest.TestCase):
             pre_push = root / ".githooks/pre-push"
             pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             pre_push.chmod(0o755)
-            (root / ".agents/hooks").mkdir(parents=True)
-            (root / ".agents/hooks/config.py").write_text("REVIEWED_DIR = '/tmp'\n", encoding="utf-8")
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock,
             ):
-                out_main = mb.git(action="push", branch="refs/heads/main")
-                self.assertIn("Refused: cannot push 'main'", out_main)
-
-                with mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock:
-                    out_pr = mb.git(action="push", branch="refs/heads/feat-pr")
-                self.assertEqual(out_pr, "Need review")
-                hook_mock.assert_called_once_with("feat-pr", root, mb.MCP_DIR, remote="origin", hook=pre_push)
+                out_pr = mb.git(action="push", branch="refs/heads/feat-pr")
+            self.assertEqual(out_pr, "Need review")
+            hook_mock.assert_called_once_with("feat-pr", root, mb.MCP_DIR, remote="origin", hook=pre_push)
 
     def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -544,50 +538,6 @@ class AuditPass3Tests(unittest.TestCase):
         self.assertIsNone(shell_parser._shell_bypasses_git_hooks(heredoc_cmd))
         self.assertIsNone(shell_parser._shell_invokes_git_push(heredoc_cmd))
 
-    def test_drop_stale_review_records_prunes_old_closed_pr_records(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp).resolve()
-            root = tmp_path / "repo"
-            reviewed = tmp_path / "reviewed"
-            (root / ".agents/hooks").mkdir(parents=True)
-            (root / ".agents/hooks/config.py").write_text(
-                f"REVIEWED_DIR = {str(reviewed)!r}\nREPORT_SUFFIX = '.md'\nHASH_SUFFIX = '.hash'\n",
-                encoding="utf-8",
-            )
-            reviewed.mkdir(parents=True)
-            old_sha = "a" * 40
-            new_sha = "b" * 40
-            for sha in (old_sha, new_sha):
-                (reviewed / sha).write_text("feat-x main\n", encoding="utf-8")
-                (reviewed / f"{sha}.md").write_text("report\n", encoding="utf-8")
-                (reviewed / f"{sha}.hash").write_text("deadbeef\n", encoding="utf-8")
-
-            os.utime(reviewed / old_sha, (1_700_000_000, 1_700_000_000))
-            os.utime(reviewed / new_sha, (1_800_000_000, 1_800_000_000))
-
-            gql_resp = {
-                "data": {
-                    "repository": {
-                        "pullRequests": {
-                            "nodes": [
-                                {"timelineItems": {"nodes": [{"createdAt": "2025-01-01T00:00:00Z"}]}}
-                            ]
-                        }
-                    }
-                }
-            }
-            with (
-                mock.patch.object(github_api, "_github_repo_slug", return_value="owner/repo"),
-                mock.patch.object(github_api, "_github_graphql_request", return_value=(True, gql_resp)) as gql_mock,
-            ):
-                hooks._drop_stale_review_records(root, "feat-x")
-
-            gql_mock.assert_called_once()
-            self.assertFalse((reviewed / old_sha).exists())
-            self.assertFalse((reviewed / f"{old_sha}.md").exists())
-            self.assertFalse((reviewed / f"{old_sha}.hash").exists())
-            self.assertTrue((reviewed / new_sha).exists())
-            self.assertTrue((reviewed / f"{new_sha}.md").exists())
 
     def test_resolve_worktree_handles_subdirs_and_rejects_container(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -712,7 +662,7 @@ class MultiRepoTests(unittest.TestCase):
                 self.assertNotIn("<repo_rules", out_ok)
 
                 out_agy = mb.shell("agy chat", repo="chess")
-                self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
+                self.assertIn("Blocked: Do not invoke agy", out_agy)
 
     def test_default_repo_root_uses_env_then_dotenv_then_documents(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -101,13 +101,10 @@ class ShellToolTests(unittest.TestCase):
         self.assertFalse(hasattr(shell_runner, "_sandbox_enabled"))
         self.assertFalse(hasattr(shell_runner, "_build_sandbox_profile"))
 
-    def test_shell_blocks_review_py_and_agy(self) -> None:
-        out_rev = mb.shell("python3 .agents/bin/review.py /tmp/wt feat origin/main")
-        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_rev)
-        self.assertIn("main session", out_rev)
-
+    def test_shell_blocks_agy(self) -> None:
         out_agy = mb.shell("FOO=1 agy chat --prompt hi")
-        self.assertIn("Blocked: Do not invoke .agents/bin/review.py or agy", out_agy)
+        self.assertIn("Blocked: Do not invoke agy", out_agy)
+        self.assertIn("main session", out_agy)
 
     def test_shell_spills_large_output_and_keeps_tail(self) -> None:
         cmd = "python3 -c \"print('HEAD_LINE'); print('x\\n' * 6000); print('TAIL_ASSERTION_OK')\""

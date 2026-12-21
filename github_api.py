@@ -35,15 +35,6 @@ _NOISY_DIFF_NAMES = {
 }
 _NOISY_DIFF_SUFFIXES = (".min.js", ".min.css", ".svg", ".map")
 
-_LAST_PR_CLOSES_QUERY = """query($owner: String!, $name: String!, $branch: String!) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(headRefName: $branch, first: 100) {
-      nodes { timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
-        nodes { ... on ClosedEvent { createdAt } } } }
-    }
-  }
-}"""
-
 _PR_COMMENTS_GRAPHQL_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
