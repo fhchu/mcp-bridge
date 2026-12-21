@@ -68,7 +68,19 @@ with open(plist_path, "wb") as fh:
 PY
 
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+# Wait for launchd to finish tearing down the previous instance before bootstrapping,
+# otherwise `launchctl bootstrap` can fail with `5: Input/output error`.
+for _ in $(seq 1 25); do
+  if ! launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+launchctl enable "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+if ! launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"; then
+  sleep 1
+  launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+fi
 
 HEALTH_OK=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
