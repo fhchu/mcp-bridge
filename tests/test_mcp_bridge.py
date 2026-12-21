@@ -109,27 +109,6 @@ class GitAndSubprocessTests(unittest.TestCase):
         hook_mock.assert_called_once()
         self.assertEqual(run_mock.call_count, 2)
 
-    def test_git_commit_honors_repo_local_auto_push_config_and_explicit_opt_out(self) -> None:
-        with (
-            mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
-            mock.patch.object(mb, "_current_branch", return_value="main"),
-            mock.patch.object(mb, "_auto_push_enabled", return_value=True),
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
-            mock.patch.object(mb, "_run", side_effect=["exit_code=0\ncommitted", "exit_code=0\npushed"]) as run_mock,
-        ):
-            out = mb.git(action="commit", message="feat: auto-push")
-        self.assertIn("== Push ==", out)
-        self.assertEqual(run_mock.call_count, 2)
-
-        with (
-            mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
-            mock.patch.object(mb, "_auto_push_enabled", return_value=True),
-            mock.patch.object(mb, "_run", return_value="exit_code=0\ncommitted") as run_mock2,
-        ):
-            out_opt_out = mb.git(action="commit", message="wip", push=False)
-        self.assertNotIn("== Push ==", out_opt_out)
-        self.assertEqual(run_mock2.call_count, 1)
-
     def test_worktree_new_with_fetch_true_fetches_before_adding(self) -> None:
         wt = self.root / ".claude/worktrees/feat-fetch"
 

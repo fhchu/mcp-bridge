@@ -297,21 +297,6 @@ def _stage_paths(root: Path, paths: list[str] | None) -> str:
     return _run(["git", "add", "--", *rels], cwd=root)
 
 
-def _auto_push_enabled(root: Path) -> bool:
-    """Return True when repo-local git config sets mcp-bridge.autoPush = true."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "config", "--bool", "--get", "mcp-bridge.autoPush"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return False
-    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
-
-
 def _check_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, list[str], str]:
     """Run capability-driven shell guardrails and repo hooks. Returns (allowed, pre_notes, block_reason)."""
     pre_notes: list[str] = []
@@ -491,7 +476,7 @@ def git(
     action: Literal["commit", "fetch", "push"],
     message: str = "",
     paths: list[str] | None = None,
-    push: bool | None = None,
+    push: bool = False,
     remote: str = "origin",
     ref: str = "",
     branch: str = "",
@@ -531,8 +516,7 @@ def git(
         out = _run(commit_cmd, cwd=root)
         notes = [n for n in (hook_note, ui_note) if n and n not in out]
         res = "\n".join(notes + [out]).strip()
-        should_push = push if push is not None else _auto_push_enabled(root)
-        if should_push and out.startswith("exit_code=0\n"):
+        if push and out.startswith("exit_code=0\n"):
             push_out = _git_push_impl(
                 root,
                 remote=remote,
