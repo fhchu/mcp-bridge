@@ -55,46 +55,43 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertIn("partial err", out)
         killpg_mock.assert_called_once()
 
-    def test_git_push_rejects_leading_hyphen_remote_and_runs_native_hooks(self) -> None:
-        with self.assertRaises(ValueError):
-            mb.git(action="push", remote="--upload-pack=evil", branch="feat/x")
+    def test_git_runs_arbitrary_subcommand_with_native_hooks_and_auth(self) -> None:
         hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
         with mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock:
-            out = mb.git(action="push", remote="origin", branch="feat/x")
+            out = mb.git(args=["push", "-u", "origin", "feat/x"])
         self.assertIn("pushed", out)
         run_mock.assert_called_once_with(
-            ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "--", "origin", "feat/x"],
+            ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "origin", "feat/x"],
             cwd=self.root,
-            timeout=60,
+            timeout=120,
             use_git_auth=True,
         )
 
-    def test_git_commit_aborts_when_git_add_fails(self) -> None:
-        clean_status = subprocess.CompletedProcess(
-            args=["git", "status", "--porcelain", "-uall", "-z"],
-            returncode=0,
-            stdout=" M README.md\0",
-            stderr="",
+        # Strips redundant leading 'git'
+        with mock.patch.object(mb, "_run", return_value="exit_code=0\nclean") as run_mock2:
+            out2 = mb.git(args=["git", "status", "-sb"])
+        self.assertIn("clean", out2)
+        run_mock2.assert_called_once_with(
+            ["git", "-c", "core.hooksPath=.githooks", "status", "-sb"],
+            cwd=self.root,
+            timeout=120,
+            use_git_auth=True,
         )
-        with (
-            mock.patch.object(subprocess, "run", return_value=clean_status),
-            mock.patch.object(mb, "_run", return_value="exit_code=128\nfatal: index.lock") as run_mock,
-        ):
-            out = mb.git(action="commit", message="msg")
-        self.assertIn("Refused: git add failed", out)
-        self.assertEqual(run_mock.call_count, 1)
 
-    def test_git_commit_with_push_true_commits_and_pushes_in_one_call(self) -> None:
+    def test_git_clone_and_init_do_not_require_existing_git_repo(self) -> None:
         with (
-            mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
-            mock.patch.object(mb, "_current_branch", return_value="feat/combo"),
-            mock.patch.object(mb, "_run", side_effect=["exit_code=0\ncommitted", "exit_code=0\npushed"]) as run_mock,
+            mock.patch.object(mb, "_resolve_git_root", return_value=self.root) as resolve_mock,
+            mock.patch.object(mb, "_run", return_value="exit_code=0\ncloned") as run_mock,
         ):
-            out = mb.git(action="commit", message="feat: combo", push=True)
-        self.assertIn("committed", out)
-        self.assertIn("== Push ==", out)
-        self.assertIn("pushed", out)
-        self.assertEqual(run_mock.call_count, 2)
+            out = mb.git(args=["clone", "https://github.com/org/repo.git"])
+        self.assertIn("cloned", out)
+        resolve_mock.assert_called_once_with("", worktree="", require_git=False)
+        run_mock.assert_called_once_with(
+            ["git", "clone", "https://github.com/org/repo.git"],
+            cwd=self.root,
+            timeout=120,
+            use_git_auth=True,
+        )
 
     def test_worktree_new_with_fetch_true_fetches_before_adding(self) -> None:
         wt = self.root / ".worktrees/feat-fetch"
@@ -142,7 +139,7 @@ class GitAndSubprocessTests(unittest.TestCase):
                 # New turn (fresh process -> empty in-memory set) -> re-injects on git/shell/pr
                 mb._SENT_RULE_DIGESTS.clear()
                 with mock.patch.object(mb, "_run", return_value="exit_code=0\nfetched"):
-                    out3 = mb.git(action="fetch")
+                    out3 = mb.git(args=["fetch"])
                 self.assertIn("<repo_rules", out3)
                 self.assertIn("Read docs first.", out3)
 
@@ -249,23 +246,15 @@ class ParityFixesTests(unittest.TestCase):
                     mb.pr(action="update", number=0, title="x")
                 with self.assertRaisesRegex(ValueError, "Invalid pr action"):
                     mb.pr(action="nope")  # type: ignore[arg-type]
-                with self.assertRaisesRegex(ValueError, "Invalid git action"):
-                    mb.git(action="nope")  # type: ignore[arg-type]
+                with self.assertRaisesRegex(ValueError, "args must be a non-empty list"):
+                    mb.git(args=[])
+                with self.assertRaisesRegex(ValueError, "args must be a non-empty list"):
+                    mb.git(args=["git"])
                 with self.assertRaisesRegex(ValueError, "command must be non-empty"):
                     mb.shell(command="   ")
                 with self.assertRaisesRegex(ValueError, "Invalid shell action"):
                     mb.shell(action="nope")  # type: ignore[arg-type]
 
-    def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td).resolve() / "repo"
-            wt = repo / ".worktrees/feat-a"
-            (wt / ".git").mkdir(parents=True)
-            (wt / "src.txt").write_text("hi\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "outside repo root"):
-                mb._stage_paths(repo, [".worktrees/feat-a/src.txt"])
-            with self.assertRaisesRegex(ValueError, "Access blocked for .git"):
-                mb._stage_paths(wt, [".git/HEAD"])
 
     def test_shell_poll_does_not_drop_job_on_completion_race(self) -> None:
         fake_job = types.SimpleNamespace(
@@ -310,33 +299,6 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(session._truncate_text(s, 0), "")
         self.assertEqual(session._truncate_text("short", 100), "short")
 
-    def test_stage_paths_default_blocks_untracked_secret_files(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            fake_status = subprocess.CompletedProcess(
-                args=["git", "status", "--porcelain", "-uall", "-z"],
-                returncode=0,
-                stdout="?? .env.local\0",
-                stderr="",
-            )
-            with mock.patch.object(subprocess, "run", return_value=fake_status):
-                with self.assertRaises(ValueError) as ctx:
-                    mb._stage_paths(root, None)
-            self.assertIn("refusing git add -A", str(ctx.exception))
-
-            template_status = subprocess.CompletedProcess(
-                args=["git", "status", "--porcelain", "-uall", "-z"],
-                returncode=0,
-                stdout="?? .env.example\0",
-                stderr="",
-            )
-            with (
-                mock.patch.object(subprocess, "run", return_value=template_status),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\n") as run_mock,
-            ):
-                out = mb._stage_paths(root, None)
-            self.assertEqual(out, "exit_code=0\n")
-            run_mock.assert_called_once_with(["git", "add", "-A"], cwd=root)
 
     def test_shell_kill_keeps_job_if_not_done_and_cleanup_kills_active(self) -> None:
         class _StubJob:
@@ -402,46 +364,10 @@ class AuditFixesTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", return_value=fake_proc):
             self.assertEqual(github_api._github_repo_slug(Path(".")), "owner/repo")
 
-    def test_stage_paths_blocks_secret_files_inside_explicit_directory(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
-            sub = root / "sub"
-            sub.mkdir()
-            (sub / ".env").write_text("SECRET=1\n", encoding="utf-8")
-            (sub / "ok.txt").write_text("ok\n", encoding="utf-8")
 
-            with self.assertRaises(ValueError) as ctx_dot:
-                mb._stage_paths(root, ["."])
-            self.assertIn("refusing git add", str(ctx_dot.exception))
-
-            with self.assertRaises(ValueError) as ctx_sub:
-                mb._stage_paths(root, ["sub"])
-            self.assertIn("refusing git add", str(ctx_sub.exception))
-
-            (sub / ".env").unlink()
-            out = mb._stage_paths(root, ["sub"])
-            self.assertTrue(out.startswith("exit_code=0\n"))
-
-    def test_git_push_normalizes_refs_heads_prefix(self) -> None:
+    def test_validate_ref_rejects_refs_heads_main(self) -> None:
         with self.assertRaises(ValueError):
             session._validate_ref("refs/heads/main", "branch name", disallow_main=True)
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock,
-            ):
-                out_pr = mb.git(action="push", branch="refs/heads/feat-pr")
-            self.assertIn("pushed", out_pr)
-            run_mock.assert_called_once_with(
-                ["git", "push", "-u", "--", "origin", "feat-pr"],
-                cwd=root,
-                timeout=60,
-                use_git_auth=True,
-            )
 
     def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -474,43 +400,9 @@ class AuditFixesTests(unittest.TestCase):
             (nested_wt / ".git/config").write_text("[core]\n", encoding="utf-8")
             (nested_wt / "src.txt").write_text("hi\n", encoding="utf-8")
             self.assertEqual(mb._owning_worktree_root(root, nested_wt / "src.txt"), nested_wt)
-            with self.assertRaises(ValueError):
-                mb._stage_paths(nested_wt, [".git/config"])
 
-    def test_stage_paths_fails_closed_on_git_status_error_and_allows_deletions(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            failed_status = subprocess.CompletedProcess(
-                args=["git", "status", "--porcelain", "-uall", "-z"],
-                returncode=128,
-                stdout="",
-                stderr="fatal: not a git repository",
-            )
-            with mock.patch.object(subprocess, "run", return_value=failed_status):
-                with self.assertRaises(ValueError) as ctx:
-                    mb._stage_paths(root, None)
-            self.assertIn("git status failed before git add -A", str(ctx.exception))
 
-            deleted_secret = subprocess.CompletedProcess(
-                args=["git", "status", "--porcelain", "-uall", "-z"],
-                returncode=0,
-                stdout=" D .env.local\0",
-                stderr="",
-            )
-            with (
-                mock.patch.object(subprocess, "run", return_value=deleted_secret),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\n") as run_mock,
-            ):
-                out = mb._stage_paths(root, None)
-            self.assertEqual(out, "exit_code=0\n")
-            run_mock.assert_called_once_with(["git", "add", "-A"], cwd=root)
-
-    def test_empty_commit_message_and_stack_link_refs_heads(self) -> None:
-        with mock.patch.object(mb, "_stage_paths") as stage_mock:
-            with self.assertRaisesRegex(ValueError, "message must be non-empty"):
-                mb.git(action="commit", message="   ", repo="mcp-bridge")
-        stage_mock.assert_not_called()
-
+    def test_stack_link_normalizes_refs_heads_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             with (
@@ -623,23 +515,13 @@ class MultiRepoTests(unittest.TestCase):
 
             with (
                 mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]),
-                mock.patch.object(mb, "_current_branch", return_value="main"),
                 mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock,
             ):
-                out = mb.git(action="push", repo="chess")
+                out = mb.git(args=["push", "-u", "origin", "main"], repo="chess")
             self.assertEqual(out, "exit_code=0\npushed")
             run_mock.assert_called_once_with(
-                ["git", "push", "-u", "--", "origin", "main"], cwd=other_repo, timeout=60, use_git_auth=True
+                ["git", "push", "-u", "origin", "main"], cwd=other_repo, timeout=120, use_git_auth=True
             )
-
-            with (
-                mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]),
-                mock.patch.object(mb, "_current_branch", return_value="main"),
-                mock.patch.object(mb, "_run") as run_mock2,
-            ):
-                refused = mb.git(action="push", repo="chess", force_with_lease=True)
-            self.assertIn("Refused: cannot force-push 'main'", refused)
-            run_mock2.assert_not_called()
 
             with mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]):
                 out_ok = mb.shell("echo hello-chess", repo="chess")

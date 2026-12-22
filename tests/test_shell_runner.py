@@ -149,32 +149,21 @@ class ShellToolTests(unittest.TestCase):
 
 
 class GitNetworkToolsTests(unittest.TestCase):
-    def test_git_push_capability_driven_hooks_force_with_lease_and_git_auth(self) -> None:
+    def test_git_capability_driven_hooks_and_git_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Without .githooks/pre-push: pushes main, refuses force-push to main, allows force-push on feature branch
+            # Without .githooks/: runs git directly with use_git_auth=True
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_current_branch", return_value="main"),
-                mock.patch.object(mb, "_run") as run_mock_refuse,
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                res = mb.git(action="push", repo="mcp-bridge", force_with_lease=True)
-            self.assertIn("Refused: cannot force-push 'main'", res)
-            run_mock_refuse.assert_not_called()
-
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_current_branch", return_value="feat-mcp"),
                 mock.patch.object(mb, "_run", return_value="exit_code=0\nok") as run_mock_ok,
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             ):
-                res2 = mb.git(action="push", repo="mcp-bridge", force_with_lease=True)
-            self.assertIn("exit_code=0", res2)
+                res = mb.git(args=["push", "-u", "--force-with-lease", "origin", "feat-mcp"], repo="mcp-bridge")
+            self.assertIn("exit_code=0", res)
             run_mock_ok.assert_called_once_with(
-                ["git", "push", "-u", "--force-with-lease", "--", "origin", "feat-mcp"],
+                ["git", "push", "-u", "--force-with-lease", "origin", "feat-mcp"],
                 cwd=root,
-                timeout=60,
+                timeout=120,
                 use_git_auth=True,
             )
 
@@ -183,20 +172,19 @@ class GitNetworkToolsTests(unittest.TestCase):
             hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_current_branch", return_value="feat-branch"),
                 mock.patch.object(mb, "_run", return_value="exit_code=0\nforced") as run_mock_nv,
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             ):
-                out = mb.git(action="push", force_with_lease=True)
+                out = mb.git(args=["push", "-u", "--force-with-lease", "origin", "feat-branch"])
             self.assertIn("exit_code=0", out)
             run_mock_nv.assert_called_once_with(
-                ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "--force-with-lease", "--", "origin", "feat-branch"],
+                ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "--force-with-lease", "origin", "feat-branch"],
                 cwd=root,
-                timeout=60,
+                timeout=120,
                 use_git_auth=True,
             )
 
-    def test_git_fetch_command_validation_and_git_auth(self) -> None:
+    def test_git_fetch_and_empty_args_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with (
@@ -204,21 +192,19 @@ class GitNetworkToolsTests(unittest.TestCase):
                 mock.patch.object(mb, "_run", return_value="exit_code=0\nfetched") as run_mock,
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             ):
-                out = mb.git(action="fetch", remote="origin", ref="main", prune=True)
+                out = mb.git(args=["fetch", "--prune", "origin", "main"])
             self.assertIn("fetched", out)
             run_mock.assert_called_once_with(
-                ["git", "fetch", "--prune", "--", "origin", "main"],
+                ["git", "fetch", "--prune", "origin", "main"],
                 cwd=root,
-                timeout=60,
+                timeout=120,
                 use_git_auth=True,
             )
 
-            with mock.patch.object(mb, "_resolve_git_root", return_value=root):
-                with self.assertRaises(ValueError):
-                    mb.git(action="fetch", remote="-bad")
-                with self.assertRaises(ValueError):
-                    mb.git(action="fetch", ref="--upload-pack=evil")
-
+            with self.assertRaises(ValueError):
+                mb.git(args=[])
+            with self.assertRaises(ValueError):
+                mb.git(args=["   "])
 
 if __name__ == "__main__":
     unittest.main()

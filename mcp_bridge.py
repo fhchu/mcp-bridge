@@ -44,9 +44,6 @@ REPOS_SEARCH_DIRS = _default_repos_search_dirs()
 
 _GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
-BLOCKED_PREFIXES = (".git",)
-BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".secret")
-
 _SENT_RULE_DIGESTS: set[str] = set()
 _SENT_RULE_LOCK = threading.Lock()
 
@@ -109,25 +106,6 @@ def _finalize_result(
         ok=_result_ok(result),
     )
     return out
-
-
-ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
-
-
-def _check_blocked_path(rel: Path, suffix: str) -> str | None:
-    parts = rel.parts
-    rel_str = rel.as_posix()
-    for prefix in BLOCKED_PREFIXES:
-        if rel_str == prefix or rel_str.startswith(prefix + "/"):
-            return f"Access blocked for {prefix}"
-    if any(
-        (part.startswith(".env") or part.endswith(".env")) and part.lower() not in ALLOWED_ENV_TEMPLATES
-        for part in parts
-    ):
-        return "Access blocked for env/secret file"
-    if suffix.lower() in BLOCKED_SUFFIXES:
-        return "Access blocked for key/cert file"
-    return None
 
 
 DEFAULT_WORKTREE_DIR = ".worktrees"
@@ -306,62 +284,6 @@ def _resolve_github_target(repo: str = "", worktree: str = "") -> tuple[Path | N
     return _resolve_git_root(cleaned, worktree=worktree), None
 
 
-def _check_staging_secrets(root: Path, rels: list[str] | None = None) -> None:
-    """Fail closed if git status shows any non-deleted blocked/secret file in the staging scope."""
-    cmd = ["git", "status", "--porcelain", "-uall", "-z"]
-    if rels:
-        cmd.extend(["--", *rels])
-    action_label = "git add" if rels else "git add -A"
-    try:
-        st = subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, shell=False)
-    except OSError as err:
-        raise ValueError(f"Failed to inspect working tree before {action_label}: {err}") from err
-    if st.returncode != 0:
-        err_detail = (st.stderr or st.stdout or "").strip()
-        raise ValueError(f"git status failed before {action_label} (exit {st.returncode}): {err_detail}")
-    if not st.stdout:
-        return
-    tokens = st.stdout.split("\0")
-    i = 0
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
-        if len(entry) < 4:
-            continue
-        code = entry[:2]
-        rel_str = entry[3:]
-        if code[0] in {"R", "C"} and i < len(tokens):
-            i += 1
-        if code in {" D", "D "}:
-            continue
-        rel_path = Path(rel_str)
-        reason = _check_blocked_path(rel_path, rel_path.suffix)
-        if reason:
-            raise ValueError(f"{reason} (refusing {action_label}): {rel_str}")
-
-
-def _stage_paths(root: Path, paths: list[str] | None) -> str:
-    if not paths:
-        _check_staging_secrets(root)
-        return _run(["git", "add", "-A"], cwd=root)
-    rels: list[str] = []
-    for raw_path in paths:
-        raw = Path(raw_path).expanduser()
-        target = (raw if raw.is_absolute() else root / raw).resolve()
-        if not target.is_relative_to(root):
-            raise ValueError(f"Path escapes repo root: {raw_path}")
-        owning = _owning_worktree_root(root, target)
-        if owning is not None and owning != root:
-            raise ValueError(f"Path is outside repo root: {raw_path}")
-        rel_path = target.relative_to(root)
-        reason = _check_blocked_path(rel_path, target.suffix)
-        if reason:
-            raise ValueError(f"{reason}: {raw_path}")
-        rels.append(rel_path.as_posix())
-    _check_staging_secrets(root, rels)
-    return _run(["git", "add", "--", *rels], cwd=root)
-
-
 _QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 _AGY_CMD_RE = re.compile(r"(?:^|[;&|(\n`])\s*(?:(?:\w+=\S+|env|nohup|time|command|exec|sudo)\s+)*(?:\S*/)?agy(?=$|[;&|)\s`])")
 
@@ -528,137 +450,39 @@ def shell(
     )
 
 
-def _git_push_impl(
-    root: Path,
-    *,
-    remote: str,
-    branch: str,
-    force_with_lease: bool,
-    repo: str,
-) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
-        raise ValueError("Invalid remote name")
-    target_branch = branch.strip() or _current_branch(root)
-    if target_branch.startswith("refs/heads/"):
-        target_branch = target_branch[len("refs/heads/") :]
-
-    if target_branch == "HEAD":
-        raise ValueError(f"Invalid or detached branch: {target_branch}")
-    if force_with_lease and target_branch in {"main", "master"}:
-        target_label = repo.strip() or root.name
-        return f"Refused: cannot force-push '{target_branch}' on {target_label}."
-
-    target_branch = _session._validate_ref(target_branch, "branch name")
-    cmd = ["git", *_hooks._git_hooks_path_args(root), "push", "-u"]
-    if force_with_lease:
-        cmd.append("--force-with-lease")
-    cmd.extend(["--", remote, target_branch])
-    return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
-
-
 @mcp.tool()
 def git(
-    action: Literal["commit", "fetch", "push"],
-    message: str = "",
-    paths: list[str] | None = None,
-    push: bool = False,
-    remote: str = "origin",
-    ref: str = "",
-    branch: str = "",
-    prune: bool = False,
-    force_with_lease: bool = False,
+    args: list[str],
     repo: str = "",
     worktree: str = "",
 ) -> str:
-    """Run guarded git operations in any local repo: 'commit' (optional push=True), 'fetch', or 'push'.
+    """Run any git command in a local repo or worktree with GH_TOKEN HTTPS auth and native repo hooks.
 
-    - 'commit': blocks secret files, stages, runs resolved pre-commit hook once (when present), commits, and optionally pushes.
-    - 'fetch': fetches remote refs using GH_TOKEN for github.com HTTPS remotes.
-    - 'push': runs resolved pre-push hook once (when present) and pushes using GH_TOKEN HTTPS auth.
+    Passes args directly to git (e.g. ['status'], ['add', '-A'], ['commit', '-m', '...'],
+    ['push', '-u', 'origin', 'main'], ['fetch', '--prune'], ['rebase', 'origin/main'], ['clone', '...']).
+    Falls back to .githooks/ when core.hooksPath is unset.
     """
-    root = _resolve_git_root(repo, worktree=worktree)
+    clean_args = [str(a) for a in args]
+    if clean_args and clean_args[0] == "git":
+        clean_args = clean_args[1:]
+    if not clean_args or not clean_args[0].strip():
+        raise ValueError("args must be a non-empty list of git arguments")
 
-    if action == "commit":
-        if not message.strip():
-            raise ValueError("message must be non-empty when action='commit'")
-        add_out = _stage_paths(root, paths)
-        if not add_out.startswith("exit_code=0\n"):
-            return _finalize_result(
-                f"Refused: git add failed:\n{add_out}",
-                tool="git",
-                action="commit",
-                repo_label=str(root),
-                worktree=worktree,
-                summary=message,
-                root=root,
-                inject_rules=False,
-            )
-        commit_cmd = ["git", *_hooks._git_hooks_path_args(root), "commit", "-m", message]
-        out = _run(commit_cmd, cwd=root)
-        res = out
-        if push and out.startswith("exit_code=0\n"):
-            push_out = _git_push_impl(
-                root,
-                remote=remote,
-                branch=branch,
-                force_with_lease=force_with_lease,
-                repo=repo,
-            )
-            res = f"{res}\n\n== Push ==\n{push_out}".strip()
-        return _finalize_result(
-            res,
-            tool="git",
-            action="commit",
-            repo_label=str(root),
-            worktree=worktree,
-            summary=message,
-            root=root,
-            inject_rules=True,
-        )
-
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote):
-        raise ValueError("Invalid remote name")
-
-    if action == "fetch":
-        cmd = ["git", "fetch"]
-        if prune:
-            cmd.append("--prune")
-        cmd.extend(["--", remote])
-        target_ref = ref.strip()
-        if target_ref:
-            cmd.append(_session._validate_ref(target_ref, "ref"))
-        out = _run(cmd, cwd=root, timeout=60, use_git_auth=True)
-        return _finalize_result(
-            out,
-            tool="git",
-            action="fetch",
-            repo_label=str(root),
-            worktree=worktree,
-            summary=f"{remote} {target_ref}".strip(),
-            root=root,
-            inject_rules=True,
-        )
-
-    if action == "push":
-        out = _git_push_impl(
-            root,
-            remote=remote,
-            branch=branch,
-            force_with_lease=force_with_lease,
-            repo=repo,
-        )
-        return _finalize_result(
-            out,
-            tool="git",
-            action="push",
-            repo_label=str(root),
-            worktree=worktree,
-            summary=f"{remote} {branch}".strip(),
-            root=root,
-            inject_rules=True,
-        )
-
-    raise ValueError(f"Invalid git action: {action}")
+    subcmd = clean_args[0]
+    require_git = subcmd not in {"clone", "init"}
+    root = _resolve_git_root(repo, worktree=worktree, require_git=require_git)
+    hooks_args = _hooks._git_hooks_path_args(root) if require_git else []
+    out = _run(["git", *hooks_args, *clean_args], cwd=root, timeout=120, use_git_auth=True)
+    return _finalize_result(
+        out,
+        tool="git",
+        action=subcmd,
+        repo_label=str(root),
+        worktree=worktree,
+        summary=" ".join(clean_args),
+        root=root,
+        inject_rules=True,
+    )
 
 
 @mcp.tool()

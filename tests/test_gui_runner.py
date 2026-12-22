@@ -188,6 +188,11 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self._thread.start()
 
         self._patches = [
+            mock.patch.dict(
+                os.environ,
+                {k: v for k, v in os.environ.items() if k not in {"GUI_RUNNER_TOKEN", "GUI_RUNNER_SCRIPTS", "GUI_RUNNER_PORT"}},
+                clear=True,
+            ),
             mock.patch.object(mb, "MCP_DIR", self.mcp_dir),
             mock.patch.object(mb, "REPO_ROOT", self.repo),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),

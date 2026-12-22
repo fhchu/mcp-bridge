@@ -22,7 +22,7 @@ Code edits take effect automatically on the next turn (fresh stdio process per t
 | Tool | Actions | Purpose |
 | --- | --- | --- |
 | `shell` | `run`, `poll`, `kill` | Run host commands with 25s async handoff; strips secrets, blocks `agy`, enforces `.agents/hooks.json` `PreToolUse` hooks |
-| `git` | `commit`, `fetch`, `push` | Secret-free staging, `GH_TOKEN` HTTPS auth, native `pre-commit` / `pre-push` hooks (falls back to `.githooks/` if `core.hooksPath` is unset) |
+| `git` | `args=[...]` | Run any `git` subcommand with `GH_TOKEN` HTTPS auth and native repo hooks (falls back to `.githooks/` if `core.hooksPath` is unset) |
 | `worktree` | `list`, `new`, `done` | Stateless worktree management via `.agents/bin/worktree.sh` (when present) or native `git worktree` — pass `worktree=...` explicitly |
 | `pr` | `view`, `create`, `update`, `stack_link` | GitHub REST/GraphQL via Python OpenSSL (`GH_TOKEN`, no `gh` CLI); accepts local repos or remote `owner/repo` slugs |
 
@@ -32,7 +32,7 @@ All `.agents/` integrations are capability-driven per target repo: `.agents/AGEN
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GH_TOKEN` | *(required for GitHub)* | GitHub PAT for `git fetch`/`push` and `pr` (stripped from `shell` and scrubbed from output/logs) |
+| `GH_TOKEN` | *(required for GitHub)* | GitHub PAT for `git` remote ops and `pr` (stripped from `shell` and scrubbed from output/logs) |
 | `REPO_ROOT` | `~/Documents` | Default repo when `repo=""` |
 | `MCP_REPOS_DIRS` | `~/Documents/GitHub:~/Documents` | Search path for short repo names (e.g. `repo="my-app"`) |
 | `MCP_AUDIT_LOG` | `$TMPDIR/mcp-bridge-logs/audit.jsonl` | Scrubbed JSONL tool-call log (`off` to disable) |
