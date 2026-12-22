@@ -3,6 +3,7 @@
 import os
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -106,6 +107,21 @@ class ShellToolTests(unittest.TestCase):
         self.assertIn("Blocked: Do not invoke agy", out_agy)
         self.assertIn("main session", out_agy)
 
+    def test_spill_log_prunes_files_older_than_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            spill_dir = Path(td)
+            old_log = spill_dir / "shell-old123.log"
+            old_log.write_text("stale", encoding="utf-8")
+            old_mtime = time.time() - shell_runner.SHELL_SPILL_TTL_SECONDS - 60
+            os.utime(old_log, (old_mtime, old_mtime))
+            fresh_log = spill_dir / "shell-fresh.log"
+            fresh_log.write_text("recent", encoding="utf-8")
+            with mock.patch.object(shell_runner, "SHELL_SPILL_DIR", spill_dir):
+                written = shell_runner._write_spill_log("new123", "hello")
+            self.assertIsNotNone(written)
+            self.assertFalse(old_log.exists())
+            self.assertTrue(fresh_log.exists())
+
     def test_shell_spills_large_output_and_keeps_tail(self) -> None:
         cmd = "python3 -c \"print('HEAD_LINE'); print('x\\n' * 6000); print('TAIL_ASSERTION_OK')\""
         out = mb.shell(cmd)
@@ -162,23 +178,19 @@ class GitNetworkToolsTests(unittest.TestCase):
                 use_git_auth=True,
             )
 
-            # With .githooks/pre-push: runs hook once and passes --no-verify + use_git_auth=True
+            # With .githooks/ and no core.hooksPath: passes -c core.hooksPath=.githooks + use_git_auth=True
             (root / ".githooks").mkdir()
-            pre_push = root / ".githooks/pre-push"
-            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            pre_push.chmod(0o755)
+            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_current_branch", return_value="feat-branch"),
-                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
                 mock.patch.object(mb, "_run", return_value="exit_code=0\nforced") as run_mock_nv,
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             ):
                 out = mb.git(action="push", force_with_lease=True)
             self.assertIn("exit_code=0", out)
-            hook_mock.assert_called_once_with("feat-branch", root, mb.MCP_DIR, remote="origin", hook=pre_push)
             run_mock_nv.assert_called_once_with(
-                ["git", "push", "-u", "--no-verify", "--force-with-lease", "--", "origin", "feat-branch"],
+                ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "--force-with-lease", "--", "origin", "feat-branch"],
                 cwd=root,
                 timeout=60,
                 use_git_auth=True,

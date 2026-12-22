@@ -8,11 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import github_api
 import hooks
 import mcp_bridge as mb
-import session
-import shell_parser
 
 
 class AlwaysOnContextTests(unittest.TestCase):
@@ -98,167 +95,45 @@ class AlwaysOnContextTests(unittest.TestCase):
                 hooks._run_session_start_hooks(root, mb.MCP_DIR, force=True)
                 self.assertEqual(counter.read_text(), "2")
 
-    def test_pre_push_hook_receives_git_https_auth_and_scrubs_secrets(self) -> None:
+    def test_git_hooks_path_args_uses_githooks_when_unconfigured_and_caches(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            mcp_dir = root / "mcp"
-            mcp_dir.mkdir()
-            token = "ghp_pre_push_secret_token_987654"
-            (mcp_dir / ".env").write_text(f"GH_TOKEN={token}\n", encoding="utf-8")
-            githooks = root / ".githooks"
-            githooks.mkdir()
-            pre_push = githooks / "pre-push"
-            pre_push.write_text(
-                "#!/usr/bin/env python3\n"
-                "import os\n"
-                "print('count=' + os.environ.get('GIT_CONFIG_COUNT', ''))\n"
-                "print('key0=' + os.environ.get('GIT_CONFIG_KEY_0', ''))\n"
-                "print('val0=' + os.environ.get('GIT_CONFIG_VALUE_0', ''))\n"
-                "print('tok=' + os.environ.get('GH_TOKEN', ''))\n",
-                encoding="utf-8",
+            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
+
+            # No .githooks/ -> empty
+            self.assertEqual(hooks._git_hooks_path_args(root), [])
+
+            # .githooks/ present, core.hooksPath unset -> returns -c override
+            (root / ".githooks").mkdir()
+            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
+            self.assertEqual(hooks._git_hooks_path_args(root), ["-c", "core.hooksPath=.githooks"])
+
+            # core.hooksPath configured -> defers to repo config (no override)
+            subprocess.run(
+                ["git", "config", "core.hooksPath", "my-hooks"],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                check=True,
+                capture_output=True,
             )
-            pre_push.chmod(0o755)
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("GH_TOKEN", None)
-                os.environ.pop("GITHUB_TOKEN", None)
-                os.environ.pop("GIT_CONFIG_COUNT", None)
-                ok, note = hooks._run_pre_push_hook(
-                    "feat/x", root, mcp_dir, tip="a" * 40, hook=pre_push
-                )
-            self.assertTrue(ok)
-            self.assertIn("count=1", note)
-            self.assertIn("key0=http.https://github.com/.extraHeader", note)
-            self.assertIn("val0=Authorization: Basic [REDACTED]", note)
-            self.assertIn("tok=[REDACTED]", note)
-            self.assertNotIn(token, note)
+            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
+            self.assertEqual(hooks._git_hooks_path_args(root), [])
 
 
 class GitHooksWorkflowTests(unittest.TestCase):
-    def test_pre_commit_hook_runs_after_staging_avoids_double_run_and_scrubs_secrets(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            hook_path = githooks / "pre-commit"
-            hook_path.write_text(
-                "#!/usr/bin/env bash\necho \"Blocked: run check.sh token=$GH_TOKEN\" >&2\nexit 1\n",
-                encoding="utf-8",
-            )
-            hook_path.chmod(0o755)
-            with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_supersecret123"}, clear=False),
-                mock.patch.object(session, "_load_mcp_env", return_value={}),
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n") as stage_mock,
-                mock.patch.object(mb, "_run") as commit_mock,
-            ):
-                out_commit = mb.git(action="commit", message="fix")
-            self.assertIn("Blocked: run check.sh", out_commit)
-            self.assertNotIn("ghp_supersecret123", out_commit)
-            stage_mock.assert_called_once_with(root, None)
-            commit_mock.assert_not_called()
-
-            hook_path.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            hook_path.chmod(0o755)
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\ncommitted") as run_mock,
-            ):
-                out_ok = mb.git(action="commit", message="fix")
-            self.assertIn("committed", out_ok)
-            run_mock.assert_called_once_with(["git", "commit", "--no-verify", "-m", "fix"], cwd=root)
-
     def test_mcp_bridge_repo_has_executable_pre_commit_hook(self) -> None:
         hook = mb.MCP_DIR / ".githooks/pre-commit"
         self.assertTrue(hook.is_file())
         self.assertTrue(os.access(hook, os.X_OK))
 
-    def test_pre_push_hook_gates_git_push_only(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            pre_push = githooks / "pre-push"
-            pre_push.write_text(
-                "#!/usr/bin/env python3\n"
-                "import sys\n"
-                "line = sys.stdin.read().strip()\n"
-                "print(f'Blocked: {line} needs review', file=sys.stderr)\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
-            )
-            pre_push.chmod(0o755)
-            sha = "a" * 40
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_current_branch", return_value="feat/demo"),
-                mock.patch.object(hooks, "_resolve_branch_tip", return_value=sha),
-                mock.patch.object(mb, "_run") as run_mock,
-            ):
-                out_push = mb.git(action="push", remote="origin", branch="feat/demo")
-            self.assertIn(f"refs/heads/feat/demo {sha}", out_push)
-            self.assertIn("needs review", out_push)
-            run_mock.assert_not_called()
-
-            # pr(create) does not re-run pre-push (git push already runs it)
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_current_branch", return_value="feat/demo"),
-                mock.patch.object(hooks, "_run_pre_push_hook") as push_hook_mock,
-                mock.patch.object(github_api, "_create_github_pr_api", return_value="exit_code=0\nhttps://example/1"),
-            ):
-                out_pr = mb.pr(action="create", title="Title", body="Body", base="main", draft=False)
-            self.assertIn("exit_code=0", out_pr)
-            push_hook_mock.assert_not_called()
-
-    def test_shell_bypasses_git_hooks_and_blocks_git_push_on_hooked_repos(self) -> None:
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git commit --no-verify -m 'x'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git commit -n -m 'x'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git commit -an -m 'x'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git push --no-verify origin feat/x"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git -c core.hooksPath=/dev/null commit -m 'x'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("git -c core.hookspath=foo push origin feat/x"))
-        self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git push -n origin feat/x"))
-        self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git commit -m -n"))
-        self.assertIsNone(shell_parser._shell_bypasses_git_hooks("git commit -m 'fix bug'"))
-
-        self.assertIsNotNone(shell_parser._shell_invokes_git_push("git push origin feat/x"))
-        self.assertIsNotNone(shell_parser._shell_invokes_git_push("(cd . && git -C sub push --all)"))
-        self.assertIsNotNone(shell_parser._shell_invokes_git_push("echo `git push`"))
-        self.assertIsNone(shell_parser._shell_invokes_git_push("git status && echo git push"))
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            (root / ".githooks").mkdir()
-            pre_push = root / ".githooks/pre-push"
-            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            pre_push.chmod(0o755)
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                blocked = mb.shell("git push origin feat/x")
-            self.assertIn("Use git(action='push', ...) instead", blocked)
-
-        # Without .githooks/pre-push, shell does not block git push
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-            fake_bin = root / "fake_bin"
-            fake_bin.mkdir()
-            (fake_bin / "git").write_text("#!/bin/sh\necho fake_pushed\nexit 0\n", encoding="utf-8")
-            (fake_bin / "git").chmod(0o755)
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                out = mb.shell(f"PATH='{fake_bin}':$PATH git push origin main")
-            self.assertIn("fake_pushed", out)
+    def test_shell_blocks_agy_and_allows_non_invocations(self) -> None:
+        self.assertIsNotNone(mb._shell_invokes_agy("agy chat"))
+        self.assertIsNotNone(mb._shell_invokes_agy("echo ok && exec agy -p hi"))
+        self.assertIsNotNone(mb._shell_invokes_agy("echo `agy`"))
+        self.assertIsNone(mb._shell_invokes_agy("echo agy"))
+        self.assertIsNone(mb._shell_invokes_agy("git diff agy"))
+        self.assertIsNone(mb._shell_invokes_agy("echo 'agy chat'"))
 
 
 class DynamicHooksTests(unittest.TestCase):
@@ -354,126 +229,3 @@ class DynamicHooksTests(unittest.TestCase):
             self.assertFalse(ok_re)
             self.assertIn("invalid PreToolUse matcher", msg_re)
 
-    def test_resolve_git_hook_respects_core_hooks_path_fallback_git_hooks_and_executable_bit(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-
-            # Standard .git/hooks/pre-commit requires executable bit
-            git_hook = root / ".git/hooks/pre-commit"
-            git_hook.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            git_hook.chmod(0o644)
-            self.assertIsNone(hooks._resolve_git_hook(root, "pre-commit"))
-            git_hook.chmod(0o755)
-            self.assertEqual(hooks._resolve_git_hook(root, "pre-commit"), git_hook)
-
-            # .githooks/ takes precedence over .git/hooks/ when core.hooksPath is unset
-            (root / ".githooks").mkdir()
-            githooks_pc = root / ".githooks/pre-commit"
-            githooks_pc.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            githooks_pc.chmod(0o755)
-            self.assertEqual(hooks._resolve_git_hook(root, "pre-commit"), githooks_pc)
-
-            # Explicit core.hooksPath overrides both and does NOT fall back when a hook is absent
-            custom = root / "my-hooks"
-            custom.mkdir()
-            custom_pc = custom / "pre-commit"
-            custom_pc.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(0)\n", encoding="utf-8")
-            custom_pc.chmod(0o755)
-            githooks_pp = root / ".githooks/pre-push"
-            githooks_pp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            githooks_pp.chmod(0o755)
-            subprocess.run(
-                ["git", "config", "core.hooksPath", "my-hooks"],
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                check=True,
-                capture_output=True,
-            )
-            self.assertEqual(hooks._resolve_git_hook(root, "pre-commit"), custom_pc)
-            self.assertIsNone(hooks._resolve_git_hook(root, "pre-push"))
-
-    def test_pre_commit_sees_staged_files_and_supports_python_shebang(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
-
-            # Python pre-commit hook in .git/hooks/ checking staged index via git diff --cached
-            hook = root / ".git/hooks/pre-commit"
-            hook.write_text(
-                "#!/usr/bin/env python3\n"
-                "import subprocess, sys\n"
-                "staged = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).splitlines()\n"
-                "if 'bad.txt' in staged:\n"
-                "    print('Blocked: bad.txt staged', file=sys.stderr)\n"
-                "    sys.exit(1)\n"
-                "if 'good.txt' not in staged:\n"
-                "    print('Blocked: index was empty', file=sys.stderr)\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
-            hook.chmod(0o755)
-            (root / "bad.txt").write_text("nope\n", encoding="utf-8")
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                out_bad = mb.git(action="commit", message="try bad", paths=["bad.txt"])
-            self.assertIn("Blocked: bad.txt staged", out_bad)
-
-            subprocess.run(["git", "rm", "--cached", "bad.txt"], cwd=root, check=True, capture_output=True)
-            (root / "good.txt").write_text("ok\n", encoding="utf-8")
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-            ):
-                out_good = mb.git(action="commit", message="add good", paths=["good.txt"])
-            self.assertIn("exit_code=0", out_good)
-
-    def test_bash_pre_push_receives_standard_args_and_allows_main_on_non_review_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init", "-b", "main"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "remote", "add", "origin", "https://github.com/owner/demo.git"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-            )
-            (root / "a.txt").write_text("hello\n", encoding="utf-8")
-            subprocess.run(["git", "add", "a.txt"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
-            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-
-            hook = root / ".git/hooks/pre-push"
-            hook.write_text(
-                "#!/usr/bin/env bash\n"
-                "read -r lref lsha rref rsha\n"
-                "echo \"hook-args=$1|$2|$lref|$lsha|$rsha\"\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            hook.chmod(0o755)
-
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock,
-            ):
-                out = mb.git(action="push", remote="origin", branch="main")
-            self.assertIn(f"hook-args=origin|https://github.com/owner/demo.git|refs/heads/main|{head_sha}|{'0' * 40}", out)
-            self.assertIn("pushed", out)
-            run_mock.assert_called_once_with(
-                ["git", "push", "-u", "--no-verify", "--", "origin", "main"],
-                cwd=root,
-                timeout=60,
-                use_git_auth=True,
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()

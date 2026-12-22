@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest import mock
 
 import github_api
-import hooks
 import mcp_bridge as mb
 
 
@@ -329,7 +328,6 @@ class GitHubRestToolsTests(unittest.TestCase):
     def test_pr_create_uses_rest_api_only_and_never_falls_back_to_gh_cli(self) -> None:
         with (
             mock.patch.object(mb, "_current_branch", return_value="feat/rest-only"),
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(github_api, "_mcp_env", return_value=({}, {})),
             mock.patch.object(mb, "_run") as run_mock,
         ):
@@ -339,7 +337,6 @@ class GitHubRestToolsTests(unittest.TestCase):
 
         with (
             mock.patch.object(mb, "_current_branch", return_value="feat/rest-only"),
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
             mock.patch.object(
                 github_api,
                 "_github_api_request",

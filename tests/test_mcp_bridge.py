@@ -15,7 +15,6 @@ import github_api
 import hooks
 import mcp_bridge as mb
 import session
-import shell_parser
 import shell_runner
 
 
@@ -56,29 +55,19 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertIn("partial err", out)
         killpg_mock.assert_called_once()
 
-    def test_git_push_rejects_leading_hyphen_remote_and_gates_hooked_repo(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Invalid remote name"):
-            mb.git(action="push", remote="--delete", branch="feat/x")
-
-        expected_hook = self.root / ".githooks/pre-push"
-        with (
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
-            mock.patch.object(mb, "_run", return_value="exit_code=0\nok") as run_mock,
-        ):
+    def test_git_push_rejects_leading_hyphen_remote_and_runs_native_hooks(self) -> None:
+        with self.assertRaises(ValueError):
+            mb.git(action="push", remote="--upload-pack=evil", branch="feat/x")
+        hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
+        with mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock:
             out = mb.git(action="push", remote="origin", branch="feat/x")
-        self.assertIn("exit_code=0", out)
-        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR, remote="origin", hook=expected_hook)
-        self.assertEqual(run_mock.call_args.args[0], ["git", "push", "-u", "--no-verify", "--", "origin", "feat/x"])
-        self.assertTrue(run_mock.call_args.kwargs.get("use_git_auth"))
-
-        with (
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Blocked")) as hook_mock,
-            mock.patch.object(mb, "_run") as run_mock,
-        ):
-            out = mb.git(action="push", remote="origin", branch="feat/x")
-        self.assertEqual(out, "Blocked")
-        hook_mock.assert_called_once_with("feat/x", self.root, mb.MCP_DIR, remote="origin", hook=expected_hook)
-        run_mock.assert_not_called()
+        self.assertIn("pushed", out)
+        run_mock.assert_called_once_with(
+            ["git", "-c", "core.hooksPath=.githooks", "push", "-u", "--", "origin", "feat/x"],
+            cwd=self.root,
+            timeout=60,
+            use_git_auth=True,
+        )
 
     def test_git_commit_aborts_when_git_add_fails(self) -> None:
         clean_status = subprocess.CompletedProcess(
@@ -88,7 +77,6 @@ class GitAndSubprocessTests(unittest.TestCase):
             stderr="",
         )
         with (
-            mock.patch.object(hooks, "_run_pre_commit_hook", return_value=(True, "")),
             mock.patch.object(subprocess, "run", return_value=clean_status),
             mock.patch.object(mb, "_run", return_value="exit_code=128\nfatal: index.lock") as run_mock,
         ):
@@ -100,14 +88,12 @@ class GitAndSubprocessTests(unittest.TestCase):
         with (
             mock.patch.object(mb, "_stage_paths", return_value="exit_code=0\n"),
             mock.patch.object(mb, "_current_branch", return_value="feat/combo"),
-            mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
             mock.patch.object(mb, "_run", side_effect=["exit_code=0\ncommitted", "exit_code=0\npushed"]) as run_mock,
         ):
             out = mb.git(action="commit", message="feat: combo", push=True)
         self.assertIn("committed", out)
         self.assertIn("== Push ==", out)
         self.assertIn("pushed", out)
-        hook_mock.assert_called_once()
         self.assertEqual(run_mock.call_count, 2)
 
     def test_worktree_new_with_fetch_true_fetches_before_adding(self) -> None:
@@ -171,13 +157,11 @@ class GitAndSubprocessTests(unittest.TestCase):
 
 
 class ParityFixesTests(unittest.TestCase):
-    def test_multiline_shell_and_env_flags_enforce_guardrails(self) -> None:
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo hi\nagy chat"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("env -u FOO git commit --no-verify -m 'fix'"))
-        self.assertIsNone(shell_parser._shell_invokes_blocked_review("git diff agy"))
-        self.assertIsNone(shell_parser._shell_invokes_blocked_review("echo agy"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("if true; then git commit -n -m 'ok'; fi"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("time git commit --no-verify -m 'ok'"))
+    def test_multiline_shell_blocks_agy_only(self) -> None:
+        self.assertIsNotNone(mb._shell_invokes_agy("echo hi\nagy chat"))
+        self.assertIsNotNone(mb._shell_invokes_agy("env agy -p hi"))
+        self.assertIsNone(mb._shell_invokes_agy("git diff agy"))
+        self.assertIsNone(mb._shell_invokes_agy("echo agy"))
 
     def test_worktree_new_done_and_list_are_stateless_and_capability_driven(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -271,15 +255,6 @@ class ParityFixesTests(unittest.TestCase):
                     mb.shell(command="   ")
                 with self.assertRaisesRegex(ValueError, "Invalid shell action"):
                     mb.shell(action="nope")  # type: ignore[arg-type]
-
-    def test_merged_punctuation_tokens_split_shell_commands(self) -> None:
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(cd sub && ./test.sh)\ngit commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("./lint.sh &&\ngit commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("echo ok;\ngit commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("(echo ok); git commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("((1)); git commit -n -m 'fix'"))
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo ok;\nagy chat"))
-        self.assertIsNotNone(shell_parser._shell_invokes_git_push("echo ok;\ngit push origin main"))
 
     def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -410,8 +385,7 @@ class AuditFixesTests(unittest.TestCase):
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(github_api, "_github_api_get", return_value=(True, pr_meta)),
-                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")),
-                mock.patch.object(github_api, "_github_api_request", return_value=(True, pr_meta)),
+                    mock.patch.object(github_api, "_github_api_request", return_value=(True, pr_meta)),
                 mock.patch.object(github_api, "_github_graphql_request", return_value=(False, "exit_code=1\nGraphQL boom")),
             ):
                 out = mb.pr(action="update", number=9, title="New Title", draft=False)
@@ -454,18 +428,20 @@ class AuditFixesTests(unittest.TestCase):
             session._validate_ref("refs/heads/main", "branch name", disallow_main=True)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            (root / ".githooks").mkdir()
-            pre_push = root / ".githooks/pre-push"
-            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            pre_push.chmod(0o755)
+            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Need review")) as hook_mock,
+                mock.patch.object(mb, "_run", return_value="exit_code=0\npushed") as run_mock,
             ):
                 out_pr = mb.git(action="push", branch="refs/heads/feat-pr")
-            self.assertEqual(out_pr, "Need review")
-            hook_mock.assert_called_once_with("feat-pr", root, mb.MCP_DIR, remote="origin", hook=pre_push)
+            self.assertIn("pushed", out_pr)
+            run_mock.assert_called_once_with(
+                ["git", "push", "-u", "--", "origin", "feat-pr"],
+                cwd=root,
+                timeout=60,
+                use_git_auth=True,
+            )
 
     def test_shell_job_kill_is_noop_after_clean_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -547,18 +523,6 @@ class AuditFixesTests(unittest.TestCase):
 
 
 class AuditPass3Tests(unittest.TestCase):
-    def test_shell_parser_backticks_and_heredocs(self):
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo `agy`"))
-        self.assertIsNotNone(shell_parser._shell_invokes_blocked_review('echo "it\'s" && echo `agy`'))
-        self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("echo `git commit -n -m x`"))
-        self.assertIsNotNone(shell_parser._shell_invokes_git_push("echo `git push origin main`"))
-
-        heredoc_cmd = "cat <<'EOF'\nagy\ngit commit --no-verify -m fake\ngit push origin main\nit's fine\nEOF\necho ok"
-        self.assertIsNone(shell_parser._shell_invokes_blocked_review(heredoc_cmd))
-        self.assertIsNone(shell_parser._shell_bypasses_git_hooks(heredoc_cmd))
-        self.assertIsNone(shell_parser._shell_invokes_git_push(heredoc_cmd))
-
-
     def test_resolve_worktree_handles_subdirs_and_rejects_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

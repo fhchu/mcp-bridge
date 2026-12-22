@@ -20,12 +20,27 @@ SHELL_MAX_WAIT_SECONDS = 60
 SHELL_JOB_TTL_SECONDS = 600
 SHELL_MAX_JOBS = 32
 SHELL_SPILL_DIR = Path(tempfile.gettempdir()) / "mcp-bridge-logs"
+SHELL_SPILL_TTL_SECONDS = 86_400
+
+
+def _prune_spill_logs() -> None:
+    cutoff = time.time() - SHELL_SPILL_TTL_SECONDS
+    try:
+        for entry in SHELL_SPILL_DIR.glob("shell-*.log"):
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _write_spill_log(job_id: str, text: str) -> Path | None:
     """Persist full scrubbed output to a private temp file when truncated."""
     try:
         SHELL_SPILL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _prune_spill_logs()
         path = SHELL_SPILL_DIR / f"shell-{job_id}.log"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:

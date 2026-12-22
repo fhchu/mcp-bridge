@@ -16,7 +16,6 @@ import github_api as _gh
 import gui_runner as _gui
 import hooks as _hooks
 import session as _session
-import shell_parser as _parser
 import shell_runner as _runner
 
 MCP_DIR = Path(__file__).resolve().parent
@@ -181,21 +180,7 @@ def _owning_worktree_root(repo_root: Path, p: Path) -> Path | None:
     return resolved_root
 
 
-def _git_toplevel(path: Path) -> Path | None:
-    """Return the git worktree toplevel for `path`, or None if it is not inside a git repo."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    return Path(proc.stdout.strip()).resolve()
+_git_toplevel = _session._git_toplevel
 
 
 def _run(
@@ -377,26 +362,26 @@ def _stage_paths(root: Path, paths: list[str] | None) -> str:
     return _run(["git", "add", "--", *rels], cwd=root)
 
 
+_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_AGY_CMD_RE = re.compile(r"(?:^|[;&|(\n`])\s*(?:(?:\w+=\S+|env|nohup|time|command|exec|sudo)\s+)*(?:\S*/)?agy(?=$|[;&|)\s`])")
+
+
+def _shell_invokes_agy(command: str) -> str | None:
+    """Return a block message if the shell command invokes agy (to avoid spending agy quota)."""
+    if _AGY_CMD_RE.search(_QUOTED_RE.sub(" ", command)):
+        return (
+            "Blocked: Do not invoke agy in shell (to avoid spending agy quota). "
+            "Review changes directly in the main session, or ask the user to run it externally."
+        )
+    return None
+
+
 def _check_shell_guards(cleaned: str, run_cwd: Path, root: Path) -> tuple[bool, list[str], str]:
-    """Run capability-driven shell guardrails and repo hooks. Returns (allowed, pre_notes, block_reason)."""
+    """Run agy quota guard and .agents/hooks.json PreToolUse hooks. Returns (allowed, pre_notes, block_reason)."""
     pre_notes: list[str] = []
-    blocked_review = _parser._shell_invokes_blocked_review(cleaned)
-    if blocked_review:
-        return False, pre_notes, blocked_review
-
-    if "git" in cleaned:
-        has_pre_commit = _hooks._resolve_git_hook(root, "pre-commit") is not None
-        has_pre_push = _hooks._resolve_git_hook(root, "pre-push") is not None
-
-        if has_pre_commit or has_pre_push:
-            hook_bypass = _parser._shell_bypasses_git_hooks(cleaned)
-            if hook_bypass:
-                return False, pre_notes, hook_bypass
-
-        if has_pre_push:
-            blocked_push = _parser._shell_invokes_git_push(cleaned)
-            if blocked_push:
-                return False, pre_notes, blocked_push
+    blocked_agy = _shell_invokes_agy(cleaned)
+    if blocked_agy:
+        return False, pre_notes, blocked_agy
 
     ok_hooks, hook_note = _hooks._run_pre_tool_use_hooks(cleaned, run_cwd, root, MCP_DIR)
     if not ok_hooks:
@@ -564,25 +549,11 @@ def _git_push_impl(
         return f"Refused: cannot force-push '{target_branch}' on {target_label}."
 
     target_branch = _session._validate_ref(target_branch, "branch name")
-    pre_push_hook = _hooks._resolve_git_hook(root, "pre-push")
-    if pre_push_hook is None:
-        cmd = ["git", "push", "-u"]
-        if force_with_lease:
-            cmd.append("--force-with-lease")
-        cmd.extend(["--", remote, target_branch])
-        return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
-
-    ok_hook, hook_note = _hooks._run_pre_push_hook(
-        target_branch, root, MCP_DIR, remote=remote, hook=pre_push_hook
-    )
-    if not ok_hook:
-        return hook_note
-    push_cmd = ["git", "push", "-u", "--no-verify"]
+    cmd = ["git", *_hooks._git_hooks_path_args(root), "push", "-u"]
     if force_with_lease:
-        push_cmd.append("--force-with-lease")
-    push_cmd.extend(["--", remote, target_branch])
-    out = _run(push_cmd, cwd=root, timeout=60, use_git_auth=True)
-    return f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
+        cmd.append("--force-with-lease")
+    cmd.extend(["--", remote, target_branch])
+    return _run(cmd, cwd=root, timeout=60, use_git_auth=True)
 
 
 @mcp.tool()
@@ -622,28 +593,9 @@ def git(
                 root=root,
                 inject_rules=False,
             )
-        pre_commit_hook = _hooks._resolve_git_hook(root, "pre-commit")
-        hook_note = ""
-        if pre_commit_hook is not None:
-            ok_hook, hook_note = _hooks._run_pre_commit_hook(root, MCP_DIR, hook=pre_commit_hook)
-            if not ok_hook:
-                return _finalize_result(
-                    hook_note,
-                    tool="git",
-                    action="commit",
-                    repo_label=str(root),
-                    worktree=worktree,
-                    summary=message,
-                    root=root,
-                    inject_rules=False,
-                )
-        commit_cmd = (
-            ["git", "commit", "--no-verify", "-m", message]
-            if pre_commit_hook is not None
-            else ["git", "commit", "-m", message]
-        )
+        commit_cmd = ["git", *_hooks._git_hooks_path_args(root), "commit", "-m", message]
         out = _run(commit_cmd, cwd=root)
-        res = f"{hook_note}\n{out}".strip() if (hook_note and hook_note not in out) else out
+        res = out
         if push and out.startswith("exit_code=0\n"):
             push_out = _git_push_impl(
                 root,

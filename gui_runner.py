@@ -155,20 +155,7 @@ def _parse_gui_invocation(
     return None
 
 
-def _git_toplevel(path: Path) -> Path | None:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    return Path(proc.stdout.strip()).resolve()
+_git_toplevel = _session._git_toplevel
 
 
 def _validate_gui_request(

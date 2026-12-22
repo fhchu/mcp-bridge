@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from session import _git_auth_env, _scrub, _shell_env, _strip_ansi
+from session import _scrub, _shell_env
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -62,50 +62,31 @@ def _parse_frontmatter_list(text: str, key: str) -> list[str]:
     return items
 
 
-def _hook_display_name(hook: Path, target_root: Path) -> str:
-    return hook.relative_to(target_root).as_posix() if hook.is_relative_to(target_root) else str(hook)
+_HOOKS_PATH_OVERRIDE_CACHE: dict[Path, list[str]] = {}
 
 
-def _resolve_git_hook(target_root: Path, hook_name: str) -> Path | None:
-    """Resolve an executable git hook via core.hooksPath, .githooks/ fallback, or git's hooks dir."""
+def _git_hooks_path_args(target_root: Path) -> list[str]:
+    """Return ['-c', 'core.hooksPath=.githooks'] when .githooks/ exists and core.hooksPath is unset."""
+    key = target_root.resolve()
+    if key in _HOOKS_PATH_OVERRIDE_CACHE:
+        return list(_HOOKS_PATH_OVERRIDE_CACHE[key])
+    if not (key / ".githooks").is_dir():
+        _HOOKS_PATH_OVERRIDE_CACHE[key] = []
+        return []
     try:
-        cfg_proc = subprocess.run(
-            ["git", "-C", str(target_root), "config", "--path", "--get", "core.hooksPath"],
+        proc = subprocess.run(
+            ["git", "-C", str(key), "config", "--get", "core.hooksPath"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             shell=False,
         )
+        configured = proc.returncode == 0 and bool(proc.stdout.strip())
     except OSError:
-        cfg_proc = None
-
-    if cfg_proc is not None and cfg_proc.returncode == 0 and cfg_proc.stdout.strip():
-        raw_dir = Path(cfg_proc.stdout.strip())
-        hooks_dir = raw_dir if raw_dir.is_absolute() else (target_root / raw_dir)
-        candidate = hooks_dir / hook_name
-        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
-
-    githooks_candidate = target_root / ".githooks" / hook_name
-    if githooks_candidate.is_file() and os.access(githooks_candidate, os.X_OK):
-        return githooks_candidate
-
-    try:
-        path_proc = subprocess.run(
-            ["git", "-C", str(target_root), "rev-parse", "--git-path", f"hooks/{hook_name}"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return None
-    if path_proc.returncode == 0 and path_proc.stdout.strip():
-        raw_hook = Path(path_proc.stdout.strip())
-        candidate = raw_hook if raw_hook.is_absolute() else (target_root / raw_hook)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
+        configured = False
+    args = [] if configured else ["-c", "core.hooksPath=.githooks"]
+    _HOOKS_PATH_OVERRIDE_CACHE[key] = args
+    return list(args)
 
 def _load_pre_tool_use_hooks(
     target_root: Path, tool_name: str = "run_command"
@@ -253,138 +234,6 @@ def _run_pre_tool_use_hooks(
             notes.append(msg)
     return True, "\n".join(notes)
 
-
-def _run_pre_commit_hook(
-    target_root: Path, mcp_dir: Path, *, hook: Path | None = None
-) -> tuple[bool, str]:
-    """Run the repo's resolved pre-commit hook directly using its shebang."""
-    resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-commit")
-    if resolved is None:
-        return True, ""
-    label = _hook_display_name(resolved, target_root)
-    env, secrets = _shell_env(mcp_dir)
-    try:
-        proc = subprocess.run(
-            [str(resolved)],
-            cwd=target_root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            shell=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"Blocked: {label} timed out after 120s"
-    except OSError as err:
-        return False, _scrub(f"Blocked: failed to run {label}: {err}", secrets)
-    combined = _scrub(
-        _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
-        secrets,
-    )
-    if proc.returncode != 0:
-        return False, combined or f"Blocked by {label} (exit {proc.returncode})"
-    return True, combined
-
-
-def _resolve_branch_tip(root: Path, branch: str) -> str | None:
-    """Resolve branch to a full 40-char commit SHA (trying local branch then origin/<branch>)."""
-    for ref in (f"refs/heads/{branch}^{{commit}}", f"refs/remotes/origin/{branch}^{{commit}}"):
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "-q", ref],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-        if proc.returncode == 0:
-            sha = proc.stdout.strip()
-            if re.fullmatch(r"[0-9a-f]{40}", sha):
-                return sha
-    return None
-
-
-def _resolve_remote_ref_sha(root: Path, remote: str, branch: str) -> str:
-    """Resolve the remote-tracking commit SHA for remote/branch, or 40 zeros if absent."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{branch}^{{commit}}"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return "0" * 40
-    if proc.returncode == 0:
-        sha = proc.stdout.strip()
-        if re.fullmatch(r"[0-9a-f]{40}", sha):
-            return sha
-    return "0" * 40
-
-
-def _resolve_remote_url(root: Path, remote: str) -> str:
-    """Resolve git remote URL for passing as pre-push argv[2], or empty string if unknown."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "remote", "get-url", remote],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-    except OSError:
-        return ""
-    return proc.stdout.strip() if proc.returncode == 0 else ""
-
-
-def _run_pre_push_hook(
-    branch: str,
-    target_root: Path,
-    mcp_dir: Path,
-    *,
-    tip: str = "",
-    remote: str = "origin",
-    hook: Path | None = None,
-) -> tuple[bool, str]:
-    """Run the repo's resolved pre-push hook directly using its shebang."""
-    resolved = hook if hook is not None else _resolve_git_hook(target_root, "pre-push")
-    if resolved is None:
-        return True, ""
-    label = _hook_display_name(resolved, target_root)
-    resolved_tip = tip.strip() or _resolve_branch_tip(target_root, branch)
-    if not resolved_tip:
-        return (
-            False,
-            f"Blocked: could not resolve commit SHA for branch '{branch}' before running {label}. "
-            "Run git(action='fetch') first if the branch only exists on origin.",
-        )
-    env, secrets = _git_auth_env(mcp_dir)
-    remote_sha = _resolve_remote_ref_sha(target_root, remote, branch)
-    remote_url = _resolve_remote_url(target_root, remote)
-    stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {remote_sha}\n"
-    try:
-        proc = subprocess.run(
-            [str(resolved), remote, remote_url],
-            input=stdin_line,
-            cwd=target_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            shell=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"Blocked: {label} timed out after 60s"
-    except OSError as err:
-        return False, _scrub(f"Blocked: failed to run {label}: {err}", secrets)
-    combined = _scrub(
-        _strip_ansi(((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()),
-        secrets,
-    )
-    if proc.returncode != 0:
-        return False, combined or f"Blocked by {label} (exit {proc.returncode})"
-    return True, combined
 
 
 _SESSION_START_CACHE_TTL_SECONDS = 900

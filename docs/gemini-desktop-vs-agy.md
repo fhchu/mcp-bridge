@@ -9,7 +9,7 @@
 | File & image I/O | Exact | Native Connected Folders (`client:*`) |
 | Host dev tools (compilers, linters, Docker, tests) | Exact | `shell(action="run" \| "poll" \| "kill")` with 25s async handoff |
 | `PreToolUse` & `SessionStart` hooks (`.agents/hooks.json`) | Exact | Runs matching `PreToolUse` command hooks on `shell` and debounced `SessionStart` hooks once per resolved root |
-| Git hooks (`pre-commit`, `pre-push`) | Exact | Resolves `core.hooksPath`, `.githooks/`, or `.git/hooks/`; runs hooks once via shebang; `shell` blocks bypasses |
+| Git hooks (`pre-commit`, `pre-push`) | Exact | Runs native `git` hooks (`core.hooksPath`, `.githooks/` fallback, or `.git/hooks/`) |
 | Worktrees | Exact | `worktree(action="new" \| "done" \| "list")` wraps `.agents/bin/worktree.sh` when present or native `git worktree` |
 | GitHub PRs, draft toggles & stack links | Exact | `pr(...)` via Python OpenSSL REST/GraphQL (`GH_TOKEN`, no `gh` CLI) |
 | `.agents/` rules & skills loading | Near-exact | Inlines `.agents/AGENTS.md` (capped at 4 KB) + conditional rule/skill descriptions & `paths` once per turn per repo across all 4 tools; pure Connected-Folder turns that never call `mcp-bridge` aren't covered |
@@ -28,7 +28,7 @@
 Verified live against Gemini desktop (2026-12-21):
 
 - **Fresh stdio process per turn, cached tool schemas:** Code edits take effect on the next turn automatically; reconnect only when tool names or parameter schemas change. `mcp-bridge` is stateless across turns (`worktree=...` must be passed explicitly) and keeps `shell` background job handles turn-scoped.
-- **No nested `sandbox-exec`:** Gemini desktop already sandboxes the MCP subprocess, so `shell_parser.py` guards and `GH_TOKEN` stripping are load-bearing.
+- **No nested `sandbox-exec`:** Gemini desktop already sandboxes the MCP subprocess, so `GH_TOKEN` stripping and the `agy` quota check are load-bearing.
 - **No WindowServer/HIServices XPC inside MCP sandbox:** Native macOS GUI apps hang with `com.apple.hiservices-xpcservice: Connection invalid`, while `127.0.0.1` loopback TCP stays open. `gui_runner.py` + `./setup-gui-runner.sh` bridges this via a token-authenticated `Aqua` LaunchAgent configured via `GUI_RUNNER_SCRIPTS`, routed transparently inside `shell` without adding a 5th MCP tool.
 - **`gh` CLI fails TLS in sandbox:** macOS Keychain lookups fail under the host sandbox (including any `pre-push` hook that shells out to `gh api graphql`). `github_api.py` talks to GitHub directly via Python OpenSSL (`/etc/ssl/cert.pem`), and git HTTPS ops inject `GH_TOKEN` ephemerally via `GIT_CONFIG_COUNT`.
 - **Closed `stdin` (`fd 0`):** Subprocesses under Python 3.15 crash on startup if `fd 0` is closed, so subprocess calls pass `stdin=subprocess.DEVNULL` (or explicit `input=...`).
@@ -39,6 +39,6 @@ Verified live against Gemini desktop (2026-12-21):
 ## Non-Goals & Guardrails
 
 - **Not mirrored:** isolated tool-using subagent code reviews (unbridgeable platform gap), `PreInvocation`/`PostToolUse` telemetry hooks, automatic turn-end `Stop` hooks, and MCP file/image tools (covered natively by Connected Folders).
-- **Never run `agy`:** Keep `_shell_invokes_blocked_review` active so Gemini never burns `agy` quota.
+- **Never run `agy`:** Keep `_shell_invokes_agy` active so Gemini never burns `agy` quota.
 - **Never fall back to `gh` CLI:** Keep all GitHub traffic in `github_api.py` and keep `GH_TOKEN` out of `shell` environments.
 - **Keep 25s `shell` polling (`wait_seconds`):** Prevents slow builds, test suites, or Docker runs from hitting Gemini desktop's MCP `CLIENT_TIMEOUT`.

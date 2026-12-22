@@ -2,9 +2,11 @@
 
 import base64
 import datetime
+import functools
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GUI_RUNNER_TOKEN")
@@ -74,21 +76,48 @@ def _validate_ref(value: str, label: str = "ref", *, disallow_main: bool = False
     return cleaned
 
 
-def _parse_dotenv(mcp_dir: Path, allowed_keys: tuple[str, ...]) -> dict[str, str]:
-    env_file = mcp_dir / ".env"
-    if not env_file.is_file():
-        return {}
+@functools.lru_cache(maxsize=16)
+def _read_dotenv_cached(env_file_str: str, mtime_ns: int, size: int) -> dict[str, str]:
     loaded: dict[str, str] = {}
-    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in Path(env_file_str).read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip().strip("\"'")
-        if key in allowed_keys and val:
+        if key and val:
             loaded[key] = val
     return loaded
+
+
+def _parse_dotenv(mcp_dir: Path, allowed_keys: tuple[str, ...]) -> dict[str, str]:
+    env_file = mcp_dir / ".env"
+    try:
+        st = env_file.stat()
+    except OSError:
+        return {}
+    if not env_file.is_file():
+        return {}
+    all_vals = _read_dotenv_cached(str(env_file.resolve()), st.st_mtime_ns, st.st_size)
+    return {k: v for k, v in all_vals.items() if k in allowed_keys}
+
+
+def _git_toplevel(path: Path) -> Path | None:
+    """Return the git worktree toplevel for `path`, or None if it is not inside a git repo."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return Path(proc.stdout.strip()).resolve()
 
 
 def _load_mcp_env(mcp_dir: Path) -> dict[str, str]:
