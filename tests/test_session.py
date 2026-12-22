@@ -60,10 +60,11 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
         self.root = self.base / "repo"
-        self.worktrees = self.root / ".claude/worktrees"
+        self.worktrees = self.root / ".worktrees"
         self.wt_a = self.worktrees / "feat-a"
         self.wt_b = self.worktrees / "feat-b"
-        for d in (self.root, self.wt_a, self.wt_b):
+        self.legacy_wt = self.root / ".claude/worktrees/feat-legacy"
+        for d in (self.root, self.wt_a, self.wt_b, self.legacy_wt):
             d.mkdir(parents=True)
         self._patches = [mock.patch.object(mb, "REPO_ROOT", self.root)]
         for p in self._patches:
@@ -156,6 +157,7 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.assertEqual(mb._resolve_worktree(self.root, "main"), self.root)
         self.assertEqual(mb._resolve_worktree(self.root, "feat-a"), self.wt_a)
         self.assertEqual(mb._resolve_worktree(self.root, str(self.wt_b)), self.wt_b)
+        self.assertEqual(mb._resolve_worktree(self.root, "feat-legacy"), self.legacy_wt)
 
         with mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s):
             out_b = mb.shell("cat f.txt", worktree="feat-b")

@@ -131,19 +131,24 @@ def _check_blocked_path(rel: Path, suffix: str) -> str | None:
     return None
 
 
+WORKTREE_DIRS = (".worktrees", ".claude/worktrees")
+DEFAULT_WORKTREE_DIR = WORKTREE_DIRS[0]
+
+
 def _owning_worktree_root(repo_root: Path, p: Path) -> Path | None:
-    """Return the worktree root under `<repo_root>/.claude/worktrees/` (or `repo_root`) owning `p`, or None."""
-    wt_dir = (repo_root / ".claude/worktrees").resolve()
-    if p.is_relative_to(wt_dir):
-        rel = p.relative_to(wt_dir)
-        if not rel.parts:
-            return repo_root
-        cur = p if p.is_dir() else p.parent
-        while cur != wt_dir and cur.is_relative_to(wt_dir):
-            if (cur / ".git").exists():
-                return cur.resolve()
-            cur = cur.parent
-        return (wt_dir / rel.parts[0]).resolve()
+    """Return the worktree root under `<repo_root>/.worktrees/` or `.claude/worktrees/` (or `repo_root`) owning `p`, or None."""
+    for rel_dir in WORKTREE_DIRS:
+        wt_dir = (repo_root / rel_dir).resolve()
+        if p.is_relative_to(wt_dir):
+            rel = p.relative_to(wt_dir)
+            if not rel.parts:
+                return repo_root
+            cur = p if p.is_dir() else p.parent
+            while cur != wt_dir and cur.is_relative_to(wt_dir):
+                if (cur / ".git").exists():
+                    return cur.resolve()
+                cur = cur.parent
+            return (wt_dir / rel.parts[0]).resolve()
     if p.is_relative_to(repo_root):
         return repo_root
     return None
@@ -204,7 +209,6 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
     cleaned = worktree.strip()
     if not cleaned or cleaned == "main":
         return repo_root
-    wt_dir = (repo_root / ".claude/worktrees").resolve()
     raw_path = Path(cleaned).expanduser()
     if raw_path.is_absolute():
         resolved = raw_path.resolve()
@@ -212,17 +216,22 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
             raise ValueError(f"Worktree not found: {resolved}")
         if resolved == repo_root:
             return repo_root
-        if resolved.is_relative_to(wt_dir):
-            owning = _owning_worktree_root(repo_root, resolved)
-            if owning is not None and owning != repo_root:
-                return owning
-            raise ValueError(f"Worktree path must be inside an existing worktree under .claude/worktrees: {worktree}")
+        for rel_dir in WORKTREE_DIRS:
+            wt_dir = (repo_root / rel_dir).resolve()
+            if resolved.is_relative_to(wt_dir):
+                owning = _owning_worktree_root(repo_root, resolved)
+                if owning is not None and owning != repo_root:
+                    return owning
+                raise ValueError(f"Worktree path must be inside an existing worktree under {rel_dir}: {worktree}")
         return _git_toplevel(resolved) or resolved
     target = _session._validate_ref(cleaned, "worktree name")
-    wt_path = (wt_dir / target).resolve()
-    if not wt_path.is_dir() or not wt_path.is_relative_to(wt_dir):
-        raise ValueError(f"Worktree not found: {wt_path}")
-    return wt_path
+    for rel_dir in WORKTREE_DIRS:
+        wt_dir = (repo_root / rel_dir).resolve()
+        wt_path = (wt_dir / target).resolve()
+        if wt_path.is_dir() and wt_path.is_relative_to(wt_dir):
+            return wt_path
+    default_path = (repo_root / DEFAULT_WORKTREE_DIR / target).resolve()
+    raise ValueError(f"Worktree not found: {default_path}")
 
 
 def _resolve_git_root(
@@ -683,7 +692,7 @@ def worktree(
 ) -> str:
     """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls."""
     target_root = _resolve_git_root(repo)
-    wt_dir = (target_root / ".claude/worktrees").resolve()
+    default_wt_dir = (target_root / DEFAULT_WORKTREE_DIR).resolve()
     wt_script = target_root / ".agents/bin/worktree.sh"
 
     if action == "list":
@@ -724,16 +733,28 @@ def worktree(
                 use_git_auth=True,
             )
         else:
-            wt_dir.mkdir(parents=True, exist_ok=True)
-            wt_path = (wt_dir / target).resolve()
+            default_wt_dir.mkdir(parents=True, exist_ok=True)
+            wt_path = (default_wt_dir / target).resolve()
             out = _run(
                 ["git", "worktree", "add", "-b", target, str(wt_path), base_ref],
                 cwd=target_root,
                 timeout=120,
                 use_git_auth=True,
             )
-        wt_path = (wt_dir / target).resolve()
-        if out.startswith("exit_code=0\n") and wt_path.is_dir():
+        wt_path: Path | None = None
+        if out.startswith("exit_code=0\n"):
+            for rel_dir in WORKTREE_DIRS:
+                cand = (target_root / rel_dir / target).resolve()
+                if cand.is_dir():
+                    wt_path = cand
+                    break
+            if wt_path is None:
+                last_line = next((ln.strip() for ln in reversed(out.splitlines()[1:]) if ln.strip()), "")
+                if last_line:
+                    cand = Path(last_line).expanduser()
+                    if cand.is_absolute() and cand.is_dir():
+                        wt_path = cand.resolve()
+        if wt_path is not None:
             repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
             hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
             return _finalize_result(
@@ -767,7 +788,12 @@ def worktree(
                 use_git_auth=True,
             )
         else:
-            wt_path = (wt_dir / target).resolve()
+            wt_path = (default_wt_dir / target).resolve()
+            for rel_dir in WORKTREE_DIRS:
+                cand = (target_root / rel_dir / target).resolve()
+                if cand.is_dir():
+                    wt_path = cand
+                    break
             out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
         return _finalize_result(
             out,

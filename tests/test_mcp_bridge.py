@@ -111,7 +111,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 2)
 
     def test_worktree_new_with_fetch_true_fetches_before_adding(self) -> None:
-        wt = self.root / ".claude/worktrees/feat-fetch"
+        wt = self.root / ".worktrees/feat-fetch"
 
         def fake_run(cmd, cwd=None, timeout=180, use_git_auth=False, **kwargs):
             if cmd[:2] == ["git", "worktree"]:
@@ -182,7 +182,7 @@ class ParityFixesTests(unittest.TestCase):
     def test_worktree_new_done_and_list_are_stateless_and_capability_driven(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve() / "repo"
-            wt_dir = root / ".claude/worktrees"
+            wt_dir = root / ".worktrees"
             wt = wt_dir / "feat-new"
             (root / ".agents/bin").mkdir(parents=True)
             (root / ".agents/bin/worktree.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -312,11 +312,11 @@ class ParityFixesTests(unittest.TestCase):
     def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td).resolve() / "repo"
-            wt = repo / ".claude/worktrees/feat-a"
+            wt = repo / ".worktrees/feat-a"
             (wt / ".git").mkdir(parents=True)
             (wt / "src.txt").write_text("hi\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "outside repo root"):
-                mb._stage_paths(repo, [".claude/worktrees/feat-a/src.txt"])
+                mb._stage_paths(repo, [".worktrees/feat-a/src.txt"])
             with self.assertRaisesRegex(ValueError, "Access blocked for .git"):
                 mb._stage_paths(wt, [".git/HEAD"])
 
@@ -520,7 +520,7 @@ class AuditFixesTests(unittest.TestCase):
     def test_owning_worktree_root_handles_nested_slash_worktrees(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            wt_dir = root / ".claude/worktrees"
+            wt_dir = root / ".worktrees"
             nested_wt = wt_dir / "feat/sub"
             (nested_wt / ".git").mkdir(parents=True)
             (nested_wt / ".git/config").write_text("[core]\n", encoding="utf-8")
@@ -590,15 +590,16 @@ class AuditPass3Tests(unittest.TestCase):
     def test_resolve_worktree_handles_subdirs_and_rejects_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            wt_dir = root / ".claude/worktrees"
-            wt = (wt_dir / "feat-x").resolve()
-            sub = wt / "game"
-            sub.mkdir(parents=True)
-            (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-x\n", encoding="utf-8")
+            for rel_dir in (".worktrees", ".claude/worktrees"):
+                wt_dir = root / rel_dir
+                wt = (wt_dir / "feat-x").resolve()
+                sub = wt / "game"
+                sub.mkdir(parents=True)
+                (wt / ".git").write_text("gitdir: ../../.git/worktrees/feat-x\n", encoding="utf-8")
 
-            self.assertEqual(mb._resolve_worktree(root, str(sub)), wt)
-            with self.assertRaises(ValueError):
-                mb._resolve_worktree(root, str(wt_dir))
+                self.assertEqual(mb._resolve_worktree(root, str(sub)), wt)
+                with self.assertRaises(ValueError):
+                    mb._resolve_worktree(root, str(wt_dir))
 
 
 class MultiRepoTests(unittest.TestCase):
