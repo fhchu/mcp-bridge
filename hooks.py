@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from session import _scrub, _shell_env, _strip_ansi
+from session import _git_auth_env, _scrub, _shell_env, _strip_ansi
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -408,7 +408,7 @@ def _run_pre_push_hook(
     cache_key = _pre_push_cache_key(target_root, branch, resolved_tip, resolved)
     if use_cache and _is_pre_push_recently_passed(cache_key):
         return True, ""
-    env, secrets = _shell_env(mcp_dir)
+    env, secrets = _git_auth_env(mcp_dir)
     remote_sha = _resolve_remote_ref_sha(target_root, remote, branch)
     remote_url = _resolve_remote_url(target_root, remote)
     stdin_line = f"refs/heads/{branch} {resolved_tip} refs/heads/{branch} {remote_sha}\n"

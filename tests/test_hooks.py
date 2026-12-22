@@ -140,6 +140,44 @@ class AlwaysOnContextTests(unittest.TestCase):
                 self.assertEqual(note3, "pre-push ok")
                 self.assertEqual(counter.read_text(), "2")
 
+    def test_pre_push_hook_receives_git_https_auth_and_scrubs_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mcp_dir = root / "mcp"
+            mcp_dir.mkdir()
+            token = "ghp_pre_push_secret_token_987654"
+            (mcp_dir / ".env").write_text(f"GH_TOKEN={token}\n", encoding="utf-8")
+            githooks = root / ".githooks"
+            githooks.mkdir()
+            pre_push = githooks / "pre-push"
+            pre_push.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "print('count=' + os.environ.get('GIT_CONFIG_COUNT', ''))\n"
+                "print('key0=' + os.environ.get('GIT_CONFIG_KEY_0', ''))\n"
+                "print('val0=' + os.environ.get('GIT_CONFIG_VALUE_0', ''))\n"
+                "print('tok=' + os.environ.get('GH_TOKEN', ''))\n",
+                encoding="utf-8",
+            )
+            pre_push.chmod(0o755)
+            cache_file = root / "pre-push-cache.json"
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file),
+            ):
+                os.environ.pop("GH_TOKEN", None)
+                os.environ.pop("GITHUB_TOKEN", None)
+                os.environ.pop("GIT_CONFIG_COUNT", None)
+                ok, note = hooks._run_pre_push_hook(
+                    "feat/x", root, mcp_dir, tip="a" * 40, hook=pre_push
+                )
+            self.assertTrue(ok)
+            self.assertIn("count=1", note)
+            self.assertIn("key0=http.https://github.com/.extraHeader", note)
+            self.assertIn("val0=Authorization: Basic [REDACTED]", note)
+            self.assertIn("tok=[REDACTED]", note)
+            self.assertNotIn(token, note)
+
 
 class GitHooksWorkflowTests(unittest.TestCase):
     def test_pre_commit_hook_runs_after_staging_avoids_double_run_and_scrubs_secrets(self) -> None:
