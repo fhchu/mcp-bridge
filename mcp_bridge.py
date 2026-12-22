@@ -862,12 +862,6 @@ def pr(
     root, slug = _resolve_github_target(repo, worktree=worktree)
     repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo.strip()}', "
     repo_label = str(root) if root is not None else (slug or repo)
-    pre_push_hook = _hooks._resolve_git_hook(root, "pre-push") if root is not None else None
-    pre_push_hook_fn = (
-        (lambda b, r, _h=pre_push_hook: _hooks._run_pre_push_hook(b, r, MCP_DIR, hook=_h, use_cache=True))
-        if pre_push_hook is not None
-        else None
-    )
 
     if action == "view":
         out = _gh._pr_view(
@@ -895,7 +889,6 @@ def pr(
             draft=draft,
             stack_link=stack_link,
             current_branch_fn=_current_branch,
-            pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
         summary = title
@@ -908,7 +901,6 @@ def pr(
             body=body,
             base=base,
             draft=draft,
-            pre_push_hook_fn=pre_push_hook_fn,
             repo_hint=repo_hint,
         )
         summary = f"#{number} {title}".strip()

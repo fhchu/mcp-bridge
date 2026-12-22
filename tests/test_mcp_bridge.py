@@ -241,7 +241,6 @@ class ParityFixesTests(unittest.TestCase):
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
                 mock.patch.object(github_api, "_github_api_get", return_value=(True, pr_meta)),
-                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(True, "")) as hook_mock,
                 mock.patch.object(github_api, "_github_api_request", return_value=(True, pr_meta)) as api_mock,
                 mock.patch.object(github_api, "_github_graphql_request", return_value=(True, {"data": {}})) as gql_mock,
             ):
@@ -250,7 +249,6 @@ class ParityFixesTests(unittest.TestCase):
             self.assertIn("Updated PR #42", out)
             self.assertIn("https://example.com/pull/42", out)
             self.assertIn("worktree(action='done', branch='feat/x')", out)
-            hook_mock.assert_called_once_with("feat/x", root, mb.MCP_DIR, hook=pre_push, use_cache=True)
             api_mock.assert_called_once()
             self.assertEqual(api_mock.call_args.args[1], "PATCH")
             self.assertEqual(api_mock.call_args.kwargs["payload"], {"title": "New title", "base": "main"})
@@ -282,32 +280,6 @@ class ParityFixesTests(unittest.TestCase):
         self.assertIsNotNone(shell_parser._shell_bypasses_git_hooks("((1)); git commit -n -m 'fix'"))
         self.assertIsNotNone(shell_parser._shell_invokes_blocked_review("echo ok;\nagy chat"))
         self.assertIsNotNone(shell_parser._shell_invokes_git_push("echo ok;\ngit push origin main"))
-
-    def test_pr_update_gates_ready_for_review_and_base_retarget(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            (root / ".githooks").mkdir()
-            pre_push = root / ".githooks/pre-push"
-            pre_push.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            pre_push.chmod(0o755)
-            open_pr = {
-                "node_id": "PR_1",
-                "draft": False,
-                "head": {"ref": "feat/ui"},
-                "base": {"ref": "main"},
-                "html_url": "https://example.com/pull/7",
-            }
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(github_api, "_github_api_get", return_value=(True, open_pr)),
-                mock.patch.object(hooks, "_run_pre_push_hook", return_value=(False, "Review new base")) as hook_mock,
-                mock.patch.object(github_api, "_github_api_request") as patch_mock,
-            ):
-                out_base = mb.pr(action="update", number=7, base="feat/parent")
-            self.assertEqual(out_base, "Review new base")
-            hook_mock.assert_called_once_with("feat/ui", root, mb.MCP_DIR, hook=pre_push, use_cache=True)
-            patch_mock.assert_not_called()
 
     def test_stage_paths_rejects_cross_worktree_and_blocked_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -98,48 +98,6 @@ class AlwaysOnContextTests(unittest.TestCase):
                 hooks._run_session_start_hooks(root, mb.MCP_DIR, force=True)
                 self.assertEqual(counter.read_text(), "2")
 
-    def test_pre_push_pass_cache_skips_repeat_on_same_tip_and_invalidates_on_new_tip(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            cache_file = root / "pre-push-cache.json"
-            githooks = root / ".githooks"
-            githooks.mkdir(parents=True)
-            counter = root / "count.txt"
-            pre_push = githooks / "pre-push"
-            pre_push.write_text(
-                "#!/usr/bin/env python3\n"
-                f"from pathlib import Path\n"
-                f"p = Path({str(counter)!r})\n"
-                "n = int(p.read_text()) if p.exists() else 0\n"
-                "p.write_text(str(n + 1))\n"
-                "print('pre-push ok')\n",
-                encoding="utf-8",
-            )
-            pre_push.chmod(0o755)
-            sha1 = "1" * 40
-            sha2 = "2" * 40
-            with mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file):
-                ok1, note1 = hooks._run_pre_push_hook("feat/x", root, mb.MCP_DIR, tip=sha1, hook=pre_push)
-                self.assertTrue(ok1)
-                self.assertEqual(note1, "pre-push ok")
-                self.assertEqual(counter.read_text(), "1")
-
-                # Cached hit for same (root, branch, sha1) skips re-running
-                ok2, note2 = hooks._run_pre_push_hook(
-                    "feat/x", root, mb.MCP_DIR, tip=sha1, hook=pre_push, use_cache=True
-                )
-                self.assertTrue(ok2)
-                self.assertEqual(note2, "")
-                self.assertEqual(counter.read_text(), "1")
-
-                # New commit SHA invalidates cache and re-runs hook
-                ok3, note3 = hooks._run_pre_push_hook(
-                    "feat/x", root, mb.MCP_DIR, tip=sha2, hook=pre_push, use_cache=True
-                )
-                self.assertTrue(ok3)
-                self.assertEqual(note3, "pre-push ok")
-                self.assertEqual(counter.read_text(), "2")
-
     def test_pre_push_hook_receives_git_https_auth_and_scrubs_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -160,11 +118,7 @@ class AlwaysOnContextTests(unittest.TestCase):
                 encoding="utf-8",
             )
             pre_push.chmod(0o755)
-            cache_file = root / "pre-push-cache.json"
-            with (
-                mock.patch.dict(os.environ, {}, clear=False),
-                mock.patch.object(hooks, "_PRE_PUSH_CACHE_FILE", cache_file),
-            ):
+            with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("GH_TOKEN", None)
                 os.environ.pop("GITHUB_TOKEN", None)
                 os.environ.pop("GIT_CONFIG_COUNT", None)
@@ -222,7 +176,7 @@ class GitHooksWorkflowTests(unittest.TestCase):
         self.assertTrue(hook.is_file())
         self.assertTrue(os.access(hook, os.X_OK))
 
-    def test_pre_push_hook_gates_push_create_pr_and_update_pr(self) -> None:
+    def test_pre_push_hook_gates_git_push_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             githooks = root / ".githooks"
@@ -246,17 +200,11 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(mb, "_run") as run_mock,
             ):
                 out_push = mb.git(action="push", remote="origin", branch="feat/demo")
-                out_pr = mb.pr(action="create", title="Title", body="Body", base="main", draft=False)
-                draft_pr = {"draft": True, "head": {"ref": "feat/demo"}, "base": {"ref": "main"}}
-                with mock.patch.object(github_api, "_github_api_get", return_value=(True, draft_pr)):
-                    out_upd = mb.pr(action="update", number=7, draft=False)
-
-            for out in (out_push, out_pr, out_upd):
-                self.assertIn(f"refs/heads/feat/demo {sha}", out)
-                self.assertIn("needs review", out)
+            self.assertIn(f"refs/heads/feat/demo {sha}", out_push)
+            self.assertIn("needs review", out_push)
             run_mock.assert_not_called()
 
-            # Draft pr(action="create") skips pre-push gate
+            # pr(create) does not re-run pre-push (git push already runs it)
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
@@ -264,8 +212,8 @@ class GitHooksWorkflowTests(unittest.TestCase):
                 mock.patch.object(hooks, "_run_pre_push_hook") as push_hook_mock,
                 mock.patch.object(github_api, "_create_github_pr_api", return_value="exit_code=0\nhttps://example/1"),
             ):
-                out_draft = mb.pr(action="create", title="WIP", body="Body", draft=True)
-            self.assertIn("exit_code=0", out_draft)
+                out_pr = mb.pr(action="create", title="Title", body="Body", base="main", draft=False)
+            self.assertIn("exit_code=0", out_pr)
             push_hook_mock.assert_not_called()
 
     def test_shell_bypasses_git_hooks_and_blocks_git_push_on_hooked_repos(self) -> None:

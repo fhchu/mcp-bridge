@@ -809,7 +809,6 @@ def _pr_create(
     draft: bool | None,
     stack_link: bool = False,
     current_branch_fn: Callable[[Path], str],
-    pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
     repo_hint: str = "",
 ) -> str:
     if not title.strip():
@@ -830,12 +829,6 @@ def _pr_create(
     is_draft = bool(draft) if draft is not None else False
     body_text = "" if body is None else body
 
-    hook_note = ""
-    if root is not None and not is_draft and pre_push_hook_fn is not None:
-        ok_hook, hook_note = pre_push_hook_fn(branch, root)
-        if not ok_hook:
-            return hook_note
-
     out = (
         _create_github_pr_api(root, branch, base_ref, title, body_text, is_draft, slug=slug)
         if slug is not None
@@ -851,7 +844,7 @@ def _pr_create(
         out = f"{out}\n{link_body}"
     if root is not None and out.startswith("exit_code=0\n"):
         out += f"\nReminder: close the worktree when done with worktree(action='done', {repo_hint}branch='{branch}')."
-    return f"{hook_note}\n{out}".strip() if hook_note else out
+    return out
 
 
 def _pr_update(
@@ -863,7 +856,6 @@ def _pr_update(
     body: str | None,
     base: str,
     draft: bool | None,
-    pre_push_hook_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
     repo_hint: str = "",
 ) -> str:
     if number <= 0:
@@ -881,37 +873,6 @@ def _pr_update(
         raise ValueError("Provide at least one of title, body, base, or draft to update")
 
     pr_dict: dict = {}
-    pre_notes: list[str] = []
-    needs_pr_gate_check = (
-        root is not None and pre_push_hook_fn is not None and (draft is False or "base" in patch_payload)
-    )
-    if needs_pr_gate_check:
-        ok_get, get_data = _github_api_get(root, f"pulls/{number}", **slug_kw)
-        if not ok_get:
-            return str(get_data)
-        if isinstance(get_data, dict):
-            pr_dict = get_data
-        current_draft = bool(pr_dict.get("draft"))
-        head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
-        current_base = ((pr_dict.get("base") or {}).get("ref") or "").strip()
-        effective_base = str(patch_payload.get("base") or current_base)
-        transitioning_ready = draft is False and current_draft
-        effective_draft = current_draft if draft is None else draft
-        retargeting_non_draft = (
-            "base" in patch_payload
-            and str(patch_payload["base"]) != current_base
-            and not effective_draft
-        )
-        if transitioning_ready or retargeting_non_draft:
-            if not head_ref or not effective_base:
-                return f"Refused: PR #{number} response missing head/base ref for review gate."
-            assert root is not None and pre_push_hook_fn is not None
-            ok_hook, hook_note = pre_push_hook_fn(head_ref, root)
-            if not ok_hook:
-                return hook_note
-            if hook_note:
-                pre_notes.append(hook_note)
-
     rest_patched = False
     if patch_payload:
         ok, data = _github_api_request(
@@ -957,8 +918,6 @@ def _pr_update(
     head_ref = ((pr_dict.get("head") or {}).get("ref") or "").strip()
     if root is not None and draft is False and head_ref:
         out += f"\nReminder: close the worktree when done with worktree(action='done', {repo_hint}branch='{head_ref}')."
-    if pre_notes:
-        out = "\n".join(pre_notes + [out]).strip()
     return out
 
 
