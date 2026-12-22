@@ -590,7 +590,7 @@ class AuditPass3Tests(unittest.TestCase):
     def test_resolve_worktree_handles_subdirs_and_rejects_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            for rel_dir in (".worktrees", ".claude/worktrees"):
+            for rel_dir in (".worktrees", ".custom-tool/worktrees"):
                 wt_dir = root / rel_dir
                 wt = (wt_dir / "feat-x").resolve()
                 sub = wt / "game"

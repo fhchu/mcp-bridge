@@ -131,27 +131,54 @@ def _check_blocked_path(rel: Path, suffix: str) -> str | None:
     return None
 
 
-WORKTREE_DIRS = (".worktrees", ".claude/worktrees")
-DEFAULT_WORKTREE_DIR = WORKTREE_DIRS[0]
+DEFAULT_WORKTREE_DIR = ".worktrees"
+
+
+def _registered_worktrees(repo_root: Path) -> list[tuple[Path, str]]:
+    """Return `(resolved_path, branch_name)` pairs from `git worktree list --porcelain`."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    entries: list[tuple[Path, str]] = []
+    cur_path: Path | None = None
+    cur_branch = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            if cur_path is not None:
+                entries.append((cur_path, cur_branch))
+            cur_path = Path(line[len("worktree ") :]).resolve()
+            cur_branch = ""
+        elif line.startswith("branch refs/heads/"):
+            cur_branch = line[len("branch refs/heads/") :].strip()
+        elif not line.strip() and cur_path is not None:
+            entries.append((cur_path, cur_branch))
+            cur_path = None
+            cur_branch = ""
+    if cur_path is not None:
+        entries.append((cur_path, cur_branch))
+    return entries
 
 
 def _owning_worktree_root(repo_root: Path, p: Path) -> Path | None:
-    """Return the worktree root under `<repo_root>/.worktrees/` or `.claude/worktrees/` (or `repo_root`) owning `p`, or None."""
-    for rel_dir in WORKTREE_DIRS:
-        wt_dir = (repo_root / rel_dir).resolve()
-        if p.is_relative_to(wt_dir):
-            rel = p.relative_to(wt_dir)
-            if not rel.parts:
-                return repo_root
-            cur = p if p.is_dir() else p.parent
-            while cur != wt_dir and cur.is_relative_to(wt_dir):
-                if (cur / ".git").exists():
-                    return cur.resolve()
-                cur = cur.parent
-            return (wt_dir / rel.parts[0]).resolve()
-    if p.is_relative_to(repo_root):
-        return repo_root
-    return None
+    """Return the nearest worktree root (dir containing `.git`) at or under `repo_root` owning `p`, or None."""
+    resolved_root = repo_root.resolve()
+    if not p.is_relative_to(resolved_root):
+        return None
+    cur = p if p.is_dir() else p.parent
+    while cur != resolved_root and cur.is_relative_to(resolved_root):
+        if (cur / ".git").exists():
+            return cur.resolve()
+        cur = cur.parent
+    return resolved_root
 
 
 def _git_toplevel(path: Path) -> Path | None:
@@ -209,29 +236,29 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
     cleaned = worktree.strip()
     if not cleaned or cleaned == "main":
         return repo_root
+    resolved_root = repo_root.resolve()
     raw_path = Path(cleaned).expanduser()
     if raw_path.is_absolute():
         resolved = raw_path.resolve()
         if not resolved.is_dir():
             raise ValueError(f"Worktree not found: {resolved}")
-        if resolved == repo_root:
-            return repo_root
-        for rel_dir in WORKTREE_DIRS:
-            wt_dir = (repo_root / rel_dir).resolve()
-            if resolved.is_relative_to(wt_dir):
-                owning = _owning_worktree_root(repo_root, resolved)
-                if owning is not None and owning != repo_root:
-                    return owning
-                raise ValueError(f"Worktree path must be inside an existing worktree under {rel_dir}: {worktree}")
+        if resolved == resolved_root:
+            return resolved_root
+        if resolved.is_relative_to(resolved_root):
+            owning = _owning_worktree_root(resolved_root, resolved)
+            if owning is not None and owning != resolved_root:
+                return owning
+            raise ValueError(f"Worktree path must be inside an existing worktree: {worktree}")
         return _git_toplevel(resolved) or resolved
     target = _session._validate_ref(cleaned, "worktree name")
-    for rel_dir in WORKTREE_DIRS:
-        wt_dir = (repo_root / rel_dir).resolve()
-        wt_path = (wt_dir / target).resolve()
-        if wt_path.is_dir() and wt_path.is_relative_to(wt_dir):
+    for wt_path, wt_branch in _registered_worktrees(resolved_root):
+        if wt_branch == target and wt_path.is_dir():
             return wt_path
-    default_path = (repo_root / DEFAULT_WORKTREE_DIR / target).resolve()
-    raise ValueError(f"Worktree not found: {default_path}")
+    default_wt_dir = (resolved_root / DEFAULT_WORKTREE_DIR).resolve()
+    wt_path = (default_wt_dir / target).resolve()
+    if wt_path.is_dir() and wt_path.is_relative_to(default_wt_dir):
+        return wt_path
+    raise ValueError(f"Worktree not found: {target}")
 
 
 def _resolve_git_root(
@@ -743,10 +770,9 @@ def worktree(
             )
         wt_path: Path | None = None
         if out.startswith("exit_code=0\n"):
-            for rel_dir in WORKTREE_DIRS:
-                cand = (target_root / rel_dir / target).resolve()
-                if cand.is_dir():
-                    wt_path = cand
+            for reg_path, reg_branch in _registered_worktrees(target_root):
+                if reg_branch == target and reg_path.is_dir():
+                    wt_path = reg_path
                     break
             if wt_path is None:
                 last_line = next((ln.strip() for ln in reversed(out.splitlines()[1:]) if ln.strip()), "")
@@ -754,6 +780,10 @@ def worktree(
                     cand = Path(last_line).expanduser()
                     if cand.is_absolute() and cand.is_dir():
                         wt_path = cand.resolve()
+            if wt_path is None:
+                cand = (default_wt_dir / target).resolve()
+                if cand.is_dir():
+                    wt_path = cand
         if wt_path is not None:
             repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
             hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
@@ -788,12 +818,10 @@ def worktree(
                 use_git_auth=True,
             )
         else:
-            wt_path = (default_wt_dir / target).resolve()
-            for rel_dir in WORKTREE_DIRS:
-                cand = (target_root / rel_dir / target).resolve()
-                if cand.is_dir():
-                    wt_path = cand
-                    break
+            wt_path = next(
+                (p for p, b in _registered_worktrees(target_root) if b == target and p.is_dir()),
+                (default_wt_dir / target).resolve(),
+            )
             out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
         return _finalize_result(
             out,

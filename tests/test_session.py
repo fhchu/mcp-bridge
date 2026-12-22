@@ -63,9 +63,11 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.worktrees = self.root / ".worktrees"
         self.wt_a = self.worktrees / "feat-a"
         self.wt_b = self.worktrees / "feat-b"
-        self.legacy_wt = self.root / ".claude/worktrees/feat-legacy"
-        for d in (self.root, self.wt_a, self.wt_b, self.legacy_wt):
+        self.external_wt = self.base / "other-tool-worktrees/feat-ext"
+        for d in (self.root, self.wt_a, self.wt_b, self.external_wt):
             d.mkdir(parents=True)
+        for d in (self.wt_a, self.wt_b, self.external_wt):
+            (d / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
         self._patches = [mock.patch.object(mb, "REPO_ROOT", self.root)]
         for p in self._patches:
             p.start()
@@ -157,7 +159,8 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
         self.assertEqual(mb._resolve_worktree(self.root, "main"), self.root)
         self.assertEqual(mb._resolve_worktree(self.root, "feat-a"), self.wt_a)
         self.assertEqual(mb._resolve_worktree(self.root, str(self.wt_b)), self.wt_b)
-        self.assertEqual(mb._resolve_worktree(self.root, "feat-legacy"), self.legacy_wt)
+        with mock.patch.object(mb, "_registered_worktrees", return_value=[(self.external_wt, "feat-ext")]):
+            self.assertEqual(mb._resolve_worktree(self.root, "feat-ext"), self.external_wt)
 
         with mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s):
             out_b = mb.shell("cat f.txt", worktree="feat-b")
