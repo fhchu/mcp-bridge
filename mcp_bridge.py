@@ -230,7 +230,7 @@ def shell(
     cwd: str = "",
     repo: str = "",
     worktree: str = "",
-    wait_seconds: int = 15,
+    wait_seconds: int = 10,
     background: bool = False,
 ) -> str:
     """Run an unsandboxed bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job — check .agents/AGENTS.md when orienting in a repo.

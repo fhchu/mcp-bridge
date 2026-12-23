@@ -22,7 +22,7 @@ Code edits to `mcp_bridge.py`, `hooks.py`, and `session.py` take effect automati
 
 | Tool | Actions | Purpose |
 | --- | --- | --- |
-| `shell` | `run`, `poll`, `kill` | Run unsandboxed host commands via the `Aqua` LaunchAgent with 15s async handoff and live `poll` output deltas; strips `GUI_RUNNER_TOKEN`, blocks `agy`, enforces `.agents/hooks.json` `PreToolUse` hooks, and injects `.agents/AGENTS.md` + `SessionStart` hooks once per turn per repo |
+| `shell` | `run`, `poll`, `kill` | Run unsandboxed host commands via the `Aqua` LaunchAgent with 10s async handoff (max 15s) and live `poll` output deltas; strips `GUI_RUNNER_TOKEN`, blocks `agy`, enforces `.agents/hooks.json` `PreToolUse` hooks, and injects `.agents/AGENTS.md` + `SessionStart` hooks once per turn per repo |
 
 ## Configuration (`.env` or environment)
 
