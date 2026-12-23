@@ -1,9 +1,9 @@
-"""Unit tests for hooks.py (git hooks, capability-driven rules pointer, review hooks) (runnable via pytest or python -m unittest)."""
+"""Unit tests for hooks.py (capability-driven rules pointer, PreToolUse & SessionStart hooks)."""
 
 import json
 import os
-import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,7 +34,6 @@ class AlwaysOnContextTests(unittest.TestCase):
 
             ctx_basic = hooks._load_always_on_context(root)
 
-            # Oversized AGENTS.md is truncated and added back to the client:view_file pointer list
             (root / ".agents/AGENTS.md").write_text("A" * (hooks._MAX_INLINE_AGENTS_CHARS + 500), encoding="utf-8")
             ctx_trunc = hooks._load_always_on_context(root)
 
@@ -87,39 +86,12 @@ class AlwaysOnContextTests(unittest.TestCase):
                 self.assertEqual(counter.read_text(), "1")
                 self.assertIn("exited 2: soft warning", note1)
 
-                # Debounced on second call within TTL
                 note2 = hooks._run_session_start_hooks(root, mb.MCP_DIR)
                 self.assertEqual(note2, "")
                 self.assertEqual(counter.read_text(), "1")
 
-                # force=True bypasses TTL cache
                 hooks._run_session_start_hooks(root, mb.MCP_DIR, force=True)
                 self.assertEqual(counter.read_text(), "2")
-
-    def test_git_hooks_path_args_uses_githooks_when_unconfigured_and_caches(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td).resolve()
-            subprocess.run(["git", "init"], cwd=root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
-
-            # No .githooks/ -> empty
-            self.assertEqual(hooks._git_hooks_path_args(root), [])
-
-            # .githooks/ present, core.hooksPath unset -> returns -c override
-            (root / ".githooks").mkdir()
-            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
-            self.assertEqual(hooks._git_hooks_path_args(root), ["-c", "core.hooksPath=.githooks"])
-
-            # core.hooksPath configured -> defers to repo config (no override)
-            subprocess.run(
-                ["git", "config", "core.hooksPath", "my-hooks"],
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                check=True,
-                capture_output=True,
-            )
-            hooks._HOOKS_PATH_OVERRIDE_CACHE.clear()
-            self.assertEqual(hooks._git_hooks_path_args(root), [])
 
 
 class GitHooksWorkflowTests(unittest.TestCase):
@@ -144,7 +116,6 @@ class DynamicHooksTests(unittest.TestCase):
             hooks_dir = root / ".agents/hooks"
             hooks_dir.mkdir(parents=True)
 
-            # Hook 1: Python script allowing commands with a note, verifying cwd=.agents and toolCall.name
             (hooks_dir / "note.py").write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, os, sys\n"
@@ -154,7 +125,6 @@ class DynamicHooksTests(unittest.TestCase):
                 "print(json.dumps({'decision': 'allow', 'reason': 'note-from-hook1'}))\n",
                 encoding="utf-8",
             )
-            # Hook 2: Bash script blocking forbidden commands
             block_sh = hooks_dir / "no-rm-rf.sh"
             block_sh.write_text(
                 "#!/usr/bin/env bash\n"
@@ -167,7 +137,6 @@ class DynamicHooksTests(unittest.TestCase):
                 encoding="utf-8",
             )
             block_sh.chmod(0o755)
-            # Non-matching hook (should never run for run_command)
             (hooks_dir / "should-not-run.py").write_text(
                 "#!/usr/bin/env python3\nimport sys\nsys.exit(9)\n", encoding="utf-8"
             )
@@ -195,19 +164,32 @@ class DynamicHooksTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with (
-                mock.patch.object(mb, "_resolve_git_root", return_value=root),
-                mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
-                mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
-            ):
-                blocked = mb.shell("rm -rf /tmp/nope")
-                self.assertEqual(blocked, "Blocked: no rm -rf")
+            token = "hook_test_token"
+            server = gui_runner.GuiRunnerServer(
+                (gui_runner.DEFAULT_GUI_RUNNER_HOST, 0),
+                token=token,
+                mcp_dir=root,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (
+                    mock.patch.object(mb, "_resolve_root", return_value=root),
+                    mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                    mock.patch.object(gui_runner, "_gui_runner_token", return_value=token),
+                    mock.patch.object(gui_runner, "_gui_runner_port", return_value=port),
+                ):
+                    blocked = mb.shell("rm -rf /tmp/nope")
+                    self.assertEqual(blocked, "Blocked: no rm -rf")
 
-                allowed = mb.shell("echo hello")
-                self.assertIn("note-from-hook1", allowed)
-                self.assertIn("exit_code=0\nhello", allowed)
+                    allowed = mb.shell("echo hello")
+                    self.assertIn("note-from-hook1", allowed)
+                    self.assertIn("exit_code=0\nhello", allowed)
+            finally:
+                server.shutdown()
+                server.server_close()
 
-            # Top-level PreToolUse with omitted matcher also runs
             (root / ".agents/hooks.json").write_text(
                 json.dumps({"PreToolUse": [{"hooks": [{"type": "command", "command": "./hooks/no-rm-rf.sh"}]}]}),
                 encoding="utf-8",
@@ -216,13 +198,11 @@ class DynamicHooksTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(reason, "Blocked: no rm -rf")
 
-            # Invalid JSON fails closed
             (root / ".agents/hooks.json").write_text("{not json", encoding="utf-8")
             ok_bad, msg_bad = hooks._run_pre_tool_use_hooks("echo ok", root, root, mb.MCP_DIR)
             self.assertFalse(ok_bad)
             self.assertIn("invalid .agents/hooks.json", msg_bad)
 
-            # Invalid regex matcher fails closed
             (root / ".agents/hooks.json").write_text(
                 json.dumps({"PreToolUse": [{"matcher": "[unclosed", "hooks": [{"command": "echo {}"}]}]}),
                 encoding="utf-8",
@@ -231,3 +211,6 @@ class DynamicHooksTests(unittest.TestCase):
             self.assertFalse(ok_re)
             self.assertIn("invalid PreToolUse matcher", msg_re)
 
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local stdio MCP server for git repos, GitHub PRs, and host tooling (4 capability-driven tools)."""
+"""Minimal stdio MCP server bridging Gemini desktop to an unsandboxed macOS Aqua shell runner."""
 
 import hashlib
 import os
@@ -12,13 +12,12 @@ from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
-import github_api as _gh
 import gui_runner as _gui
 import hooks as _hooks
 import session as _session
-import shell_runner as _runner
 
 MCP_DIR = Path(__file__).resolve().parent
+DEFAULT_WORKTREE_DIR = ".worktrees"
 
 
 def _default_repo_root() -> Path:
@@ -41,8 +40,6 @@ def _default_repos_search_dirs() -> list[Path]:
 
 REPO_ROOT = _default_repo_root()
 REPOS_SEARCH_DIRS = _default_repos_search_dirs()
-
-_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 _SENT_RULE_DIGESTS: set[str] = set()
 _SENT_RULE_LOCK = threading.Lock()
@@ -70,45 +67,6 @@ def _maybe_prepend_context(result: str, root: Path | None = None) -> str:
     if not prefix_parts:
         return result
     return "".join(prefix_parts) + result
-
-
-def _result_ok(result: str) -> bool:
-    stripped = result.lstrip()
-    if stripped.startswith(("Blocked:", "Refused:")):
-        return False
-    m = re.match(r"^exit_code=(\d+)", stripped)
-    if m:
-        return m.group(1) == "0"
-    return True
-
-
-def _finalize_result(
-    result: str,
-    *,
-    tool: str,
-    action: str,
-    repo_label: str,
-    worktree: str = "",
-    summary: str = "",
-    root: Path | None = None,
-    inject_rules: bool = True,
-) -> str:
-    out = _maybe_prepend_context(result, root=root) if (inject_rules and root is not None) else result
-    rules_injected = out is not result and "<repo_rules " in out
-    _session._append_audit_log(
-        MCP_DIR,
-        tool=tool,
-        action=action,
-        repo=repo_label,
-        worktree=worktree,
-        summary=summary,
-        rules_injected=rules_injected,
-        ok=_result_ok(result),
-    )
-    return out
-
-
-DEFAULT_WORKTREE_DIR = ".worktrees"
 
 
 def _registered_worktrees(repo_root: Path) -> list[tuple[Path, str]]:
@@ -146,7 +104,6 @@ def _registered_worktrees(repo_root: Path) -> list[tuple[Path, str]]:
 
 
 def _owning_worktree_root(repo_root: Path, p: Path) -> Path | None:
-    """Return the nearest worktree root (dir containing `.git`) at or under `repo_root` owning `p`, or None."""
     resolved_root = repo_root.resolve()
     if not p.is_relative_to(resolved_root):
         return None
@@ -156,42 +113,6 @@ def _owning_worktree_root(repo_root: Path, p: Path) -> Path | None:
             return cur.resolve()
         cur = cur.parent
     return resolved_root
-
-
-_git_toplevel = _session._git_toplevel
-
-
-def _run(
-    cmd: list[str],
-    cwd: Path | None = None,
-    timeout: int = 180,
-    max_chars: int = 20_000,
-    extra_env: dict[str, str] | None = None,
-    use_git_auth: bool = False,
-) -> str:
-    run_cwd = cwd if cwd is not None else REPO_ROOT
-    return _runner._run_subprocess(
-        cmd,
-        run_cwd,
-        MCP_DIR,
-        timeout=timeout,
-        max_chars=max_chars,
-        extra_env=extra_env,
-        use_git_auth=use_git_auth,
-    )
-
-
-def _current_branch(cwd: Path) -> str:
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            stderr=subprocess.PIPE,
-        ).strip()
-    except (subprocess.CalledProcessError, OSError) as err:
-        raise ValueError(f"Failed to determine current git branch in {cwd}: {err}") from err
 
 
 def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
@@ -212,24 +133,18 @@ def _resolve_worktree(repo_root: Path, worktree: str = "") -> Path:
             if owning is not None and owning != resolved_root:
                 return owning
             raise ValueError(f"Worktree path must be inside an existing worktree: {worktree}")
-        return _git_toplevel(resolved) or resolved
-    target = _session._validate_ref(cleaned, "worktree name")
+        return _session._git_toplevel(resolved) or resolved
     for wt_path, wt_branch in _registered_worktrees(resolved_root):
-        if wt_branch == target and wt_path.is_dir():
+        if wt_branch == cleaned and wt_path.is_dir():
             return wt_path
     default_wt_dir = (resolved_root / DEFAULT_WORKTREE_DIR).resolve()
-    wt_path = (default_wt_dir / target).resolve()
+    wt_path = (default_wt_dir / cleaned).resolve()
     if wt_path.is_dir() and wt_path.is_relative_to(default_wt_dir):
         return wt_path
-    raise ValueError(f"Worktree not found: {target}")
+    raise ValueError(f"Worktree not found: {cleaned}")
 
 
-def _resolve_git_root(
-    repo: str = "",
-    worktree: str = "",
-    *,
-    require_git: bool = True,
-) -> Path:
+def _resolve_root(repo: str = "", worktree: str = "") -> Path:
     """Resolve `repo` (default '' -> REPO_ROOT, short name in REPOS_SEARCH_DIRS, or path) + `worktree`."""
     cleaned = repo.strip()
     if not cleaned or cleaned == REPO_ROOT.name:
@@ -250,10 +165,7 @@ def _resolve_git_root(
                 break
         if candidate is None:
             searched = ", ".join(str(d) for d in REPOS_SEARCH_DIRS)
-            raise ValueError(
-                f"Repository '{repo}' not found in {searched}. "
-                "Pass an absolute path or (for GitHub PR tools) an 'owner/repo' slug."
-            )
+            raise ValueError(f"Repository '{repo}' not found in {searched}. Pass an absolute path.")
     else:
         resolved = raw_path.resolve()
         if resolved.is_dir():
@@ -261,31 +173,24 @@ def _resolve_git_root(
         else:
             raise ValueError(f"Repo directory not found: {repo}")
 
-    if require_git:
-        top = _git_toplevel(candidate)
-        if top is None:
-            raise ValueError(f"Not a git repository: {candidate}")
-        return _resolve_worktree(top, worktree)
     return _resolve_worktree(candidate, worktree)
 
 
-def _resolve_github_target(repo: str = "", worktree: str = "") -> tuple[Path | None, str | None]:
-    """Resolve `repo` to either (local_root, None) or (None, 'owner/repo') for GitHub API tools."""
-    cleaned = repo.strip()
-    if (
-        cleaned
-        and cleaned != REPO_ROOT.name
-        and _GITHUB_SLUG_RE.fullmatch(cleaned)
-        and not Path(cleaned).expanduser().is_dir()
-    ):
-        if worktree.strip():
-            raise ValueError("worktree cannot be combined with a remote 'owner/repo' slug")
-        return None, cleaned
-    return _resolve_git_root(cleaned, worktree=worktree), None
+def _resolve_shell_cwd(root: Path, cwd: str) -> Path:
+    cleaned = cwd.strip()
+    if not cleaned or cleaned == ".":
+        return root
+    raw = Path(cleaned).expanduser()
+    target = (raw if raw.is_absolute() else root / raw).resolve()
+    if not target.is_dir():
+        raise ValueError(f"cwd directory not found: {cwd}")
+    return target
 
 
 _QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
-_AGY_CMD_RE = re.compile(r"(?:^|[;&|(\n`])\s*(?:(?:\w+=\S+|env|nohup|time|command|exec|sudo)\s+)*(?:\S*/)?agy(?=$|[;&|)\s`])")
+_AGY_CMD_RE = re.compile(
+    r"(?:^|[;&|(\n`])\s*(?:(?:\w+=\S+|env|nohup|time|command|exec|sudo)\s+)*(?:\S*/)?agy(?=$|[;&|)\s`])"
+)
 
 
 def _shell_invokes_agy(command: str) -> str | None:
@@ -328,36 +233,29 @@ def shell(
     wait_seconds: int = 25,
     background: bool = False,
 ) -> str:
-    """Run a bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job — check .agents/AGENTS.md when orienting in a repo.
+    """Run an unsandboxed bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job — check .agents/AGENTS.md when orienting in a repo.
 
-    Strips GH_TOKEN, blocks agy, enforces .agents/hooks.json PreToolUse hooks and git hook guards when present,
-    and returns a job_id if still running after wait_seconds (or background=True).
+    Routes through the macOS Aqua LaunchAgent (so git, gh, GUI apps, and host dev tools work natively),
+    blocks agy, enforces .agents/hooks.json PreToolUse hooks when present, and returns a job_id if still
+    running after wait_seconds (or background=True).
     """
-    wait = max(0, min(_runner.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
+    wait = max(0, min(_gui.SHELL_MAX_WAIT_SECONDS, int(wait_seconds)))
 
     if action in {"poll", "kill"}:
         jid = job_id.strip()
-        with _runner._SHELL_JOBS_LOCK:
-            job = _runner._SHELL_JOBS.get(jid)
+        with _gui._SHELL_JOBS_LOCK:
+            job = _gui._SHELL_JOBS.get(jid)
         if job is None:
             raise ValueError(f"Unknown or expired shell job_id: {job_id}")
         if action == "kill":
             job.kill()
         elif wait > 0 and not job.done_event.is_set():
             job.done_event.wait(timeout=wait)
-        res, done = _runner._format_shell_result(job)
+        res, done = _gui._format_shell_result(job)
         if done:
-            with _runner._SHELL_JOBS_LOCK:
-                _runner._SHELL_JOBS.pop(jid, None)
-        return _finalize_result(
-            res,
-            tool="shell",
-            action=action,
-            repo_label=repo.strip() or str(REPO_ROOT),
-            worktree=worktree,
-            summary=f"job_id={jid}",
-            inject_rules=False,
-        )
+            with _gui._SHELL_JOBS_LOCK:
+                _gui._SHELL_JOBS.pop(jid, None)
+        return res
 
     if action != "run":
         raise ValueError(f"Invalid shell action: {action}")
@@ -365,340 +263,46 @@ def shell(
     cleaned = command.strip()
     if not cleaned:
         raise ValueError("command must be non-empty when action='run'")
-    root = _resolve_git_root(repo, worktree=worktree, require_git=False)
-    run_cwd = _runner._resolve_shell_cwd(root, cwd)
+    root = _resolve_root(repo, worktree=worktree)
+    run_cwd = _resolve_shell_cwd(root, cwd)
 
     allowed, pre_notes, block_reason = _check_shell_guards(cleaned, run_cwd, root)
     if not allowed:
-        return _finalize_result(
-            block_reason,
-            tool="shell",
-            action="run",
-            repo_label=str(root),
-            worktree=worktree,
-            summary=cleaned,
-            root=root,
-            inject_rules=False,
-        )
+        return block_reason
 
-    _runner._prune_shell_jobs()
-    env, secrets = _session._shell_env(MCP_DIR)
-    jid = uuid.uuid4().hex[:10]
     gui_token = _gui._gui_runner_token(MCP_DIR)
-    if gui_token:
-        job: _runner._ShellJob | _gui._GuiJob = _gui._GuiJob(
-            jid,
-            cleaned,
-            cwd=run_cwd,
-            token=gui_token,
-            port=_gui._gui_runner_port(MCP_DIR),
-            mcp_dir=MCP_DIR,
-            secrets=secrets,
+    if not gui_token:
+        return (
+            f"exit_code=1\nGUI_RUNNER_TOKEN is not set. Run {MCP_DIR / 'setup.sh'} in Terminal "
+            "to install and start the macOS Aqua LaunchAgent."
         )
-    else:
-        try:
-            proc = subprocess.Popen(
-                ["/bin/bash", "-lc", cleaned],
-                cwd=run_cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                shell=False,
-                start_new_session=True,
-            )
-        except OSError as err:
-            err_out = _session._scrub(f"exit_code=127\nFailed to execute shell command: {err}", secrets)
-            return _finalize_result(
-                err_out,
-                tool="shell",
-                action="run",
-                repo_label=str(root),
-                worktree=worktree,
-                summary=cleaned,
-                root=root,
-                inject_rules=True,
-            )
-        job = _runner._ShellJob(jid, proc, secrets)
 
-    with _runner._SHELL_JOBS_LOCK:
-        _runner._SHELL_JOBS[jid] = job
+    _gui._prune_shell_jobs()
+    _, secrets = _session._shell_env(MCP_DIR)
+    jid = uuid.uuid4().hex[:10]
+    job = _gui._GuiJob(
+        jid,
+        cleaned,
+        cwd=run_cwd,
+        token=gui_token,
+        port=_gui._gui_runner_port(MCP_DIR),
+        mcp_dir=MCP_DIR,
+        secrets=secrets,
+    )
+
+    with _gui._SHELL_JOBS_LOCK:
+        _gui._SHELL_JOBS[jid] = job
 
     if not background and wait > 0:
         job.done_event.wait(timeout=wait)
 
-    res, done = _runner._format_shell_result(job)
+    res, done = _gui._format_shell_result(job)
     if pre_notes:
         res = "\n".join(pre_notes + [res]).strip()
     if done:
-        with _runner._SHELL_JOBS_LOCK:
-            _runner._SHELL_JOBS.pop(jid, None)
-    return _finalize_result(
-        res,
-        tool="shell",
-        action="run",
-        repo_label=str(root),
-        worktree=worktree,
-        summary=cleaned,
-        root=root,
-        inject_rules=True,
-    )
-
-
-@mcp.tool()
-def git(
-    args: list[str],
-    repo: str = "",
-    worktree: str = "",
-) -> str:
-    """Run any git command in a local repo or worktree with GH_TOKEN HTTPS auth and native repo hooks.
-
-    Passes args directly to git (e.g. ['status'], ['add', '-A'], ['commit', '-m', '...'],
-    ['push', '-u', 'origin', 'main'], ['fetch', '--prune'], ['rebase', 'origin/main'], ['clone', '...']).
-    Falls back to .githooks/ when core.hooksPath is unset.
-    """
-    clean_args = [str(a) for a in args]
-    if clean_args and clean_args[0] == "git":
-        clean_args = clean_args[1:]
-    if not clean_args or not clean_args[0].strip():
-        raise ValueError("args must be a non-empty list of git arguments")
-
-    subcmd = clean_args[0]
-    require_git = subcmd not in {"clone", "init"}
-    root = _resolve_git_root(repo, worktree=worktree, require_git=require_git)
-    hooks_args = _hooks._git_hooks_path_args(root) if require_git else []
-    out = _run(["git", *hooks_args, *clean_args], cwd=root, timeout=120, use_git_auth=True)
-    return _finalize_result(
-        out,
-        tool="git",
-        action=subcmd,
-        repo_label=str(root),
-        worktree=worktree,
-        summary=" ".join(clean_args),
-        root=root,
-        inject_rules=True,
-    )
-
-
-@mcp.tool()
-def worktree(
-    action: Literal["list", "new", "done"] = "list",
-    branch: str = "",
-    base: str = "origin/main",
-    fetch: bool = False,
-    repo: str = "",
-) -> str:
-    """Manage git worktrees (list, new, done) — before editing a repo, read its agents rules and open a worktree; pass worktree on follow-up calls."""
-    target_root = _resolve_git_root(repo)
-    default_wt_dir = (target_root / DEFAULT_WORKTREE_DIR).resolve()
-    wt_script = target_root / ".agents/bin/worktree.sh"
-
-    if action == "list":
-        lines = [
-            f"REPO_ROOT={target_root}",
-            _run(["git", "worktree", "list"], cwd=target_root),
-        ]
-        return _finalize_result(
-            "\n".join(lines),
-            tool="worktree",
-            action="list",
-            repo_label=str(target_root),
-            root=target_root,
-            inject_rules=True,
-        )
-
-    if action == "new":
-        target = _session._validate_ref(branch, "branch name", disallow_main=True)
-        base_ref = _session._validate_ref(base, "base ref")
-        if fetch:
-            fetch_out = _run(["git", "fetch", "--", "origin"], cwd=target_root, timeout=60, use_git_auth=True)
-            if not fetch_out.startswith("exit_code=0\n"):
-                return _finalize_result(
-                    f"Refused: git fetch failed:\n{fetch_out}",
-                    tool="worktree",
-                    action="new",
-                    repo_label=str(target_root),
-                    worktree=target,
-                    summary=f"{target} <- {base_ref}",
-                    root=target_root,
-                    inject_rules=True,
-                )
-        if wt_script.is_file():
-            out = _run(
-                ["./.agents/bin/worktree.sh", "new", target, base_ref],
-                cwd=target_root,
-                timeout=120,
-                use_git_auth=True,
-            )
-        else:
-            default_wt_dir.mkdir(parents=True, exist_ok=True)
-            wt_path = (default_wt_dir / target).resolve()
-            out = _run(
-                ["git", "worktree", "add", "-b", target, str(wt_path), base_ref],
-                cwd=target_root,
-                timeout=120,
-                use_git_auth=True,
-            )
-        wt_path: Path | None = None
-        if out.startswith("exit_code=0\n"):
-            for reg_path, reg_branch in _registered_worktrees(target_root):
-                if reg_branch == target and reg_path.is_dir():
-                    wt_path = reg_path
-                    break
-            if wt_path is None:
-                last_line = next((ln.strip() for ln in reversed(out.splitlines()[1:]) if ln.strip()), "")
-                if last_line:
-                    cand = Path(last_line).expanduser()
-                    if cand.is_absolute() and cand.is_dir():
-                        wt_path = cand.resolve()
-            if wt_path is None:
-                cand = (default_wt_dir / target).resolve()
-                if cand.is_dir():
-                    wt_path = cand
-        if wt_path is not None:
-            repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo}', "
-            hint = f"Pass {repo_hint}worktree='{target}' (or repo='{wt_path}') on follow-up calls."
-            return _finalize_result(
-                f"{out}\nWORKTREE_PATH={wt_path}\n{hint}",
-                tool="worktree",
-                action="new",
-                repo_label=str(wt_path),
-                worktree=target,
-                summary=f"{target} <- {base_ref}",
-                root=wt_path,
-                inject_rules=True,
-            )
-        return _finalize_result(
-            out,
-            tool="worktree",
-            action="new",
-            repo_label=str(target_root),
-            worktree=target,
-            summary=f"{target} <- {base_ref}",
-            root=target_root,
-            inject_rules=True,
-        )
-
-    if action == "done":
-        target = _session._validate_ref(branch, "branch name")
-        if wt_script.is_file():
-            out = _run(
-                ["./.agents/bin/worktree.sh", "done", target],
-                cwd=target_root,
-                timeout=120,
-                use_git_auth=True,
-            )
-        else:
-            wt_path = next(
-                (p for p, b in _registered_worktrees(target_root) if b == target and p.is_dir()),
-                (default_wt_dir / target).resolve(),
-            )
-            out = _run(["git", "worktree", "remove", str(wt_path)], cwd=target_root, timeout=120, use_git_auth=True)
-        return _finalize_result(
-            out,
-            tool="worktree",
-            action="done",
-            repo_label=str(target_root),
-            worktree=target,
-            summary=target,
-            inject_rules=False,
-        )
-
-    raise ValueError(f"Invalid worktree action: {action}")
-
-
-@mcp.tool()
-def pr(
-    action: Literal["view", "create", "update", "stack_link"] = "view",
-    number: int = 0,
-    title: str = "",
-    body: str | None = None,
-    base: str = "",
-    head: str = "",
-    draft: bool | None = None,
-    stack_link: bool = False,
-    state: Literal["open", "closed", "all"] = "open",
-    limit: int = 20,
-    include_files: bool = False,
-    include_comments: bool = False,
-    include_diff: bool = False,
-    top_branch: str = "",
-    repo: str = "",
-    worktree: str = "",
-) -> str:
-    """Manage GitHub PRs via REST/GraphQL for any local repo or remote 'owner/repo' slug.
-
-    Actions: 'view' (list, detail, or head='current' 1-call detail), 'create' (optional stack_link=True), 'update' (title/body/base/draft), 'stack_link'.
-    """
-    root, slug = _resolve_github_target(repo, worktree=worktree)
-    repo_hint = "" if repo.strip() in {"", REPO_ROOT.name} else f"repo='{repo.strip()}', "
-    repo_label = str(root) if root is not None else (slug or repo)
-
-    if action == "view":
-        out = _gh._pr_view(
-            root,
-            slug,
-            number=number,
-            state=state,
-            base=base,
-            head=head,
-            limit=limit,
-            include_files=include_files,
-            include_comments=include_comments,
-            include_diff=include_diff,
-            current_branch_fn=_current_branch,
-        )
-        summary = f"#{number}" if number else (head or state)
-    elif action == "create":
-        out = _gh._pr_create(
-            root,
-            slug,
-            title=title,
-            body=body,
-            base=base,
-            head=head,
-            draft=draft,
-            stack_link=stack_link,
-            current_branch_fn=_current_branch,
-            repo_hint=repo_hint,
-        )
-        summary = title
-    elif action == "update":
-        out = _gh._pr_update(
-            root,
-            slug,
-            number=number,
-            title=title,
-            body=body,
-            base=base,
-            draft=draft,
-            repo_hint=repo_hint,
-        )
-        summary = f"#{number} {title}".strip()
-    elif action == "stack_link":
-        out = _gh._pr_stack_link(
-            root,
-            slug,
-            top_branch=top_branch,
-            head=head,
-            current_branch_fn=_current_branch,
-            repo_hint=repo_hint,
-        )
-        summary = top_branch or head
-    else:
-        raise ValueError(f"Invalid pr action: {action}")
-
-    return _finalize_result(
-        out,
-        tool="pr",
-        action=action,
-        repo_label=repo_label,
-        worktree=worktree,
-        summary=summary,
-        root=root,
-        inject_rules=(root is not None),
-    )
+        with _gui._SHELL_JOBS_LOCK:
+            _gui._SHELL_JOBS.pop(jid, None)
+    return _maybe_prepend_context(res, root=root)
 
 
 if __name__ == "__main__":

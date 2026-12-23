@@ -7,6 +7,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -17,7 +18,6 @@ import gui_runner
 import hooks
 import mcp_bridge as mb
 import session
-import shell_runner
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -64,6 +64,21 @@ class GuiRunnerValidationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gui_runner._validate_gui_command("echo ok", bad_cwd)
 
+    def test_spill_log_prunes_files_older_than_ttl(self) -> None:
+        spill_dir = self.base / "spill"
+        spill_dir.mkdir()
+        old_log = spill_dir / "shell-old123.log"
+        old_log.write_text("stale", encoding="utf-8")
+        old_mtime = time.time() - gui_runner.SHELL_SPILL_TTL_SECONDS - 60
+        os.utime(old_log, (old_mtime, old_mtime))
+        fresh_log = spill_dir / "shell-fresh.log"
+        fresh_log.write_text("recent", encoding="utf-8")
+        with mock.patch.object(gui_runner, "SHELL_SPILL_DIR", spill_dir):
+            written = gui_runner._write_spill_log("new123", "hello")
+        self.assertIsNotNone(written)
+        self.assertFalse(old_log.exists())
+        self.assertTrue(fresh_log.exists())
+
 
 class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -73,7 +88,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.mcp_dir.mkdir()
         self.token = "test_gui_runner_secret_token_abc123"
         (self.mcp_dir / ".env").write_text(
-            f"GH_TOKEN=ghp_super_secret\nGUI_RUNNER_TOKEN={self.token}\n",
+            f"GUI_RUNNER_TOKEN={self.token}\n",
             encoding="utf-8",
         )
         self.repo = self.base / "demo-repo"
@@ -84,7 +99,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
             self.script,
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            "echo \"RAN_IN_GUI_RUNNER cwd=$(pwd) arg1=${1:-none} gh=${GH_TOKEN:-} gui=${GUI_RUNNER_TOKEN:-}\"\n",
+            "echo \"RAN_IN_GUI_RUNNER cwd=$(pwd) arg1=${1:-none} gui=${GUI_RUNNER_TOKEN:-}\"\n",
         )
 
         self.server = gui_runner.GuiRunnerServer(
@@ -112,9 +127,9 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
             p.start()
 
     def tearDown(self) -> None:
-        with shell_runner._SHELL_JOBS_LOCK:
-            jobs = list(shell_runner._SHELL_JOBS.values())
-            shell_runner._SHELL_JOBS.clear()
+        with gui_runner._SHELL_JOBS_LOCK:
+            jobs = list(gui_runner._SHELL_JOBS.values())
+            gui_runner._SHELL_JOBS.clear()
         for job in jobs:
             if not job.done_event.is_set():
                 job.kill()
@@ -154,11 +169,9 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.assertIn(f"cwd={self.scripts_dir}", out)
         self.assertIn("arg1=build/shots", out)
         self.assertIn("PIPED", out)
-        self.assertIn("gh= gui=", out)
-        self.assertNotIn("ghp_super_secret", out)
+        self.assertIn("gui=", out)
         self.assertNotIn(self.token, out)
 
-        # Background + poll works seamlessly via the same shell(action='poll') interface
         started = mb.shell("sleep 0.2 && echo BG_GUI_DONE", cwd="scripts", background=True)
         self.assertIn("status=running", started)
         m = re.search(r"job_id=([0-9a-f]+)", started)
@@ -166,6 +179,20 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         finished = mb.shell(action="poll", job_id=m.group(1), wait_seconds=5)
         self.assertIn("exit_code=0", finished)
         self.assertIn("BG_GUI_DONE", finished)
+
+    def test_shell_strips_ansi_and_spills_large_output(self) -> None:
+        ansi = mb.shell(r"printf '\033[38;2;34;139;34mPASSED\033[0m\n'")
+        self.assertIn("exit_code=0", ansi)
+        self.assertIn("PASSED", ansi)
+        self.assertNotIn("\x1b[", ansi)
+
+        cmd = "python3 -c \"print('HEAD_LINE'); print('x\\n' * 6000); print('TAIL_ASSERTION_OK')\""
+        big = mb.shell(cmd)
+        self.assertIn("exit_code=0", big)
+        self.assertIn("TAIL_ASSERTION_OK", big)
+        self.assertIn("...[truncated]...", big)
+        self.assertIn("saved to ", big)
+        self.assertLess(len(big), gui_runner.SHELL_MAX_OUTPUT_CHARS_OK + 400)
 
     def test_shell_kill_cancels_running_gui_runner_job(self) -> None:
         marker = self.repo / "started.flag"
@@ -191,20 +218,19 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         finally:
             mb.shell(action="kill", job_id=m.group(1))
 
-    def test_shell_reports_setup_hint_when_gui_runner_is_unreachable(self) -> None:
+    def test_shell_reports_setup_hint_when_unreachable_or_missing_token(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind((gui_runner.DEFAULT_GUI_RUNNER_HOST, 0))
             unused_port = s.getsockname()[1]
         with mock.patch.object(gui_runner, "_gui_runner_port", return_value=unused_port):
             out = mb.shell("echo unreachable")
         self.assertIn("exit_code=1", out)
-        self.assertIn("setup-gui-runner.sh", out)
+        self.assertIn("setup.sh", out)
 
-    def test_shell_falls_back_to_local_subprocess_when_token_unset(self) -> None:
         with mock.patch.object(gui_runner, "_gui_runner_token", return_value=""):
-            out = mb.shell("echo LOCAL_FALLBACK")
-        self.assertIn("exit_code=0", out)
-        self.assertIn("LOCAL_FALLBACK", out)
+            missing = mb.shell("echo no-token")
+        self.assertIn("exit_code=1", missing)
+        self.assertIn("setup.sh", missing)
 
     def test_session_strips_and_scrubs_gui_runner_token(self) -> None:
         env, secrets = session._shell_env(self.mcp_dir)

@@ -1,4 +1,4 @@
-"""Repo hook runners (.agents/hooks.json, git hooks) and compact rules pointer injection."""
+"""Repo hook runners (.agents/hooks.json) and compact rules pointer injection."""
 
 import datetime
 import json
@@ -61,32 +61,6 @@ def _parse_frontmatter_list(text: str, key: str) -> list[str]:
                 collecting = True
     return items
 
-
-_HOOKS_PATH_OVERRIDE_CACHE: dict[Path, list[str]] = {}
-
-
-def _git_hooks_path_args(target_root: Path) -> list[str]:
-    """Return ['-c', 'core.hooksPath=.githooks'] when .githooks/ exists and core.hooksPath is unset."""
-    key = target_root.resolve()
-    if key in _HOOKS_PATH_OVERRIDE_CACHE:
-        return list(_HOOKS_PATH_OVERRIDE_CACHE[key])
-    if not (key / ".githooks").is_dir():
-        _HOOKS_PATH_OVERRIDE_CACHE[key] = []
-        return []
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(key), "config", "--get", "core.hooksPath"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-        )
-        configured = proc.returncode == 0 and bool(proc.stdout.strip())
-    except OSError:
-        configured = False
-    args = [] if configured else ["-c", "core.hooksPath=.githooks"]
-    _HOOKS_PATH_OVERRIDE_CACHE[key] = args
-    return list(args)
 
 def _load_pre_tool_use_hooks(
     target_root: Path, tool_name: str = "run_command"
@@ -235,7 +209,6 @@ def _run_pre_tool_use_hooks(
     return True, "\n".join(notes)
 
 
-
 _SESSION_START_CACHE_TTL_SECONDS = 900
 _SESSION_START_CACHE_FILE = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "session-start-cache.json"
 _MAX_INLINE_AGENTS_CHARS = 4000
@@ -376,12 +349,7 @@ def _format_rule_entry(rel: str, text: str) -> str:
 
 
 def _load_always_on_context(target_root: Path) -> str:
-    """Return repo rules context for repos with .agents/ files.
-
-    Inlines .agents/AGENTS.md verbatim (capped at _MAX_INLINE_AGENTS_CHARS) so orientation rules
-    take effect immediately, and lists always-on rules, conditional rules (with descriptions/paths),
-    and skills (with descriptions) for on-demand reads via client:view_file.
-    """
+    """Return repo rules context for repos with .agents/ files."""
     agents_md_file = target_root / ".agents/AGENTS.md"
     agents_md_body = ""
     agents_md_truncated = False
