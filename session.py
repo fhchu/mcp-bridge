@@ -105,10 +105,21 @@ def _load_mcp_config(mcp_dir: Path) -> dict[str, str]:
 def _mcp_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
     env = os.environ.copy()
     path_parts = [p for p in env.get("PATH", "").split(":") if p]
-    for b in ("/usr/local/bin", "/opt/homebrew/bin"):
-        if b not in path_parts:
-            path_parts.insert(0, b)
-    env["PATH"] = ":".join(path_parts)
+    home = Path.home()
+    for extra in (
+        "/usr/sbin",
+        "/sbin",
+        "/usr/bin",
+        "/bin",
+        str(home / ".local/bin"),
+        str(home / "bin"),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+    ):
+        if extra not in path_parts:
+            path_parts.append(extra)
+    priority = ["/opt/homebrew/bin", "/usr/local/bin", str(home / ".local/bin"), str(home / "bin")]
+    env["PATH"] = ":".join([p for p in priority if p in path_parts] + [p for p in path_parts if p not in priority])
     secrets = _load_mcp_env(mcp_dir)
     env.update(secrets)
     scrub_secrets = dict(secrets)

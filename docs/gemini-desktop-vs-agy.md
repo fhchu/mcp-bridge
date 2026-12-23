@@ -25,4 +25,4 @@
 
 - **Never run `agy`:** Keep `_shell_invokes_agy` active so Gemini never burns `agy` quota.
 - **Keep loopback auth (`127.0.0.1` + `GUI_RUNNER_TOKEN`):** Prevents arbitrary local processes or browser tabs from calling the LaunchAgent.
-- **Keep 25s `shell` polling (`wait_seconds`):** Prevents slow builds, test suites, or Docker runs from hitting Gemini desktop's MCP `CLIENT_TIMEOUT`.
+- **Keep 15s `shell` polling (`wait_seconds`, max 20s):** Prevents slow builds, test suites, or Docker runs from hitting Gemini desktop's MCP `CLIENT_TIMEOUT`.

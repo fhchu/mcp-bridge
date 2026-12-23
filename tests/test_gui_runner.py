@@ -180,6 +180,19 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.assertIn("exit_code=0", finished)
         self.assertIn("BG_GUI_DONE", finished)
 
+    def test_shell_poll_returns_live_incremental_delta(self) -> None:
+        started = mb.shell("echo FIRST_CHUNK; sleep 0.4; echo SECOND_CHUNK", background=True)
+        m = re.search(r"job_id=([0-9a-f]+)", started)
+        self.assertIsNotNone(m)
+        jid = m.group(1)
+        time.sleep(0.15)
+        mid = mb.shell(action="poll", job_id=jid, wait_seconds=0)
+        done = mb.shell(action="poll", job_id=jid, wait_seconds=5)
+        self.assertIn("exit_code=0", done)
+        self.assertIn("SECOND_CHUNK", done)
+        if "FIRST_CHUNK" in mid:
+            self.assertNotIn("FIRST_CHUNK", done)
+
     def test_shell_strips_ansi_and_spills_large_output(self) -> None:
         ansi = mb.shell(r"printf '\033[38;2;34;139;34mPASSED\033[0m\n'")
         self.assertIn("exit_code=0", ansi)

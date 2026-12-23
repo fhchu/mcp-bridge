@@ -230,7 +230,7 @@ def shell(
     cwd: str = "",
     repo: str = "",
     worktree: str = "",
-    wait_seconds: int = 25,
+    wait_seconds: int = 15,
     background: bool = False,
 ) -> str:
     """Run an unsandboxed bash command in any local repo/directory (action='run'), or poll/kill an in-turn background job — check .agents/AGENTS.md when orienting in a repo.
@@ -277,7 +277,6 @@ def shell(
             "to install and start the macOS Aqua LaunchAgent."
         )
 
-    _gui._prune_shell_jobs()
     _, secrets = _session._shell_env(MCP_DIR)
     jid = uuid.uuid4().hex[:10]
     job = _gui._GuiJob(

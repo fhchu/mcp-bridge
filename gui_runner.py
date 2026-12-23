@@ -5,7 +5,7 @@ Gemini desktop runs mcp-bridge inside a Seatbelt sandbox that blocks WindowServe
 macOS Keychain, and other host APIs. This module provides:
   1. A loopback-only HTTP daemon (`127.0.0.1`) run as a per-user `Aqua` LaunchAgent,
      authenticated by `GUI_RUNNER_TOKEN` from `.env`.
-  2. `_GuiJob` + async job tracking (`poll`, `kill`, output truncation + spill logs) used by `mcp_bridge.shell`.
+  2. `_GuiJob` + async job tracking (`poll` with live stdout deltas, `kill`, spill logs) used by `mcp_bridge.shell`.
 """
 
 import atexit
@@ -30,21 +30,21 @@ MCP_DIR = Path(__file__).resolve().parent
 
 DEFAULT_GUI_RUNNER_HOST = "127.0.0.1"
 DEFAULT_GUI_RUNNER_PORT = 18765
-DEFAULT_GUI_RUNNER_TIMEOUT = 120
-MAX_GUI_RUNNER_TIMEOUT = 180
+DEFAULT_GUI_RUNNER_TIMEOUT = 300
+MAX_GUI_RUNNER_TIMEOUT = 1800
 MAX_BODY_BYTES = 16_384
 TOKEN_HEADER = "X-MCP-Bridge-Token"
 
 SHELL_MAX_OUTPUT_CHARS_OK = 8_000
 SHELL_MAX_OUTPUT_CHARS_ERR = 16_000
+SHELL_POLL_MAX_CHARS = 4_000
 SHELL_MAX_BUFFER_CHARS = 256_000
-SHELL_MAX_WAIT_SECONDS = 60
-SHELL_JOB_TTL_SECONDS = 600
-SHELL_MAX_JOBS = 32
+SHELL_MAX_WAIT_SECONDS = 20
 SHELL_SPILL_DIR = Path(tempfile.gettempdir()) / "mcp-bridge-logs"
 SHELL_SPILL_TTL_SECONDS = 86_400
 
 _ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
+_ACTIVE_OUTPUTS: dict[str, list[str]] = {}
 _CANCELLED_JOBS: set[str] = set()
 _ACTIVE_PROCS_LOCK = threading.Lock()
 
@@ -115,27 +115,16 @@ def _validate_gui_command(command_raw: Any, cwd_raw: Any) -> tuple[str, Path]:
     return command, run_cwd
 
 
-def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Build LaunchAgent subprocess env: strip bridge token and ensure standard macOS tool paths."""
-    env, secrets = _session._shell_env(mcp_dir)
-    path_parts = [p for p in env.get("PATH", "").split(":") if p]
-    home = Path.home()
-    for extra in (
-        "/usr/sbin",
-        "/sbin",
-        "/usr/bin",
-        "/bin",
-        str(home / ".local/bin"),
-        str(home / "bin"),
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-    ):
-        if extra not in path_parts:
-            path_parts.append(extra)
-    priority = ["/opt/homebrew/bin", "/usr/local/bin", str(home / ".local/bin"), str(home / "bin")]
-    ordered = [p for p in priority if p in path_parts] + [p for p in path_parts if p not in priority]
-    env["PATH"] = ":".join(ordered)
-    return env, secrets
+def _read_active_output(job_id: str, mcp_dir: Path) -> str:
+    if not job_id:
+        return ""
+    with _ACTIVE_PROCS_LOCK:
+        chunks = _ACTIVE_OUTPUTS.get(job_id)
+        raw = "".join(chunks) if chunks else ""
+    if not raw:
+        return ""
+    _, secrets = _session._shell_env(mcp_dir)
+    return _session._scrub(_session._strip_ansi(raw).strip(), secrets)
 
 
 def _execute_gui_command(
@@ -146,8 +135,8 @@ def _execute_gui_command(
     timeout: int = DEFAULT_GUI_RUNNER_TIMEOUT,
     job_id: str = "",
 ) -> tuple[int, str]:
-    """Run a shell command inside the LaunchAgent GUI session."""
-    env, secrets = _runner_subprocess_env(mcp_dir)
+    """Run a shell command inside the LaunchAgent GUI session with live output capture."""
+    env, secrets = _session._shell_env(mcp_dir)
     if job_id:
         with _ACTIVE_PROCS_LOCK:
             if job_id in _CANCELLED_JOBS:
@@ -168,6 +157,7 @@ def _execute_gui_command(
     except OSError as err:
         return 127, _session._scrub(f"Failed to execute command: {err}", secrets)
 
+    chunks: list[str] = []
     early_cancel = False
     if job_id:
         with _ACTIVE_PROCS_LOCK:
@@ -176,6 +166,7 @@ def _execute_gui_command(
                 early_cancel = True
             else:
                 _ACTIVE_PROCS[job_id] = proc
+                _ACTIVE_OUTPUTS[job_id] = chunks
     if early_cancel:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -183,17 +174,45 @@ def _execute_gui_command(
             proc.kill()
         proc.communicate()
         return -9, ""
+
+    def _drain() -> None:
+        buf_len = 0
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                with _ACTIVE_PROCS_LOCK:
+                    chunks.append(line)
+                    buf_len += len(line)
+                    if buf_len > SHELL_MAX_BUFFER_CHARS:
+                        kept = _session._truncate_text("".join(chunks), SHELL_MAX_BUFFER_CHARS // 2)
+                        chunks[:] = [kept]
+                        buf_len = len(kept)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+
     try:
         try:
-            stdout, _ = proc.communicate(timeout=timeout)
-            rc = proc.returncode
+            rc = proc.wait(timeout=timeout)
+            reader.join(timeout=2)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 proc.kill()
-            stdout, _ = proc.communicate()
-            partial = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
+            proc.wait()
+            reader.join(timeout=2)
+            with _ACTIVE_PROCS_LOCK:
+                raw_partial = "".join(chunks)
+            partial = _session._scrub(_session._strip_ansi(raw_partial.strip()), secrets)
             msg = f"GUI runner timed out after {timeout}s"
             if partial:
                 msg += f"\n{partial[-4_000:]}"
@@ -202,9 +221,12 @@ def _execute_gui_command(
         if job_id:
             with _ACTIVE_PROCS_LOCK:
                 _ACTIVE_PROCS.pop(job_id, None)
+                _ACTIVE_OUTPUTS.pop(job_id, None)
                 _CANCELLED_JOBS.discard(job_id)
 
-    cleaned = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
+    with _ACTIVE_PROCS_LOCK:
+        raw_out = "".join(chunks)
+    cleaned = _session._scrub(_session._strip_ansi(raw_out.strip()), secrets)
     return rc, _session._truncate_text(cleaned, SHELL_MAX_BUFFER_CHARS)
 
 
@@ -312,6 +334,12 @@ class _GuiRunnerHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"cancelled": cancelled})
             return
 
+        if self.path == "/output":
+            jid = body.get("job_id", "")
+            out = _read_active_output(jid, self.server.mcp_dir) if isinstance(jid, str) else ""
+            self._send_json(200, {"output": out})
+            return
+
         if self.path != "/run":
             self._send_json(404, {"error": "Not found"})
             return
@@ -377,6 +405,7 @@ class _GuiJob:
         self.exit_code: int | None = None
         self.killed = False
         self._text = ""
+        self._read_offset = 0
         self._lock = threading.Lock()
         self.done_event = threading.Event()
         self._worker = threading.Thread(target=self._run, daemon=True)
@@ -436,10 +465,39 @@ class _GuiJob:
                     self.finished_at = time.time()
             self.done_event.set()
 
+    def _fetch_live_output(self) -> str:
+        url = f"http://{DEFAULT_GUI_RUNNER_HOST}:{self._port}/output"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"job_id": self.job_id}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                TOKEN_HEADER: self._token,
+            },
+            method="POST",
+        )
+        try:
+            with _loopback_opener().open(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return _session._scrub(_session._strip_ansi(str(data.get("output", ""))).strip(), self.secrets)
+        except Exception:
+            return ""
+
     def raw_output(self) -> str:
         with self._lock:
             raw = self._text
         return _session._scrub(_session._strip_ansi(raw).strip(), self.secrets)
+
+    def read_delta(self) -> tuple[str, int, bool]:
+        """Return `(new_output_since_last_poll, full_cleaned_len, had_prior_poll)`."""
+        cleaned = self.raw_output() if self.done_event.is_set() else self._fetch_live_output()
+        with self._lock:
+            prior = self._read_offset
+            if len(cleaned) >= prior:
+                self._read_offset = len(cleaned)
+        if prior > 0:
+            return cleaned[prior:].lstrip("\n"), len(cleaned), True
+        return cleaned, len(cleaned), False
 
     def kill(self) -> None:
         with self._lock:
@@ -489,34 +547,21 @@ def _cleanup_shell_jobs() -> None:
 atexit.register(_cleanup_shell_jobs)
 
 
-def _prune_shell_jobs() -> None:
-    now = time.time()
-    with _SHELL_JOBS_LOCK:
-        expired = [
-            jid
-            for jid, job in _SHELL_JOBS.items()
-            if job.finished_at is not None and (now - job.finished_at) >= SHELL_JOB_TTL_SECONDS
-        ]
-        for jid in expired:
-            _SHELL_JOBS.pop(jid, None)
-        if len(_SHELL_JOBS) > SHELL_MAX_JOBS:
-            finished_oldest = sorted(
-                ((job.finished_at, jid) for jid, job in _SHELL_JOBS.items() if job.finished_at is not None)
-            )
-            for _, jid in finished_oldest[: len(_SHELL_JOBS) - SHELL_MAX_JOBS]:
-                _SHELL_JOBS.pop(jid, None)
-
-
 def _format_shell_result(job: _GuiJob) -> tuple[str, bool]:
     done = job.done_event.is_set()
     if done:
         status_prefix = "status=killed\n" if job.killed else ""
         code = job.exit_code if job.exit_code is not None else -1
         cap = SHELL_MAX_OUTPUT_CHARS_OK if code == 0 else SHELL_MAX_OUTPUT_CHARS_ERR
-        text = job.raw_output()
-        if len(text) > cap:
-            spill_path = _write_spill_log(job.job_id, text)
+        if hasattr(job, "read_delta"):
+            text, full_len, had_prior_poll = job.read_delta()
+            full_text = job.raw_output() if (had_prior_poll and len(text) > cap) else (text if not had_prior_poll else "")
+        else:
+            text = job.raw_output()
             full_len = len(text)
+            full_text = text
+        if len(text) > cap:
+            spill_path = _write_spill_log(job.job_id, full_text or text)
             text = _session._truncate_text(text, cap)
             if spill_path is not None:
                 text += f"\n[full output ({full_len} chars) saved to {spill_path}]"
@@ -526,9 +571,17 @@ def _format_shell_result(job: _GuiJob) -> tuple[str, bool]:
         "status=running",
         f"job_id={job.job_id}",
         f"elapsed={elapsed}s",
-        f"Still running. Call shell(action='poll', job_id='{job.job_id}') to wait for completion "
-        f"or shell(action='kill', job_id='{job.job_id}') to stop it.",
     ]
+    if hasattr(job, "read_delta"):
+        delta, _, had_prior_poll = job.read_delta()
+        if delta:
+            parts.append(_session._truncate_text(delta, SHELL_POLL_MAX_CHARS))
+        elif had_prior_poll:
+            parts.append("(no new output since last poll)")
+    parts.append(
+        f"Still running. Call shell(action='poll', job_id='{job.job_id}') to wait for more output "
+        f"or shell(action='kill', job_id='{job.job_id}') to stop it."
+    )
     return "\n".join(parts), False
 
 
