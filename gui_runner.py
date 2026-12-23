@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Optional macOS Aqua LaunchAgent + loopback client for running allowlisted GUI scripts.
+"""Optional macOS Aqua LaunchAgent + loopback client for running `shell` commands unsandboxed.
 
-Gemini desktop runs mcp-bridge inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC,
-preventing native GUI renderers (such as Godot or headed browsers) from drawing frames. This module provides:
+Gemini desktop runs mcp-bridge inside a Seatbelt sandbox that blocks macOS WindowServer/HIServices XPC
+and other host APIs. This module provides:
   1. A minimal loopback-only HTTP daemon (`127.0.0.1`) intended to run as a per-user `Aqua` LaunchAgent,
-     authenticated by a shared `GUI_RUNNER_TOKEN` from `.env` and allowlisted to repo-relative scripts
-     configured via `GUI_RUNNER_SCRIPTS` inside configured repo roots.
+     authenticated by a shared `GUI_RUNNER_TOKEN` from `.env`.
   2. A `_GuiJob` client matching `shell_runner._ShellJob` so `mcp_bridge.shell` transparently routes
-     allowlisted GUI script invocations without adding new MCP tools or changing tool schemas.
+     all `shell` commands through the LaunchAgent whenever `GUI_RUNNER_TOKEN` is configured.
 """
 
 import hmac
 import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -37,10 +35,6 @@ MAX_GUI_RUNNER_TIMEOUT = 180
 MAX_BODY_BYTES = 16_384
 TOKEN_HEADER = "X-MCP-Bridge-Token"
 
-_DISALLOWED_SHELL_CHARS = ("\n", "\r", ";", "&", "|", "<", ">", "`", "$", "(", ")")
-_SHELL_WRAPPERS = {"bash", "sh", "/bin/bash", "/bin/sh"}
-
-_RUN_LOCK = threading.Lock()
 _ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
 _CANCELLED_JOBS: set[str] = set()
 _ACTIVE_PROCS_LOCK = threading.Lock()
@@ -67,153 +61,22 @@ def _gui_runner_port(mcp_dir: Path = MCP_DIR) -> int:
     return port if 1 <= port <= 65535 else DEFAULT_GUI_RUNNER_PORT
 
 
-def _gui_runner_scripts(mcp_dir: Path = MCP_DIR) -> list[Path]:
-    """Return normalized repo-relative script paths configured via `GUI_RUNNER_SCRIPTS` (comma-separated)."""
-    raw = (
-        os.environ.get("GUI_RUNNER_SCRIPTS", "").strip()
-        or _session._load_mcp_config(mcp_dir).get("GUI_RUNNER_SCRIPTS", "").strip()
-    )
-    if not raw:
-        return []
-    scripts: list[Path] = []
-    for entry in raw.split(","):
-        cleaned = entry.strip()
-        if not cleaned or "\x00" in cleaned:
-            continue
-        p = Path(cleaned)
-        if p.is_absolute() or ".." in p.parts:
-            continue
-        norm = Path(*p.parts)
-        if norm not in scripts:
-            scripts.append(norm)
-    return scripts
-
-
-def _default_allowed_roots(mcp_dir: Path = MCP_DIR) -> list[Path]:
-    cfg = _session._load_mcp_config(mcp_dir)
-    roots: list[Path] = []
-    raw_repo_root = (os.environ.get("REPO_ROOT", "").strip() or cfg.get("REPO_ROOT", "").strip())
-    if raw_repo_root:
-        roots.append(Path(raw_repo_root).expanduser().resolve())
-    else:
-        roots.append((Path.home() / "Documents").resolve())
-
-    raw_dirs = (os.environ.get("MCP_REPOS_DIRS", "").strip() or cfg.get("MCP_REPOS_DIRS", "").strip())
-    if raw_dirs:
-        for p in raw_dirs.split(os.pathsep):
-            if p.strip():
-                roots.append(Path(p).expanduser().resolve())
-    else:
-        roots.append((Path.home() / "Documents/GitHub").resolve())
-        roots.append((Path.home() / "Documents").resolve())
-
-    deduped: list[Path] = []
-    for r in roots:
-        if r not in deduped:
-            deduped.append(r)
-    return deduped
-
-
-def _parse_gui_invocation(
-    command: str,
-    run_cwd: Path,
-    root: Path,
-    allowed_scripts: list[Path],
-) -> tuple[Path, list[str]] | None:
-    """Return `(script_path, args)` if `command` is a standalone invocation of an allowlisted repo script."""
-    if not allowed_scripts:
-        return None
-    cleaned = command.strip()
-    if not cleaned or any(ch in cleaned for ch in _DISALLOWED_SHELL_CHARS):
-        return None
-    try:
-        tokens = shlex.split(cleaned)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-
-    if tokens[0] in _SHELL_WRAPPERS:
-        if len(tokens) < 2 or tokens[1].startswith("-"):
-            return None
-        tokens = tokens[1:]
-
-    script_tok = tokens[0]
-    pos_args = tokens[1:]
-    if "/" not in script_tok:
-        return None
-
-    raw_script = Path(script_tok).expanduser()
-    script = (raw_script if raw_script.is_absolute() else run_cwd / raw_script).resolve()
-    if not script.is_file():
-        return None
-
-    for rel in allowed_scripts:
-        expected = (root / rel).resolve()
-        if script == expected:
-            return script, pos_args
-    return None
-
-
-_git_toplevel = _session._git_toplevel
-
-
-def _validate_gui_request(
-    script_raw: Any,
-    args_raw: Any,
-    cwd_raw: Any,
-    allowed_roots: list[Path],
-    allowed_scripts: list[Path],
-) -> tuple[Path, list[str], Path]:
-    """Validate an incoming `/run` request against configured repo roots and allowlisted script paths."""
-    if not allowed_scripts:
-        raise PermissionError("No GUI scripts configured in GUI_RUNNER_SCRIPTS")
-    if not isinstance(script_raw, str) or not script_raw.strip() or "\x00" in script_raw:
-        raise PermissionError("script must be a non-empty path string")
-    raw_path = Path(script_raw).expanduser()
-    if not raw_path.is_absolute():
-        raise PermissionError("script must be an absolute path")
-
-    script = raw_path.resolve()
-    if not script.is_file() or not os.access(script, os.X_OK):
-        raise PermissionError(f"Allowlisted script does not exist or is not executable: {script}")
-
-    resolved_roots = [r.resolve() for r in allowed_roots]
-    if not any(script.is_relative_to(r) for r in resolved_roots):
-        raise PermissionError(f"Script path is outside allowed repo roots: {script}")
-
-    toplevel = _git_toplevel(script.parent)
-    if toplevel is None or not script.is_relative_to(toplevel):
-        raise PermissionError(f"Script must live inside a git repository: {script}")
-
-    rel_script = script.relative_to(toplevel)
-    if rel_script not in allowed_scripts:
-        raise PermissionError(f"Script '{rel_script.as_posix()}' is not in GUI_RUNNER_SCRIPTS")
-
-    if args_raw is None:
-        args_list: list[str] = []
-    elif isinstance(args_raw, list) and all(isinstance(a, str) and "\x00" not in a for a in args_raw):
-        args_list = list(args_raw)
-    else:
-        raise ValueError("args must be a list of strings")
+def _validate_gui_command(command_raw: Any, cwd_raw: Any) -> tuple[str, Path]:
+    """Validate `/run` request fields (`command` and optional `cwd`)."""
+    if not isinstance(command_raw, str) or not command_raw.strip() or "\x00" in command_raw:
+        raise ValueError("command must be a non-empty string")
+    command = command_raw.strip()
 
     if cwd_raw is None or (isinstance(cwd_raw, str) and not cwd_raw.strip()):
-        run_cwd = script.parent
+        run_cwd = Path.home().resolve()
     elif isinstance(cwd_raw, str) and "\x00" not in cwd_raw:
-        raw_cwd = Path(cwd_raw).expanduser()
-        if not raw_cwd.is_absolute():
-            raise PermissionError("cwd must be an absolute path")
-        run_cwd = raw_cwd.resolve()
+        run_cwd = Path(cwd_raw).expanduser().resolve()
         if not run_cwd.is_dir():
-            raise PermissionError(f"cwd does not exist: {run_cwd}")
-        if not run_cwd.is_relative_to(toplevel):
-            raise PermissionError(f"cwd escapes repo boundary: {run_cwd}")
-        if run_cwd == toplevel / ".git" or run_cwd.is_relative_to(toplevel / ".git"):
-            raise PermissionError(f"cwd cannot target .git: {run_cwd}")
+            raise ValueError(f"cwd does not exist: {run_cwd}")
     else:
         raise ValueError("cwd must be a path string")
 
-    return script, args_list, run_cwd
+    return command, run_cwd
 
 
 def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
@@ -240,76 +103,74 @@ def _runner_subprocess_env(mcp_dir: Path) -> tuple[dict[str, str], dict[str, str
     return env, secrets
 
 
-def _execute_gui_script(
-    script: Path,
-    args: list[str],
+def _execute_gui_command(
+    command: str,
     cwd: Path,
     mcp_dir: Path = MCP_DIR,
     *,
     timeout: int = DEFAULT_GUI_RUNNER_TIMEOUT,
     job_id: str = "",
 ) -> tuple[int, str]:
-    """Run a validated GUI script serialized inside the LaunchAgent GUI session."""
+    """Run a shell command inside the LaunchAgent GUI session."""
     env, secrets = _runner_subprocess_env(mcp_dir)
-    with _RUN_LOCK:
-        if job_id:
-            with _ACTIVE_PROCS_LOCK:
-                if job_id in _CANCELLED_JOBS:
-                    _CANCELLED_JOBS.discard(job_id)
-                    return -9, ""
-        try:
-            proc = subprocess.Popen(
-                [str(script), *args],
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                shell=False,
-                start_new_session=True,
-            )
-        except OSError as err:
-            return 127, _session._scrub(f"Failed to execute {script}: {err}", secrets)
+    if job_id:
+        with _ACTIVE_PROCS_LOCK:
+            if job_id in _CANCELLED_JOBS:
+                _CANCELLED_JOBS.discard(job_id)
+                return -9, ""
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-lc", command],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            shell=False,
+            start_new_session=True,
+        )
+    except OSError as err:
+        return 127, _session._scrub(f"Failed to execute command: {err}", secrets)
 
-        early_cancel = False
-        if job_id:
-            with _ACTIVE_PROCS_LOCK:
-                if job_id in _CANCELLED_JOBS:
-                    _CANCELLED_JOBS.discard(job_id)
-                    early_cancel = True
-                else:
-                    _ACTIVE_PROCS[job_id] = proc
-        if early_cancel:
+    early_cancel = False
+    if job_id:
+        with _ACTIVE_PROCS_LOCK:
+            if job_id in _CANCELLED_JOBS:
+                _CANCELLED_JOBS.discard(job_id)
+                early_cancel = True
+            else:
+                _ACTIVE_PROCS[job_id] = proc
+    if early_cancel:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        return -9, ""
+    try:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 proc.kill()
-            proc.communicate()
-            return -9, ""
-        try:
-            try:
-                stdout, _ = proc.communicate(timeout=timeout)
-                rc = proc.returncode
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                stdout, _ = proc.communicate()
-                partial = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
-                msg = f"GUI runner timed out after {timeout}s: {script.name}"
-                if partial:
-                    msg += f"\n{partial[-4_000:]}"
-                return 124, _session._truncate_text(msg, _runner.SHELL_MAX_OUTPUT_CHARS)
-        finally:
-            if job_id:
-                with _ACTIVE_PROCS_LOCK:
-                    _ACTIVE_PROCS.pop(job_id, None)
-                    _CANCELLED_JOBS.discard(job_id)
+            stdout, _ = proc.communicate()
+            partial = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
+            msg = f"GUI runner timed out after {timeout}s"
+            if partial:
+                msg += f"\n{partial[-4_000:]}"
+            return 124, _session._truncate_text(msg, _runner.SHELL_MAX_OUTPUT_CHARS)
+    finally:
+        if job_id:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_PROCS.pop(job_id, None)
+                _CANCELLED_JOBS.discard(job_id)
 
-        cleaned = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
-        return rc, _session._truncate_text(cleaned, _runner.SHELL_MAX_OUTPUT_CHARS)
+    cleaned = _session._scrub(_session._strip_ansi((stdout or "").strip()), secrets)
+    return rc, _session._truncate_text(cleaned, _runner.SHELL_MAX_OUTPUT_CHARS)
 
 
 def _cancel_active_job(job_id: str) -> bool:
@@ -343,15 +204,9 @@ class GuiRunnerServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         *,
         token: str,
-        allowed_roots: list[Path],
-        allowed_scripts: list[Path] | None = None,
         mcp_dir: Path = MCP_DIR,
     ) -> None:
         self.expected_token = token
-        self.allowed_roots = allowed_roots
-        self.allowed_scripts = (
-            list(allowed_scripts) if allowed_scripts is not None else _gui_runner_scripts(mcp_dir)
-        )
         self.mcp_dir = mcp_dir
         super().__init__(server_address, _GuiRunnerHandler)
 
@@ -427,16 +282,7 @@ class _GuiRunnerHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            script, args, run_cwd = _validate_gui_request(
-                body.get("script"),
-                body.get("args", []),
-                body.get("cwd"),
-                self.server.allowed_roots,
-                self.server.allowed_scripts,
-            )
-        except PermissionError as err:
-            self._send_json(403, {"error": str(err)})
-            return
+            command, run_cwd = _validate_gui_command(body.get("command"), body.get("cwd"))
         except ValueError as err:
             self._send_json(400, {"error": str(err)})
             return
@@ -452,9 +298,8 @@ class _GuiRunnerHandler(BaseHTTPRequestHandler):
         if not isinstance(job_id, str):
             job_id = ""
 
-        rc, out = _execute_gui_script(
-            script,
-            args,
+        rc, out = _execute_gui_command(
+            command,
             run_cwd,
             self.server.mcp_dir,
             timeout=timeout,
@@ -473,10 +318,9 @@ class _GuiJob:
     def __init__(
         self,
         job_id: str,
-        script: Path,
-        args: list[str],
+        command: str,
         *,
-        cwd: Path | None = None,
+        cwd: Path,
         token: str,
         port: int,
         mcp_dir: Path,
@@ -484,9 +328,8 @@ class _GuiJob:
         timeout: int = DEFAULT_GUI_RUNNER_TIMEOUT,
     ) -> None:
         self.job_id = job_id
-        self.script = script
-        self.args = args
-        self.cwd = cwd if cwd is not None else script.parent
+        self.command = command
+        self.cwd = cwd
         self._token = token
         self._port = port
         self._mcp_dir = mcp_dir
@@ -508,8 +351,7 @@ class _GuiJob:
         url = f"http://{DEFAULT_GUI_RUNNER_HOST}:{self._port}/run"
         payload = json.dumps(
             {
-                "script": str(self.script),
-                "args": self.args,
+                "command": self.command,
                 "cwd": str(self.cwd),
                 "timeout": self._timeout,
                 "job_id": self.job_id,
@@ -602,19 +444,13 @@ def main() -> int:
         )
         return 1
     port = _gui_runner_port(MCP_DIR)
-    allowed_roots = _default_allowed_roots(MCP_DIR)
-    allowed_scripts = _gui_runner_scripts(MCP_DIR)
     server = GuiRunnerServer(
         (DEFAULT_GUI_RUNNER_HOST, port),
         token=token,
-        allowed_roots=allowed_roots,
-        allowed_scripts=allowed_scripts,
         mcp_dir=MCP_DIR,
     )
     sys.stderr.write(
-        f"[gui-runner] listening on http://{DEFAULT_GUI_RUNNER_HOST}:{port} "
-        f"(pid={os.getpid()}, allowed_roots={[str(r) for r in allowed_roots]}, "
-        f"allowed_scripts={[p.as_posix() for p in allowed_scripts]})\n"
+        f"[gui-runner] listening on http://{DEFAULT_GUI_RUNNER_HOST}:{port} (pid={os.getpid()})\n"
     )
     sys.stderr.flush()
 

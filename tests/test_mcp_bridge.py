@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import github_api
+import gui_runner
 import hooks
 import mcp_bridge as mb
 import session
@@ -29,6 +30,7 @@ class GitAndSubprocessTests(unittest.TestCase):
         self._patches = [
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+            mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
         ]
         for p in self._patches:
             p.start()
@@ -523,7 +525,10 @@ class MultiRepoTests(unittest.TestCase):
                 ["git", "push", "-u", "origin", "main"], cwd=other_repo, timeout=120, use_git_auth=True
             )
 
-            with mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]):
+            with (
+                mock.patch.object(mb, "REPOS_SEARCH_DIRS", [base]),
+                mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
+            ):
                 out_ok = mb.shell("echo hello-chess", repo="chess")
                 self.assertIn("hello-chess", out_ok)
                 self.assertNotIn("<repo_rules", out_ok)

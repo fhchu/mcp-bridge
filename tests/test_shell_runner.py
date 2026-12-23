@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import gui_runner
 import hooks
 import mcp_bridge as mb
 import shell_runner
@@ -23,6 +24,7 @@ class ShellToolTests(unittest.TestCase):
             mock.patch.object(mb, "REPO_ROOT", self.root),
             mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
             mock.patch.object(hooks, "_run_pre_tool_use_hooks", return_value=(True, "")),
+            mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
         ]
         for p in self._patches:
             p.start()

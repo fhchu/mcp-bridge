@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import gui_runner
 import hooks
 import mcp_bridge as mb
 import session
@@ -68,7 +69,10 @@ class GitAuthAndStatelessWorktreeTests(unittest.TestCase):
             d.mkdir(parents=True)
         for d in (self.wt_a, self.wt_b, self.external_wt):
             (d / ".git").write_text("gitdir: /dev/null\n", encoding="utf-8")
-        self._patches = [mock.patch.object(mb, "REPO_ROOT", self.root)]
+        self._patches = [
+            mock.patch.object(mb, "REPO_ROOT", self.root),
+            mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
+        ]
         for p in self._patches:
             p.start()
 

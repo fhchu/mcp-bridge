@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GUI_RUNNER_TOKEN")
-CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT", "GUI_RUNNER_SCRIPTS", "MCP_AUDIT_LOG")
+CONFIG_ENV_KEYS = ("REPO_ROOT", "MCP_REPOS_DIRS", "GUI_RUNNER_PORT", "MCP_AUDIT_LOG")
 
 _AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024
 _DEFAULT_AUDIT_LOG = Path(os.environ.get("TMPDIR", "/tmp")) / "mcp-bridge-logs" / "audit.jsonl"

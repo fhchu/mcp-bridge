@@ -36,122 +36,33 @@ def _write_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-class GuiRunnerParsingAndAllowlistTests(unittest.TestCase):
+class GuiRunnerValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
-        self.repo = self.base / "my-app"
-        _init_git_repo(self.repo)
-        self.scripts_dir = self.repo / "scripts"
-        self.script = self.scripts_dir / "render.sh"
-        _write_executable(self.script, "#!/usr/bin/env bash\necho ok\n")
-        self.allowed_scripts = [Path("scripts/render.sh")]
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_parse_invocation_accepts_standalone_allowlisted_scripts(self) -> None:
-        self.assertEqual(
-            gui_runner._parse_gui_invocation("./render.sh", self.scripts_dir, self.repo, self.allowed_scripts),
-            (self.script, []),
-        )
-        self.assertEqual(
-            gui_runner._parse_gui_invocation("./scripts/render.sh", self.repo, self.repo, self.allowed_scripts),
-            (self.script, []),
-        )
-        self.assertEqual(
-            gui_runner._parse_gui_invocation(
-                "bash ./render.sh build/out", self.scripts_dir, self.repo, self.allowed_scripts
-            ),
-            (self.script, ["build/out"]),
-        )
-        self.assertEqual(
-            gui_runner._parse_gui_invocation(
-                f"{self.script} --shots scratch/check.gd /tmp/out",
-                self.repo,
-                self.repo,
-                self.allowed_scripts,
-            ),
-            (self.script, ["--shots", "scratch/check.gd", "/tmp/out"]),
-        )
-        self.assertIsNone(
-            gui_runner._parse_gui_invocation("./render.sh", self.scripts_dir, self.repo, [])
-        )
+    def test_validate_gui_command_accepts_arbitrary_shell_and_cwd(self) -> None:
+        cmd, cwd = gui_runner._validate_gui_command("echo hi | tr a-z A-Z && echo ok", str(self.base))
+        self.assertEqual(cmd, "echo hi | tr a-z A-Z && echo ok")
+        self.assertEqual(cwd, self.base)
 
-    def test_parse_invocation_rejects_chaining_redirects_and_unlisted_scripts(self) -> None:
-        other = self.scripts_dir / "other.sh"
-        _write_executable(other, "#!/usr/bin/env bash\necho no\n")
-        for cmd in (
-            "./render.sh && echo hi",
-            "./render.sh; id",
-            "./render.sh | cat",
-            "./render.sh > /tmp/out",
-            "./render.sh $(whoami)",
-            "./render.sh `id`",
-            "bash -c ./render.sh",
-            "./other.sh",
-            "render.sh",
-        ):
-            with self.subTest(cmd=cmd):
-                self.assertIsNone(
-                    gui_runner._parse_gui_invocation(cmd, self.scripts_dir, self.repo, self.allowed_scripts)
-                )
+        cmd_default, cwd_default = gui_runner._validate_gui_command("  pwd  ", None)
+        self.assertEqual(cmd_default, "pwd")
+        self.assertEqual(cwd_default, Path.home().resolve())
 
-    def test_validate_gui_request_enforces_roots_allowlist_git_repo_and_cwd(self) -> None:
-        script, args, run_cwd = gui_runner._validate_gui_request(
-            str(self.script),
-            ["--flag", "build/out"],
-            str(self.repo),
-            [self.base],
-            self.allowed_scripts,
-        )
-        self.assertEqual(script, self.script)
-        self.assertEqual(args, ["--flag", "build/out"])
-        self.assertEqual(run_cwd, self.repo)
+    def test_validate_gui_command_rejects_invalid_inputs(self) -> None:
+        for bad_cmd in ("", "   ", None, 123, "echo hi\x00there"):
+            with self.subTest(bad_cmd=bad_cmd):
+                with self.assertRaises(ValueError):
+                    gui_runner._validate_gui_command(bad_cmd, str(self.base))
 
-        # Empty allowlist
-        with self.assertRaises(PermissionError):
-            gui_runner._validate_gui_request(str(self.script), [], None, [self.base], [])
-
-        # Outside allowed_roots
-        with self.assertRaises(PermissionError):
-            gui_runner._validate_gui_request(
-                str(self.script), [], None, [self.base / "other-root"], self.allowed_scripts
-            )
-
-        # Non-git directory
-        non_git = self.base / "not-a-repo/scripts/render.sh"
-        _write_executable(non_git, "#!/usr/bin/env bash\necho fake\n")
-        with self.assertRaises(PermissionError):
-            gui_runner._validate_gui_request(str(non_git), [], None, [self.base], self.allowed_scripts)
-
-        # Unlisted script inside repo
-        other = self.scripts_dir / "evil.sh"
-        _write_executable(other, "#!/usr/bin/env bash\n")
-        with self.assertRaises(PermissionError):
-            gui_runner._validate_gui_request(str(other), [], None, [self.base], self.allowed_scripts)
-
-        # Escaping cwd or .git cwd
-        for bad_cwd in (str(self.base), str(self.repo / ".git"), "relative/dir"):
+        for bad_cwd in (str(self.base / "missing"), "bad\x00path", 42):
             with self.subTest(bad_cwd=bad_cwd):
-                with self.assertRaises(PermissionError):
-                    gui_runner._validate_gui_request(
-                        str(self.script), [], bad_cwd, [self.base], self.allowed_scripts
-                    )
-
-    def test_gui_runner_scripts_parses_config_and_rejects_traversal(self) -> None:
-        mcp_dir = self.base / "mcp"
-        mcp_dir.mkdir()
-        (mcp_dir / ".env").write_text(
-            "GUI_RUNNER_SCRIPTS=scripts/render.sh, ../escape.sh, /abs/bad.sh, tools/snap.sh\n",
-            encoding="utf-8",
-        )
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GUI_RUNNER_SCRIPTS", None)
-            self.assertEqual(
-                gui_runner._gui_runner_scripts(mcp_dir),
-                [Path("scripts/render.sh"), Path("tools/snap.sh")],
-            )
+                with self.assertRaises(ValueError):
+                    gui_runner._validate_gui_command("echo ok", bad_cwd)
 
 
 class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
@@ -162,7 +73,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.mcp_dir.mkdir()
         self.token = "test_gui_runner_secret_token_abc123"
         (self.mcp_dir / ".env").write_text(
-            f"GH_TOKEN=ghp_super_secret\nGUI_RUNNER_TOKEN={self.token}\nGUI_RUNNER_SCRIPTS=scripts/render.sh\n",
+            f"GH_TOKEN=ghp_super_secret\nGUI_RUNNER_TOKEN={self.token}\n",
             encoding="utf-8",
         )
         self.repo = self.base / "demo-repo"
@@ -179,8 +90,6 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.server = gui_runner.GuiRunnerServer(
             (gui_runner.DEFAULT_GUI_RUNNER_HOST, 0),
             token=self.token,
-            allowed_roots=[self.base],
-            allowed_scripts=[Path("scripts/render.sh")],
             mcp_dir=self.mcp_dir,
         )
         self.port = self.server.server_address[1]
@@ -190,7 +99,7 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self._patches = [
             mock.patch.dict(
                 os.environ,
-                {k: v for k, v in os.environ.items() if k not in {"GUI_RUNNER_TOKEN", "GUI_RUNNER_SCRIPTS", "GUI_RUNNER_PORT"}},
+                {k: v for k, v in os.environ.items() if k not in {"GUI_RUNNER_TOKEN", "GUI_RUNNER_PORT"}},
                 clear=True,
             ),
             mock.patch.object(mb, "MCP_DIR", self.mcp_dir),
@@ -238,25 +147,19 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["pid"], os.getpid())
 
-    def test_shell_routes_allowlisted_script_strips_tokens_and_supports_background_poll(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GUI_RUNNER_TOKEN", None)
-            os.environ.pop("GUI_RUNNER_SCRIPTS", None)
-            out = mb.shell("./render.sh build/shots", cwd="scripts")
+    def test_shell_routes_arbitrary_commands_strips_tokens_and_supports_background_poll(self) -> None:
+        out = mb.shell("./render.sh build/shots && echo piped | tr a-z A-Z", cwd="scripts")
         self.assertIn("exit_code=0", out)
         self.assertIn("RAN_IN_GUI_RUNNER", out)
         self.assertIn(f"cwd={self.scripts_dir}", out)
         self.assertIn("arg1=build/shots", out)
+        self.assertIn("PIPED", out)
         self.assertIn("gh= gui=", out)
         self.assertNotIn("ghp_super_secret", out)
         self.assertNotIn(self.token, out)
 
         # Background + poll works seamlessly via the same shell(action='poll') interface
-        _write_executable(
-            self.script,
-            "#!/usr/bin/env bash\nsleep 0.2\necho BG_GUI_DONE\n",
-        )
-        started = mb.shell("./render.sh", cwd="scripts", background=True)
+        started = mb.shell("sleep 0.2 && echo BG_GUI_DONE", cwd="scripts", background=True)
         self.assertIn("status=running", started)
         m = re.search(r"job_id=([0-9a-f]+)", started)
         self.assertIsNotNone(m)
@@ -266,29 +169,42 @@ class GuiRunnerLoopbackIntegrationTests(unittest.TestCase):
 
     def test_shell_kill_cancels_running_gui_runner_job(self) -> None:
         marker = self.repo / "started.flag"
-        _write_executable(
-            self.script,
-            f"#!/usr/bin/env bash\ntouch {marker}\nsleep 15\n",
-        )
-        started = mb.shell("./render.sh", cwd="scripts", background=True)
+        started = mb.shell(f"touch {marker} && sleep 15", cwd="scripts", background=True)
         m = re.search(r"job_id=([0-9a-f]+)", started)
         self.assertIsNotNone(m)
         deadline = 0
         while not marker.exists() and deadline < 40:
             threading.Event().wait(0.05)
             deadline += 1
-        self.assertTrue(marker.exists(), "mock render.sh did not start in time")
+        self.assertTrue(marker.exists(), "background command did not start in time")
         killed = mb.shell(action="kill", job_id=m.group(1))
         self.assertIn("status=killed", killed)
+
+    def test_shell_allows_concurrent_gui_runner_jobs(self) -> None:
+        started_bg = mb.shell("sleep 10", background=True)
+        m = re.search(r"job_id=([0-9a-f]+)", started_bg)
+        self.assertIsNotNone(m)
+        try:
+            fast = mb.shell("echo FAST_CONCURRENT", wait_seconds=5)
+            self.assertIn("exit_code=0", fast)
+            self.assertIn("FAST_CONCURRENT", fast)
+        finally:
+            mb.shell(action="kill", job_id=m.group(1))
 
     def test_shell_reports_setup_hint_when_gui_runner_is_unreachable(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind((gui_runner.DEFAULT_GUI_RUNNER_HOST, 0))
             unused_port = s.getsockname()[1]
         with mock.patch.object(gui_runner, "_gui_runner_port", return_value=unused_port):
-            out = mb.shell("./render.sh", cwd="scripts")
+            out = mb.shell("echo unreachable")
         self.assertIn("exit_code=1", out)
         self.assertIn("setup-gui-runner.sh", out)
+
+    def test_shell_falls_back_to_local_subprocess_when_token_unset(self) -> None:
+        with mock.patch.object(gui_runner, "_gui_runner_token", return_value=""):
+            out = mb.shell("echo LOCAL_FALLBACK")
+        self.assertIn("exit_code=0", out)
+        self.assertIn("LOCAL_FALLBACK", out)
 
     def test_session_strips_and_scrubs_gui_runner_token(self) -> None:
         env, secrets = session._shell_env(self.mcp_dir)

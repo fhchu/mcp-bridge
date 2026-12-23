@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import gui_runner
 import hooks
 import mcp_bridge as mb
 
@@ -197,6 +198,7 @@ class DynamicHooksTests(unittest.TestCase):
             with (
                 mock.patch.object(mb, "_resolve_git_root", return_value=root),
                 mock.patch.object(mb, "_maybe_prepend_context", side_effect=lambda s, **_: s),
+                mock.patch.object(gui_runner, "_gui_runner_token", return_value=""),
             ):
                 blocked = mb.shell("rm -rf /tmp/nope")
                 self.assertEqual(blocked, "Blocked: no rm -rf")
